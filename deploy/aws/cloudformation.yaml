@@ -435,12 +435,19 @@ Resources:
               fi
               rm -f /tmp/moq-ingest.download
             else
-              dnf install -y git gcc pkgconfig openssl-devel
+              dnf install -y git gcc
+              MEM_MB=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+              if [[ "$MEM_MB" -lt 4096 ]]; then
+                fallocate -l 2G /swapfile
+                chmod 600 /swapfile
+                mkswap /swapfile
+                swapon /swapfile
+              fi
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
               export PATH="/root/.cargo/bin:$PATH"
               git clone --depth 1 https://github.com/moq-dev/moq-ingest.git /tmp/moq-ingest-src
               cd /tmp/moq-ingest-src
-              cargo build --release
+              cargo build --release --locked
               install -m 0755 target/release/moq-ingest /usr/local/bin/moq-ingest
               rm -rf /tmp/moq-ingest-src
             fi
@@ -536,7 +543,7 @@ Resources:
       MaxSize: !Ref MaxCapacity
       DesiredCapacity: !Ref DesiredCapacity
       HealthCheckType: ELB
-      HealthCheckGracePeriod: 300
+      HealthCheckGracePeriod: 900
       TargetGroupARNs:
         - !Ref RtmpTargetGroup
       Tags:
