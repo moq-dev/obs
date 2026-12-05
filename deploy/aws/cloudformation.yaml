@@ -1,0 +1,582 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Self-hosted moq-ingest RTMP(S) ingest router and splitter (RTMP -> MoQ + RTMP failover)
+  on EC2 Graviton Auto Scaling Group behind a Network Load Balancer with optional ACM TLS
+  termination and optional AWS Global Accelerator anycast ingress.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Ingest & Routing Configuration
+        Parameters:
+          - BinaryUrl
+          - ConfigTomlBase64
+          - RouteWebhookUrl
+          - EventWebhookUrl
+          - WebhookBearerToken
+          - AdminToken
+          - MoqTargetUrl
+          - MoqTargetBroadcast
+          - RtmpBackupUrl
+          - RtmpBackupRole
+      - Label:
+          default: TLS & Global Ingress
+        Parameters:
+          - CertificateArn
+          - EnableGlobalAccelerator
+          - AllowedAdminCidr
+      - Label:
+          default: Compute & Scaling
+        Parameters:
+          - InstanceType
+          - MinCapacity
+          - MaxCapacity
+          - DesiredCapacity
+          - AmiId
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: c7g.medium
+    AllowedValues:
+      - t4g.small
+      - t4g.medium
+      - c7g.medium
+      - c7g.large
+      - c7g.xlarge
+      - c7g.2xlarge
+      - c7gn.large
+      - c7gn.xlarge
+    Description: EC2 Graviton (ARM64) instance type for QUIC/MoQ egress and RTMP ingest.
+
+  MinCapacity:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: Minimum number of moq-ingest instances in the Auto Scaling Group.
+
+  MaxCapacity:
+    Type: Number
+    Default: 4
+    MinValue: 1
+    Description: Maximum number of moq-ingest instances in the Auto Scaling Group.
+
+  DesiredCapacity:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: Initial desired number of moq-ingest instances.
+
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: Amazon Linux 2023 ARM64 AMI resolved automatically via SSM.
+
+  BinaryUrl:
+    Type: String
+    Default: ""
+    Description: >
+      HTTPS or S3 URL to a prebuilt linux-arm64 `moq-ingest` binary (or `.tar.gz`).
+      If empty, the instance builds `moq-ingest` from https://github.com/moq-dev/moq-ingest on boot.
+
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: >
+      Optional ACM certificate ARN for RTMPS TLS termination on NLB port 443.
+      Leave empty to expose plaintext RTMP on port 1935 only.
+
+  EnableGlobalAccelerator:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: >
+      Provision an AWS Global Accelerator pointing at the NLB for anycast static IPs
+      and AWS backbone last-mile RTMP contribution.
+
+  AllowedAdminCidr:
+    Type: String
+    Default: 10.42.0.0/16
+    Description: >
+      CIDR allowed to reach the Admin / Break-Glass HTTP API (port 8080) directly on instances.
+      Defaults to the stack VPC CIDR; tighten to your management VPC/bastion CIDR in production.
+
+  AdminToken:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Bearer token required on /v1/* and /metrics admin endpoints.
+
+  ConfigTomlBase64:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >
+      Optional base64-encoded full config.toml. When provided, overrides the simplified
+      webhook/static route parameters below.
+
+  RouteWebhookUrl:
+    Type: String
+    Default: ""
+    Description: Optional HTTP routing webhook URL called on every incoming RTMP publish.
+
+  EventWebhookUrl:
+    Type: String
+    Default: ""
+    Description: Optional HTTP event webhook URL notified on stream/target/failover events.
+
+  WebhookBearerToken:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Optional Bearer token sent to RouteWebhookUrl and EventWebhookUrl.
+
+  MoqTargetUrl:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >
+      Static primary MoQ relay URL (e.g. https://cdn.moq.pro/<project>?jwt=<token>)
+      used when ConfigTomlBase64 and RouteWebhookUrl are empty.
+
+  MoqTargetBroadcast:
+    Type: String
+    Default: "{app}/{stream_key}.hang"
+    Description: Broadcast path template for the static primary MoQ target.
+
+  RtmpBackupUrl:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >
+      Optional static RTMP(S) backup URL (e.g. rtmps://ingest.example.com/app/{stream_key})
+      used when ConfigTomlBase64 and RouteWebhookUrl are empty.
+
+  RtmpBackupRole:
+    Type: String
+    Default: standby
+    AllowedValues:
+      - active
+      - standby
+    Description: >
+      Role of the static RTMP backup target: `active` (dual-publish) or `standby`
+      (auto-failover + break-glass hot-attach).
+
+Conditions:
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
+  UseGlobalAccelerator: !Equals [!Ref EnableGlobalAccelerator, "true"]
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-vpc"
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-igw"
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.42.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public-a"
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.42.2.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public-b"
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public-rt"
+
+  DefaultPublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetRouteAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  SubnetRouteAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  IngestSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow RTMP ingest from NLB and Admin API from allowed CIDR
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 1935
+          ToPort: 1935
+          CidrIp: 0.0.0.0/0
+          Description: Incoming RTMP from NLB (client IP preserved)
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: 10.42.0.0/16
+          Description: NLB health checks on /healthz
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !Ref AllowedAdminCidr
+          Description: Admin and break-glass API
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+          Description: Outbound QUIC/UDP (MoQ), RTMPS, and HTTPS webhooks
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/moq-ingest/${AWS::StackName}"
+      RetentionInDays: 14
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref InstanceRole
+
+  IngestNlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${AWS::StackName}-nlb"
+      Type: network
+      Scheme: internet-facing
+      Subnets:
+        - !Ref PublicSubnetA
+        - !Ref PublicSubnetB
+      LoadBalancerAttributes:
+        - Key: load_balancing.cross_zone.enabled
+          Value: "true"
+
+  RtmpTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${AWS::StackName}-rtmp-tg"
+      VpcId: !Ref Vpc
+      Protocol: TCP
+      Port: 1935
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: "8080"
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 10
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+        - Key: preserve_client_ip.enabled
+          Value: "true"
+
+  RtmpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref IngestNlb
+      Protocol: TCP
+      Port: 1935
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref RtmpTargetGroup
+
+  RtmpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref IngestNlb
+      Protocol: TLS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref RtmpTargetGroup
+
+  GlobalAccelerator:
+    Type: AWS::GlobalAccelerator::Accelerator
+    Condition: UseGlobalAccelerator
+    Properties:
+      Name: !Sub "${AWS::StackName}-ga"
+      IpAddressType: IPV4
+      Enabled: true
+
+  GlobalAcceleratorListener:
+    Type: AWS::GlobalAccelerator::Listener
+    Condition: UseGlobalAccelerator
+    Properties:
+      AcceleratorArn: !Ref GlobalAccelerator
+      Protocol: TCP
+      ClientAffinity: SOURCE_IP
+      PortRanges:
+        - FromPort: 1935
+          ToPort: 1935
+        - FromPort: 443
+          ToPort: 443
+
+  GlobalAcceleratorEndpointGroup:
+    Type: AWS::GlobalAccelerator::EndpointGroup
+    Condition: UseGlobalAccelerator
+    Properties:
+      ListenerArn: !Ref GlobalAcceleratorListener
+      EndpointGroupRegion: !Ref AWS::Region
+      EndpointConfigurations:
+        - EndpointId: !Ref IngestNlb
+          Weight: 100
+          ClientIPPreservationEnabled: true
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${AWS::StackName}-lt"
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref IngestSecurityGroup
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+          HttpPutResponseHopLimit: 1
+        Monitoring:
+          Enabled: true
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+
+            # Tune kernel socket buffers for high-throughput QUIC/UDP egress and RTMP/TCP ingest.
+            cat <<'SYSCTL' > /etc/sysctl.d/99-moq-ingest.conf
+            net.core.rmem_max = 16777216
+            net.core.wmem_max = 16777216
+            net.core.rmem_default = 1048576
+            net.core.wmem_default = 1048576
+            net.core.default_qdisc = fq
+            net.ipv4.tcp_congestion_control = bbr
+            SYSCTL
+            sysctl --system
+
+            useradd --system --no-create-home moq || true
+            mkdir -p /etc/moq-ingest
+            chmod 750 /etc/moq-ingest
+
+            BINARY_URL="${BinaryUrl}"
+            if [[ -n "$BINARY_URL" ]]; then
+              if [[ "$BINARY_URL" == s3://* ]]; then
+                aws s3 cp "$BINARY_URL" /tmp/moq-ingest.download
+              else
+                curl -fsSL "$BINARY_URL" -o /tmp/moq-ingest.download
+              fi
+              if [[ "$BINARY_URL" == *.tar.gz ]]; then
+                tar -xzf /tmp/moq-ingest.download -C /usr/local/bin moq-ingest
+              else
+                install -m 0755 /tmp/moq-ingest.download /usr/local/bin/moq-ingest
+              fi
+              rm -f /tmp/moq-ingest.download
+            else
+              dnf install -y git gcc pkgconfig openssl-devel
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="/root/.cargo/bin:$PATH"
+              git clone --depth 1 https://github.com/moq-dev/moq-ingest.git /tmp/moq-ingest-src
+              cd /tmp/moq-ingest-src
+              cargo build --release
+              install -m 0755 target/release/moq-ingest /usr/local/bin/moq-ingest
+              rm -rf /tmp/moq-ingest-src
+            fi
+
+            CONFIG_B64="${ConfigTomlBase64}"
+            if [[ -n "$CONFIG_B64" ]]; then
+              echo "$CONFIG_B64" | base64 -d > /etc/moq-ingest/config.toml
+            else
+              cat <<'CFG' > /etc/moq-ingest/config.toml
+            [rtmp]
+            bind = "0.0.0.0:1935"
+
+            [admin]
+            bind = "0.0.0.0:8080"
+            CFG
+              if [[ -n "${AdminToken}" ]]; then
+                printf 'token = "%s"\n' "${AdminToken}" >> /etc/moq-ingest/config.toml
+              fi
+              if [[ -n "${RouteWebhookUrl}" || -n "${EventWebhookUrl}" ]]; then
+                printf '\n[webhook]\n' >> /etc/moq-ingest/config.toml
+                [[ -n "${RouteWebhookUrl}" ]] && printf 'route_url = "%s"\n' "${RouteWebhookUrl}" >> /etc/moq-ingest/config.toml
+                [[ -n "${EventWebhookUrl}" ]] && printf 'event_url = "%s"\n' "${EventWebhookUrl}" >> /etc/moq-ingest/config.toml
+                [[ -n "${WebhookBearerToken}" ]] && printf 'bearer_token = "%s"\n' "${WebhookBearerToken}" >> /etc/moq-ingest/config.toml
+              fi
+              if [[ -z "${RouteWebhookUrl}" && ( -n "${MoqTargetUrl}" || -n "${RtmpBackupUrl}" ) ]]; then
+                cat <<'ROUTE' >> /etc/moq-ingest/config.toml
+
+            [[routes]]
+            app = "*"
+            stream_key = "*"
+            ROUTE
+                if [[ -n "${MoqTargetUrl}" ]]; then
+                  cat <<EOF >> /etc/moq-ingest/config.toml
+
+            [[routes.targets]]
+            id = "moq-primary"
+            group = "moq"
+            role = "active"
+            kind = "moq"
+            url = "${MoqTargetUrl}"
+            broadcast = "${MoqTargetBroadcast}"
+            EOF
+                fi
+                if [[ -n "${RtmpBackupUrl}" ]]; then
+                  cat <<EOF >> /etc/moq-ingest/config.toml
+
+            [[routes.targets]]
+            id = "rtmp-backup"
+            group = "rtmp"
+            role = "${RtmpBackupRole}"
+            kind = "rtmp"
+            url = "${RtmpBackupUrl}"
+            EOF
+                fi
+              fi
+            fi
+
+            chown -R root:moq /etc/moq-ingest
+            chmod 640 /etc/moq-ingest/config.toml
+
+            cat <<'UNIT' > /etc/systemd/system/moq-ingest.service
+            [Unit]
+            Description=moq-ingest RTMP(S) to MoQ and RTMP failover router
+            After=network-online.target
+            Wants=network-online.target
+
+            [Service]
+            Type=simple
+            User=moq
+            Group=moq
+            ExecStart=/usr/local/bin/moq-ingest --config /etc/moq-ingest/config.toml --log-json
+            Restart=always
+            RestartSec=2
+            LimitNOFILE=1048576
+
+            [Install]
+            WantedBy=multi-user.target
+            UNIT
+
+            systemctl daemon-reload
+            systemctl enable --now moq-ingest.service
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      VPCZoneIdentifier:
+        - !Ref PublicSubnetA
+        - !Ref PublicSubnetB
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinCapacity
+      MaxSize: !Ref MaxCapacity
+      DesiredCapacity: !Ref DesiredCapacity
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      TargetGroupARNs:
+        - !Ref RtmpTargetGroup
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-node"
+          PropagateAtLaunch: true
+
+  CpuScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 65.0
+
+Outputs:
+  IngestNlbDns:
+    Description: Network Load Balancer DNS name for RTMP(S) ingest.
+    Value: !GetAtt IngestNlb.DNSName
+
+  RtmpIngestUrl:
+    Description: Plaintext RTMP ingest endpoint.
+    Value: !Sub "rtmp://${IngestNlb.DNSName}:1935/live"
+
+  RtmpsIngestUrl:
+    Condition: HasCertificate
+    Description: TLS-terminated RTMPS ingest endpoint (point your CNAME/ALIAS at IngestNlbDns).
+    Value: !Sub "rtmps://${IngestNlb.DNSName}:443/live"
+
+  GlobalAcceleratorDns:
+    Condition: UseGlobalAccelerator
+    Description: AWS Global Accelerator anycast DNS name.
+    Value: !GetAtt GlobalAccelerator.DnsName
+
+  AdminSecurityGroupId:
+    Description: Security group attached to ingest instances (port 8080 admin API).
+    Value: !Ref IngestSecurityGroup
+
+  AutoScalingGroupName:
+    Description: Auto Scaling Group running moq-ingest nodes.
+    Value: !Ref AutoScalingGroup
