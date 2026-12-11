@@ -135,7 +135,7 @@ curl -X DELETE http://127.0.0.1:8080/v1/break-glass \
 
 [`deploy/aws/cloudformation.yaml`](deploy/aws/cloudformation.yaml) deploys a complete self-hosted ingest stack:
 
-- **Network Load Balancer** (`:1935` TCP RTMP + optional `:443` ACM-terminated TLS RTMPS) with HTTP health checks on `:8080/healthz`
+- **Network Load Balancer** (`:1935` TCP RTMP, which `EnablePlaintextRtmp=false` removes, plus optional `:443` ACM-terminated TLS RTMPS) with HTTP health checks on `:8080/healthz`
 - **EC2 Graviton (`c7g.medium`) Auto Scaling Group** tuned for QUIC UDP egress and TCP BBR ingest, with IMDSv2 enforced and SSM Session Manager access (no SSH port needed)
 - **Optional AWS Global Accelerator** (`EnableGlobalAccelerator=true`) for anycast static IPs and AWS backbone last-mile RTMP contribution
 
@@ -152,6 +152,27 @@ aws cloudformation deploy \
     RtmpBackupRole=standby \
     EnableGlobalAccelerator=false
 ```
+
+The simplified parameters above (and `ConfigTomlBase64`) are `NoEcho`, but CloudFormation still embeds them in the launch template's UserData, readable by anyone with `ec2:DescribeLaunchTemplateVersions`. For production credentials, store the full `config.toml` in SSM Parameter Store instead and require TLS:
+
+```bash
+aws ssm put-parameter --name /moq-ingest/config --type SecureString \
+  --key-id "$KMS_KEY_ARN" --value file://config.toml
+
+aws cloudformation deploy \
+  --stack-name moq-ingest \
+  --template-file deploy/aws/cloudformation.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides \
+    ConfigSsmParameter=/moq-ingest/config \
+    ConfigSsmKmsKeyArn="$KMS_KEY_ARN" \
+    CertificateArn="$ACM_CERTIFICATE_ARN" \
+    EnablePlaintextRtmp=false
+```
+
+- **`ConfigSsmParameter`**: each instance fetches the parameter at boot and fails to start if it can't. The instance role may read only that parameter and decrypt only with `ConfigSsmKmsKeyArn` (via SSM). It gets Session Manager access without `AmazonSSMManagedInstanceCore`'s account-wide parameter reads. To keep other principals in the account from decrypting the config, deny `kms:Decrypt` in the key policy to everyone except the `InstanceRoleArn` output and your operators.
+- **`EnablePlaintextRtmp=false`**: removes the public `:1935` listener. Instances accept `:1935` only from inside the VPC, so stream keys reach the stack only over RTMPS on `:443`. The NLB then forwards from its private addresses, so moq-ingest sees the NLB's address as the peer rather than the encoder's.
+- **Config changes and rotation**: a stack update writes a new launch template version but leaves running instances alone. Roll config out without dropping live encoders: raise `DesiredCapacity` by one, wait for the new instance to pass `/healthz`, then move the old instance to Standby with `aws autoscaling enter-standby --should-decrement-desired-capacity`. The target group keeps established connections open after deregistration, so broadcasters stay on the old instance until they stop. Terminate the old instance once `GET /v1/streams` on it is empty. When idle, `aws autoscaling start-instance-refresh` does the same with less ceremony.
 
 ## License
 

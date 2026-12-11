@@ -11,6 +11,8 @@ Metadata:
           default: Ingest & Routing Configuration
         Parameters:
           - BinaryUrl
+          - ConfigSsmParameter
+          - ConfigSsmKmsKeyArn
           - ConfigTomlBase64
           - RouteWebhookUrl
           - EventWebhookUrl
@@ -24,6 +26,7 @@ Metadata:
           default: TLS & Global Ingress
         Parameters:
           - CertificateArn
+          - EnablePlaintextRtmp
           - EnableGlobalAccelerator
           - AllowedAdminCidr
       - Label:
@@ -87,6 +90,17 @@ Parameters:
       Optional ACM certificate ARN for RTMPS TLS termination on NLB port 443.
       Leave empty to expose plaintext RTMP on port 1935 only.
 
+  EnablePlaintextRtmp:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: >
+      Expose plaintext RTMP on public NLB port 1935. Set to "false" (requires CertificateArn)
+      so stream keys only cross the internet inside RTMPS: the 1935 listener is removed and
+      instances accept port 1935 only from inside the VPC (the NLB's private addresses).
+
   EnableGlobalAccelerator:
     Type: String
     Default: "false"
@@ -110,13 +124,31 @@ Parameters:
     Default: ""
     Description: Bearer token required on /v1/* and /metrics admin endpoints.
 
+  ConfigSsmParameter:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^/[a-zA-Z0-9_.\\-/]+$"
+    Description: >
+      Optional SSM Parameter Store name (starting with "/") holding the full config.toml,
+      ideally as a SecureString. Each instance fetches it at boot, so secrets never appear in
+      the LaunchTemplate UserData. Overrides every other config parameter below; leave
+      ConfigTomlBase64 empty when set.
+
+  ConfigSsmKmsKeyArn:
+    Type: String
+    Default: ""
+    Description: >
+      ARN of the customer-managed KMS key encrypting ConfigSsmParameter. Instances may decrypt
+      with this key only. Leave empty for a String parameter or the AWS managed aws/ssm key.
+
   ConfigTomlBase64:
     Type: String
     NoEcho: true
     Default: ""
     Description: >
       Optional base64-encoded full config.toml. When provided, overrides the simplified
-      webhook/static route parameters below.
+      webhook/static route parameters below. NoEcho hides it from the console, but it is
+      still embedded in the LaunchTemplate UserData; prefer ConfigSsmParameter for secrets.
 
   RouteWebhookUrl:
     Type: String
@@ -165,9 +197,29 @@ Parameters:
       Role of the static RTMP backup target: `active` (dual-publish) or `standby`
       (auto-failover + break-glass hot-attach).
 
+Rules:
+  PlaintextOrTls:
+    RuleCondition: !Equals [!Ref EnablePlaintextRtmp, "false"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CertificateArn, ""]]
+        AssertDescription: EnablePlaintextRtmp=false requires CertificateArn, or the stack has no ingest listener.
+  OneConfigSource:
+    RuleCondition: !Not [!Equals [!Ref ConfigSsmParameter, ""]]
+    Assertions:
+      - Assert: !Equals [!Ref ConfigTomlBase64, ""]
+        AssertDescription: Set ConfigSsmParameter or ConfigTomlBase64, not both.
+  KmsKeyNeedsParameter:
+    RuleCondition: !Not [!Equals [!Ref ConfigSsmKmsKeyArn, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ConfigSsmParameter, ""]]
+        AssertDescription: ConfigSsmKmsKeyArn requires ConfigSsmParameter.
+
 Conditions:
   HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
+  PlaintextRtmp: !Equals [!Ref EnablePlaintextRtmp, "true"]
   UseGlobalAccelerator: !Equals [!Ref EnableGlobalAccelerator, "true"]
+  HasConfigSsm: !Not [!Equals [!Ref ConfigSsmParameter, ""]]
+  HasConfigSsmKmsKey: !Not [!Equals [!Ref ConfigSsmKmsKeyArn, ""]]
 
 Resources:
   Vpc:
@@ -252,8 +304,11 @@ Resources:
         - IpProtocol: tcp
           FromPort: 1935
           ToPort: 1935
-          CidrIp: 0.0.0.0/0
-          Description: Incoming RTMP from NLB (client IP preserved)
+          CidrIp: !If [PlaintextRtmp, 0.0.0.0/0, 10.42.0.0/16]
+          Description: !If
+            - PlaintextRtmp
+            - Incoming RTMP from NLB (client IP preserved)
+            - Incoming RTMP from NLB TLS listener (private NLB addresses only)
         - IpProtocol: tcp
           FromPort: 8080
           ToPort: 8080
@@ -286,8 +341,47 @@ Resources:
               Service: ec2.amazonaws.com
             Action: sts:AssumeRole
       ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
-        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy"
+      Policies:
+        # Session Manager only, instead of AmazonSSMManagedInstanceCore's account-wide
+        # ssm:GetParameter(s), so instances read no parameter but their own config.
+        - PolicyName: session-manager
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                  - ec2messages:AcknowledgeMessage
+                  - ec2messages:DeleteMessage
+                  - ec2messages:FailMessage
+                  - ec2messages:GetEndpoint
+                  - ec2messages:GetMessages
+                  - ec2messages:SendReply
+                Resource: "*"
+        - !If
+          - HasConfigSsm
+          - PolicyName: config-parameter
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: ssm:GetParameter
+                  Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ConfigSsmParameter}"
+                - !If
+                  - HasConfigSsmKmsKey
+                  - Effect: Allow
+                    Action: kms:Decrypt
+                    Resource: !Ref ConfigSsmKmsKeyArn
+                    Condition:
+                      StringEquals:
+                        kms:ViaService: !Sub "ssm.${AWS::Region}.amazonaws.com"
+                  - !Ref AWS::NoValue
+          - !Ref AWS::NoValue
 
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
@@ -325,11 +419,18 @@ Resources:
       TargetGroupAttributes:
         - Key: deregistration_delay.timeout_seconds
           Value: "30"
+        # Keep live encoders connected after deregistration (ASG Standby, scale-in) so a
+        # node drains by its broadcasters finishing rather than by a forced disconnect.
+        - Key: deregistration_delay.connection_termination.enabled
+          Value: "false"
+        # Without the plaintext listener, instances accept 1935 only from the NLB's private
+        # addresses, so the TLS listener must not forward the encoder's public IP.
         - Key: preserve_client_ip.enabled
-          Value: "true"
+          Value: !If [PlaintextRtmp, "true", "false"]
 
   RtmpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: PlaintextRtmp
     Properties:
       LoadBalancerArn: !Ref IngestNlb
       Protocol: TCP
@@ -367,11 +468,14 @@ Resources:
       AcceleratorArn: !Ref GlobalAccelerator
       Protocol: TCP
       ClientAffinity: SOURCE_IP
-      PortRanges:
-        - FromPort: 1935
-          ToPort: 1935
-        - FromPort: 443
-          ToPort: 443
+      PortRanges: !If
+        - PlaintextRtmp
+        - - FromPort: 1935
+            ToPort: 1935
+          - FromPort: 443
+            ToPort: 443
+        - - FromPort: 443
+            ToPort: 443
 
   GlobalAcceleratorEndpointGroup:
     Type: AWS::GlobalAccelerator::EndpointGroup
@@ -452,8 +556,12 @@ Resources:
               rm -rf /tmp/moq-ingest-src
             fi
 
+            CONFIG_SSM="${ConfigSsmParameter}"
             CONFIG_B64="${ConfigTomlBase64}"
-            if [[ -n "$CONFIG_B64" ]]; then
+            if [[ -n "$CONFIG_SSM" ]]; then
+              (umask 027 && aws ssm get-parameter --region "${AWS::Region}" --name "$CONFIG_SSM" \
+                --with-decryption --query Parameter.Value --output text > /etc/moq-ingest/config.toml)
+            elif [[ -n "$CONFIG_B64" ]]; then
               echo "$CONFIG_B64" | base64 -d > /etc/moq-ingest/config.toml
             else
               cat <<'CFG' > /etc/moq-ingest/config.toml
@@ -567,6 +675,7 @@ Outputs:
     Value: !GetAtt IngestNlb.DNSName
 
   RtmpIngestUrl:
+    Condition: PlaintextRtmp
     Description: Plaintext RTMP ingest endpoint.
     Value: !Sub "rtmp://${IngestNlb.DNSName}:1935/live"
 
@@ -587,3 +696,7 @@ Outputs:
   AutoScalingGroupName:
     Description: Auto Scaling Group running moq-ingest nodes.
     Value: !Ref AutoScalingGroup
+
+  InstanceRoleArn:
+    Description: IAM role of ingest instances, for a KMS key policy restricting ConfigSsmKmsKeyArn.
+    Value: !GetAtt InstanceRole.Arn
