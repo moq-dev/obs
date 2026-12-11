@@ -17,8 +17,10 @@ gate *args:
     fi
     exec quest test --tier gate "$@"
 
-# Alias for the merge gate.
-alias ci := gate
+# Run the merge gate (matches .githooks/pre-push's recipe check).
+[positional-arguments]
+ci *args:
+    @just gate "$@"
 
 # Run formatting, lint, and static checks.
 [positional-arguments]
