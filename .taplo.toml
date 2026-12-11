@@ -1,0 +1,6 @@
+exclude = ["**/target/**", "**/node_modules/**", "**/.direnv/**", "**/.worktrees/**", "**/.tmp/**", "**/.venv/**"]
+
+[formatting]
+indent_string = "    "
+column_width = 150
+align_comments = false

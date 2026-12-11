@@ -1,0 +1,257 @@
+//! Configuration file schema and defaults for `moq-ingest`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::target::TargetRole;
+
+/// Root configuration loaded from TOML (with CLI/env overrides).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Config {
+	#[serde(default)]
+	pub rtmp: RtmpConfig,
+	#[serde(default)]
+	pub admin: AdminConfig,
+	#[serde(default)]
+	pub failover: FailoverConfig,
+	#[serde(default)]
+	pub moq: MoqConfig,
+	#[serde(default)]
+	pub webhook: WebhookConfig,
+	/// Static routing rules used when no routing webhook is configured (or as fallback).
+	#[serde(default)]
+	pub routes: Vec<StaticRoute>,
+}
+
+/// Incoming RTMP(S) listener settings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RtmpConfig {
+	/// TCP bind address for incoming RTMP/RTMPS encoders.
+	#[serde(default = "default_rtmp_bind")]
+	pub bind: SocketAddr,
+	/// Optional TLS certificate/key for direct RTMPS termination. Leave unset when
+	/// terminating TLS at an upstream load balancer (e.g. AWS NLB with ACM).
+	#[serde(default)]
+	pub tls: Option<TlsConfig>,
+	/// Maximum concurrent live streams admitted by this node.
+	#[serde(default = "default_max_streams")]
+	pub max_streams: usize,
+}
+
+impl Default for RtmpConfig {
+	fn default() -> Self {
+		Self {
+			bind: default_rtmp_bind(),
+			tls: None,
+			max_streams: default_max_streams(),
+		}
+	}
+}
+
+/// TLS certificate configuration for direct RTMPS termination.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TlsConfig {
+	pub cert: PathBuf,
+	pub key: PathBuf,
+	/// If `true`, refuse plaintext RTMP clients; if `false`, serve RTMP and RTMPS on one port.
+	#[serde(default = "default_true")]
+	pub required: bool,
+}
+
+/// HTTP Admin / Break-Glass API and health check server settings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminConfig {
+	/// HTTP bind address (bind to loopback or private VPC interface).
+	#[serde(default = "default_admin_bind")]
+	pub bind: SocketAddr,
+	/// Optional Bearer token required on `/v1/*` routes (`/healthz` stays open for load balancers).
+	#[serde(default)]
+	pub token: Option<String>,
+}
+
+impl Default for AdminConfig {
+	fn default() -> Self {
+		Self {
+			bind: default_admin_bind(),
+			token: None,
+		}
+	}
+}
+
+/// Failover, timeout, and queue-isolation timings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FailoverConfig {
+	/// Timeout for dialing and handshaking an outbound MoQ or RTMP target.
+	#[serde(default = "default_dial_timeout_ms")]
+	pub dial_timeout_ms: u64,
+	/// Write deadline for a stalled outbound RTMP forward target.
+	#[serde(default = "default_write_timeout_ms")]
+	pub write_timeout_ms: u64,
+	/// Promote standby targets if all active targets remain unhealthy for this long.
+	#[serde(default = "default_failover_after_ms")]
+	pub failover_after_ms: u64,
+	/// Minimum reconnect backoff delay.
+	#[serde(default = "default_reconnect_min_ms")]
+	pub reconnect_min_ms: u64,
+	/// Maximum reconnect backoff delay.
+	#[serde(default = "default_reconnect_max_ms")]
+	pub reconnect_max_ms: u64,
+	/// Per-target bounded message queue capacity. Prevents a stalled target from
+	/// backpressuring the incoming RTMP connection or sibling targets.
+	#[serde(default = "default_target_queue_capacity")]
+	pub target_queue_capacity: usize,
+}
+
+impl Default for FailoverConfig {
+	fn default() -> Self {
+		Self {
+			dial_timeout_ms: default_dial_timeout_ms(),
+			write_timeout_ms: default_write_timeout_ms(),
+			failover_after_ms: default_failover_after_ms(),
+			reconnect_min_ms: default_reconnect_min_ms(),
+			reconnect_max_ms: default_reconnect_max_ms(),
+			target_queue_capacity: default_target_queue_capacity(),
+		}
+	}
+}
+
+impl FailoverConfig {
+	pub fn dial_timeout(&self) -> Duration {
+		Duration::from_millis(self.dial_timeout_ms)
+	}
+	pub fn write_timeout(&self) -> Duration {
+		Duration::from_millis(self.write_timeout_ms)
+	}
+	pub fn failover_after(&self) -> Duration {
+		Duration::from_millis(self.failover_after_ms)
+	}
+	pub fn reconnect_min(&self) -> Duration {
+		Duration::from_millis(self.reconnect_min_ms)
+	}
+	pub fn reconnect_max(&self) -> Duration {
+		Duration::from_millis(self.reconnect_max_ms)
+	}
+}
+
+/// MoQ client transport settings.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MoqConfig {
+	/// Disable TLS certificate verification for local development against self-signed relays.
+	#[serde(default)]
+	pub tls_disable_verify: bool,
+}
+
+/// Optional HTTP routing and lifecycle event webhooks.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebhookConfig {
+	/// Called on incoming RTMP publish (`POST`) to authenticate and return target destinations.
+	#[serde(default)]
+	pub route_url: Option<Url>,
+	/// Called asynchronously (`POST`) on stream lifecycle, target failure, and failover events.
+	#[serde(default)]
+	pub event_url: Option<Url>,
+	/// Optional `Authorization: Bearer <token>` header sent to webhooks.
+	#[serde(default)]
+	pub bearer_token: Option<String>,
+	/// HTTP request timeout for webhook calls.
+	#[serde(default = "default_webhook_timeout_ms")]
+	pub timeout_ms: u64,
+	/// If `true`, fall back to `[[routes]]` when `route_url` is unreachable. Default `false`
+	/// (fail closed).
+	#[serde(default)]
+	pub fallback_to_static: bool,
+}
+
+impl Default for WebhookConfig {
+	fn default() -> Self {
+		Self {
+			route_url: None,
+			event_url: None,
+			bearer_token: None,
+			timeout_ms: default_webhook_timeout_ms(),
+			fallback_to_static: false,
+		}
+	}
+}
+
+impl WebhookConfig {
+	pub fn timeout(&self) -> Duration {
+		Duration::from_millis(self.timeout_ms)
+	}
+}
+
+/// One static route matching an RTMP app / stream key to one or more output targets.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StaticRoute {
+	/// Optional RTMP app filter (`None` or `"*"` matches any app).
+	#[serde(default)]
+	pub app: Option<String>,
+	/// Optional RTMP stream key filter (`None` or `"*"` matches any stream key).
+	#[serde(default)]
+	pub stream_key: Option<String>,
+	/// Targets to publish to; supports `{app}` and `{stream_key}` interpolation in URLs/broadcasts.
+	pub targets: Vec<StaticTarget>,
+}
+
+/// Target template in a [`StaticRoute`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StaticTarget {
+	pub id: String,
+	#[serde(default = "default_group")]
+	pub group: String,
+	#[serde(default)]
+	pub role: TargetRole,
+	#[serde(default)]
+	pub required: bool,
+	/// `"moq"` or `"rtmp"`.
+	pub kind: String,
+	/// Target URL template (supports `{app}` and `{stream_key}`).
+	pub url: String,
+	/// Broadcast path template for `kind = "moq"`.
+	#[serde(default)]
+	pub broadcast: String,
+	/// Explicit stream key template for `kind = "rtmp"`.
+	#[serde(default)]
+	pub stream_key: Option<String>,
+}
+
+fn default_rtmp_bind() -> SocketAddr {
+	"0.0.0.0:1935".parse().unwrap()
+}
+fn default_admin_bind() -> SocketAddr {
+	"127.0.0.1:8080".parse().unwrap()
+}
+fn default_max_streams() -> usize {
+	10_000
+}
+fn default_dial_timeout_ms() -> u64 {
+	5_000
+}
+fn default_write_timeout_ms() -> u64 {
+	10_000
+}
+fn default_failover_after_ms() -> u64 {
+	3_000
+}
+fn default_reconnect_min_ms() -> u64 {
+	500
+}
+fn default_reconnect_max_ms() -> u64 {
+	15_000
+}
+fn default_target_queue_capacity() -> usize {
+	512
+}
+fn default_webhook_timeout_ms() -> u64 {
+	3_000
+}
+fn default_group() -> String {
+	"default".to_string()
+}
+fn default_true() -> bool {
+	true
+}

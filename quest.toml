@@ -1,0 +1,107 @@
+[repo]
+cache = ["devShells.default"]
+shell = ["rust-toolchain.toml"]
+
+# Read-only formatter checks so concurrent gate tasks never read mutated files.
+[tests.format]
+tier = "gate"
+run = """
+listed() {
+	git ls-files -z --cached --others --exclude-standard -- "$@" | while IFS= read -r -d '' file; do
+		if [[ -e $file ]]; then printf '%s\\0' "$file"; fi
+	done
+}
+listed '*.nix' | xargs -0 -r nixfmt --check
+listed '*.sh' .envrc | xargs -0 -r shfmt -d
+taplo fmt --check
+cargo fmt --all --check
+biome format .
+"""
+
+[tests.quest-check]
+tier = "gate"
+run = "quest check"
+
+[tests.quest-lint]
+tier = "gate"
+run = "quest lint"
+
+[tests.actionlint]
+tier = "gate"
+paths = [".github/"]
+run = """
+actionlint
+zizmor --offline .github
+"""
+
+[tests.rust-clippy]
+tier = "gate"
+workspace = "cargo"
+caches = ["mbx"]
+run = "cargo clippy --locked --all-targets $QUEST_CARGO_PACKAGES -- -D warnings"
+
+[tests.rust-test]
+tier = "gate"
+workspace = "cargo"
+caches = ["mbx"]
+run = "cargo nextest run --locked --no-tests=pass $QUEST_CARGO_PACKAGES"
+
+[tests.rust-lint]
+tier = "gate"
+paths = ["Cargo.toml", "Cargo.lock", "ingest/Cargo.toml", "deny.toml", "ingest/**/*.rs"]
+run = """
+cargo shear --deny-warnings
+cargo sort --workspace --check --no-format
+cargo deny --locked --offline check licenses bans sources
+"""
+
+[tests.ts-biome]
+tier = "gate"
+paths = ["js/**/*.ts", "js/**/*.json", "package.json", "biome.jsonc", ".quest/biome-base.jsonc"]
+run = "biome check --error-on-warnings ."
+
+[tests.ts-tsc]
+tier = "gate"
+paths = [
+    "js/**/*.ts",
+    "js/tsconfig.json",
+    "js/tsconfig.build.json",
+    "tsconfig.json",
+    ".quest/tsconfig.json",
+    "package.json",
+    "js/package.json",
+    "bun.lock",
+]
+run = """
+bun install --frozen-lockfile
+bun run --cwd js check
+"""
+
+[setup.moq-cpp]
+inputs = ["flake.nix", "flake.lock", "plugin/sh/moq.sh"]
+run = "plugin/sh/moq.sh >/dev/null"
+
+[tests.ts-test]
+tier = "gate"
+paths = ["js/**/*.ts", "package.json", "js/package.json", "bun.lock"]
+run = """
+bun install --frozen-lockfile
+bun run --cwd js test
+"""
+
+[tests.plugin-check]
+tier = "gate"
+paths = ["plugin/", "flake.nix", "js/src/obs.ts"]
+run = "plugin/sh/check.sh"
+
+[tests.plugin-compile]
+tier = "gate"
+paths = ["plugin/", "flake.nix", "flake.lock"]
+after = ["moq-cpp"]
+run = "plugin/sh/compile.sh"
+
+[tests.plugin-unit]
+tier = "gate"
+paths = ["plugin/", "flake.nix", "flake.lock"]
+after = ["moq-cpp"]
+run = "plugin/sh/unit.sh plain"

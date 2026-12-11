@@ -1,0 +1,61 @@
+#!/usr/bin/env just --justfile
+# OBS Studio plugin for MoQ.
+#
+# `just plugin compile` type-checks the sources on any platform with nothing to
+# download. The recipes below build a loadable plugin, which is a bigger ask:
+#
+# Linux:   `nix develop .#obs` provides obs-studio/qt6/ffmpeg/cmake, then `just plugin build`.
+# macOS:   native, NOT nix. Needs full Xcode; run outside `nix develop` (its
+#          toolchain breaks the Xcode build). `just plugin setup` downloads
+#          libobs/Qt6/ffmpeg via buildspec.json (obs-deps).
+# Windows: needs Visual Studio 2022; same buildspec download (run from Git Bash).
+
+set quiet
+
+# List all of the available commands.
+default:
+    just --list
+
+# Configure via CMake presets. MOQ_LOCAL defaults to the dev shell's pinned moq source;
+# pass `path=/some/moq` to override it.
+setup preset="" path="":
+    cmake --preset "$(sh/preset.sh '{{ preset }}')" {{ if path == "" { "" } else { "-DMOQ_LOCAL=" + quote(path) } }}
+
+# Build via CMake presets. Run `just plugin setup` first.
+build preset="":
+    cmake --build --preset "$(sh/preset.sh '{{ preset }}')"
+
+# Type-check every plugin source and unit test, without linking or an obs-deps
+# download.
+compile:
+    sh/compile.sh
+
+# Compile and link the plugin the way CI does, against the `.#obs` shell's own
+# libobs/Qt6/ffmpeg, then run the unit tests (Linux-only: nixpkgs has obs-studio).
+ci preset="":
+    cmake --preset "$(sh/preset.sh '{{ preset }}' ci)" -DCMAKE_BUILD_TYPE=Debug
+    cmake --build --preset "$(sh/preset.sh '{{ preset }}' ci)"
+    sh/unit.sh
+
+# Unit-test the plugin sources against stubbed libobs and ffmpeg and the real
+# moq-ffi, under ThreadSanitizer.
+test:
+    sh/test.sh
+
+# Unit-test the plugin sources without ThreadSanitizer.
+unit:
+    sh/unit.sh plain
+
+# Lint formatting and the OBS version pins.
+check:
+    sh/check.sh
+
+# Auto-fix formatting.
+fix:
+    sh/fix.sh
+
+# Build and package the obs-moq plugin for release.
+[no-cd]
+[positional-arguments]
+package *args:
+    {{ quote(justfile_directory() / "plugin/build.sh") }} "$@"

@@ -1,23 +1,32 @@
-> [!WARNING]
-> **This repository is deprecated.** Development has moved to [moq-dev/moq](https://github.com/moq-dev/moq) under [`cpp/obs`](https://github.com/moq-dev/moq/tree/main/cpp/obs). Please use that repository instead.
+# moq-dev/obs
 
-# obs-moq
+Backwards compatibility with existing [OBS Studio](https://obsproject.com/) clients to migrate live contribution workflows to **Media over QUIC (MoQ)**.
 
-**obs-moq** is an [OBS Studio](https://obsproject.com/) plugin that enables streaming via the **Media over QUIC (MoQ)** protocol. This plugin allows you to publish live audio and video streams to a MoQ relay or server directly from OBS, and to consume MoQ broadcasts as an OBS source.
+This repository ships both the **client-side** and **server-side** components for adopting MoQ alongside existing OBS and RTMP(S) deployments:
 
-## Features
+| Component | Path | Purpose |
+| --- | --- | --- |
+| **OBS Studio plugin** (`obs-moq`) | [`plugin/`](plugin/) | Native MoQ output, MoQ source, and Qt dock for stock OBS Studio 32+ (H.264, HEVC, AV1, AAC, Opus). |
+| **Browser setup SDK** (`@moq/obs`) | [`js/`](js/) | Configure a broadcaster's local OBS Studio from a web page over `obs-websocket` for MoQ or RTMP(S), read live stats, and add MoQ sources. |
+| **Self-hosted RTMP(S) ingest router** (`moq-ingest`) | [`ingest/`](ingest/) | Edge RTMP(S)-to-MoQ converter and verbatim RTMP(S) splitter with per-stream routing webhooks, active-standby failover, zero-disconnect `/v1/break-glass`, Docker, and AWS CloudFormation templates. |
 
-- **Protocol:** Media over QUIC (MoQ)
-- **Video Codecs:** H.264, HEVC (H.265), AV1
-- **Audio Codecs:** AAC, Opus
-- **Low Latency:** Leverages QUIC for efficient and low-latency media transport.
+## Quickstart
 
-## Where it lives now
+Enter the Nix development shell (provides Rust, Bun, CMake, Qt6, FFmpeg, libobs headers, and prebuilt `moq-ffi`):
 
-The plugin is developed in the [moq-dev/moq](https://github.com/moq-dev/moq) monorepo under [`cpp/obs`](https://github.com/moq-dev/moq/tree/main/cpp/obs). It now loads into a **stock** OBS Studio install — the fork that this repository's build instructions required is no longer needed.
+```sh
+nix develop
+just ci
+```
 
-See the [OBS plugin documentation](https://doc.moq.dev/bin/obs) for current build, install, and usage instructions, including prebuilt releases.
+See each component's README for usage and deployment instructions:
+
+- [OBS Studio plugin (`plugin/README.md`)](plugin/README.md)
+- [`@moq/obs` (`js/README.md`)](js/README.md)
+- [`moq-ingest` (`ingest/README.md`)](ingest/README.md)
 
 ## License
 
-See the [LICENSE](LICENSE) file for details.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+
+**Exception:** the OBS Studio plugin under [`plugin/`](plugin/) is licensed under **GPL-2.0-or-later** ([`plugin/LICENSE`](plugin/LICENSE)), because it links OBS Studio's GPL-2.0 `libobs`. Per GPLv2, its presence alongside `ingest/` and `js/` is mere aggregation and does not affect their MIT/Apache-2.0 licensing.

@@ -1,0 +1,27 @@
+# Managed by quest init; edit upstream in kixel-ai/quest.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+trim_trailing_whitespace = true
+insert_final_newline = true
+indent_style = tab
+indent_size = 4
+max_line_length = 120
+
+[*.{yml,yaml,md,nix}]
+indent_style = space
+indent_size = 2
+
+[*.{py,toml}]
+indent_style = space
+indent_size = 4
+
+[{*.sh,.envrc}]
+indent_style = space
+indent_size = 4
+switch_case_indent = true
+
+[{node_modules,target,dist,.venv,.direnv,.worktrees,.tmp}/**]
+ignore = true

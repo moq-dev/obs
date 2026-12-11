@@ -1,0 +1,30 @@
+{
+	"name": "@moq/obs",
+	"type": "module",
+	"version": "0.22.0",
+	"description": "Set up the OBS Studio on the user's own machine from a web page, over obs-websocket.",
+	"license": "(MIT OR Apache-2.0)",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/moq-dev/obs.git",
+		"directory": "js"
+	},
+	"sideEffects": false,
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"scripts": {
+		"build": "rm -rf dist && tsc -b tsconfig.build.json",
+		"check": "tsc --noEmit",
+		"test": "bun test --only-failures"
+	},
+	"dependencies": {
+		"@moq/clock": "^0.22.0",
+		"@moq/signals": "^0.22.0",
+		"zod": "^4.6.7"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.4.5",
+		"typescript": "7.0.2"
+	}
+}

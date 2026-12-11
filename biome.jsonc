@@ -1,0 +1,6 @@
+{
+	"extends": ["./.quest/biome-base.jsonc"],
+	"files": {
+		"includes": ["!**/dist", "!**/node_modules", "!plugin/.deps", "!plugin/build*"]
+	}
+}
