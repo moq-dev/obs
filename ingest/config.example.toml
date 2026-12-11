@@ -1,0 +1,71 @@
+# Example configuration for moq-ingest.
+# Copy to config.toml and run: moq-ingest --config config.toml
+
+[rtmp]
+# Bind address for incoming RTMP/RTMPS encoders.
+# Behind an AWS NLB terminating ACM TLS on :443, keep plaintext on :1935 inside the VPC.
+bind = "0.0.0.0:1935"
+max_streams = 10000
+
+# Uncomment to terminate RTMPS directly inside moq-ingest instead of at a load balancer:
+# [rtmp.tls]
+# cert = "/etc/moq-ingest/fullchain.pem"
+# key = "/etc/moq-ingest/privkey.pem"
+# required = true
+
+[admin]
+# Bind to loopback or a private VPC interface. `/healthz` is unauthenticated for NLB probes;
+# all `/v1/*` and `/metrics` routes require `Authorization: Bearer <token>` when `token` is set.
+bind = "127.0.0.1:8080"
+token = "replace-with-a-strong-random-token"
+
+[failover]
+# Timeout for dialing and handshaking an outbound MoQ or RTMP target.
+dial_timeout_ms = 5000
+# Timeout for a stalled outbound RTMP write.
+write_timeout_ms = 10000
+# If all active targets remain unhealthy for this long, automatically promote standby targets
+# mid-stream on the next video keyframe without dropping the encoder.
+failover_after_ms = 3000
+reconnect_min_ms = 500
+reconnect_max_ms = 15000
+# Per-target bounded queue so one degraded leg never stalls the encoder or sibling legs.
+target_queue_capacity = 512
+
+[moq]
+# Leave false in production (only set true for local self-signed relay tests).
+tls_disable_verify = false
+
+# Optional HTTP webhook for per-broadcaster authentication and dynamic routing.
+# When configured, POSTs { app, stream_key, tc_url, peer } on every incoming publish.
+# [webhook]
+# route_url = "https://api.internal.example.com/ingest/route"
+# event_url = "https://api.internal.example.com/ingest/events"
+# bearer_token = "replace-with-webhook-secret"
+# timeout_ms = 3000
+# fallback_to_static = false
+
+# Static routing rules (used when [webhook].route_url is unset, or when fallback_to_static = true).
+# Supports {app} and {stream_key} interpolation.
+[[routes]]
+app = "live"
+stream_key = "*"
+
+# Primary leg: convert RTMP -> MoQ right on this edge and publish over QUIC.
+[[routes.targets]]
+id = "moq-primary"
+group = "moq"
+role = "active"
+kind = "moq"
+url = "https://cdn.moq.pro/my-project?jwt=REPLACE_WITH_PUBLISH_JWT"
+broadcast = "{app}/{stream_key}.hang"
+
+# Backup leg: verbatim RTMP(S) passthrough (metadata, captions, E-RTMP multitrack preserved).
+# Set role = "active" for active-active dual-publish, or role = "standby" for zero-cost
+# automatic / manual break-glass failover via mid-stream hot-attach.
+[[routes.targets]]
+id = "rtmp-backup"
+group = "rtmp"
+role = "standby"
+kind = "rtmp"
+url = "rtmps://ingest.backup-provider.example.com/app/{stream_key}"

@@ -1,0 +1,9 @@
+[workspace]
+members = ["ingest"]
+resolver = "3"
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "warn"
+
+[profile.dev]
+debug = "line-tables-only"

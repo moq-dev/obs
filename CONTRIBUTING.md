@@ -1,0 +1,37 @@
+# Contributing
+
+This repository uses [Nix](https://nixos.org/) and [just](https://github.com/casey/just) for reproducible development and CI.
+
+## Prerequisites
+
+Enter the development shell:
+
+```sh
+nix develop
+```
+
+On Linux, linking the full OBS Studio plugin (`just plugin ci` / `just plugin build`) uses the `.#obs` shell:
+
+```sh
+nix develop .#obs
+```
+
+## Checks
+
+Run the full merge gate before opening a pull request:
+
+```sh
+just ci
+```
+
+Format all files:
+
+```sh
+just fix
+```
+
+## Licensing
+
+The repository as a whole (`ingest/`, `js/`, and tooling) is dual-licensed under **MIT** or **Apache-2.0** (`LICENSE-MIT`, `LICENSE-APACHE`).
+
+**Exception:** the OBS Studio plugin under `plugin/` is licensed under **GPL-2.0-or-later** (`plugin/LICENSE`), because it links OBS Studio's GPL-2.0 `libobs`. It is a separately distributable work and does not affect the MIT/Apache-2.0 licensing of `ingest/` or `js/`.

@@ -1,0 +1,4 @@
+rules:
+  # actionlint rejects `$/` self-repository references that zizmor suggests.
+  self-repository:
+    disable: true
