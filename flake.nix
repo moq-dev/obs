@@ -110,7 +110,6 @@
                 obs-headers
                 simde
                 qt6.qtbase
-                ffmpeg-headless
                 cmake
                 pkg-config
                 clang-tools
