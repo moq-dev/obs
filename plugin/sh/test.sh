@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unit-test the plugin sources against stubbed libobs and ffmpeg and the real
+# Unit-test the plugin sources against stubbed libobs and the real
 # moq-ffi, under ThreadSanitizer.
 set -euo pipefail
 

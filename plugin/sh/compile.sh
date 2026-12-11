@@ -11,14 +11,11 @@ if ! command -v "$cxx" >/dev/null; then
     echo "no C++ compiler at '$cxx'" >&2
     exit 1
 fi
-for pkgs in "Qt6Widgets Qt6Gui Qt6Core" "libavcodec libavutil libswscale libswresample"; do
-    # shellcheck disable=SC2086
-    if ! pkg-config --exists $pkgs; then
-        echo "missing headers for: $pkgs" >&2
-        echo "run inside 'nix develop', which supplies Qt6 and ffmpeg on every platform" >&2
-        exit 1
-    fi
-done
+if ! pkg-config --exists Qt6Widgets Qt6Gui Qt6Core; then
+    echo "missing headers for: Qt6Widgets Qt6Gui Qt6Core" >&2
+    echo "run inside 'nix develop', which supplies Qt6 on every platform" >&2
+    exit 1
+fi
 
 limit=${CHECK_JOBS:-3}
 if [[ ! "$limit" =~ ^[1-9][0-9]*$ ]]; then
@@ -31,7 +28,6 @@ includes=()
 while IFS= read -r flag; do includes+=("$flag"); done <<<"$includes_raw"
 
 qt=$(pkg-config --cflags Qt6Widgets Qt6Gui Qt6Core)
-ffmpeg=$(pkg-config --cflags libavcodec libavutil libswscale libswresample)
 
 logs=$(mktemp -d)
 declare -A running=()
@@ -48,7 +44,7 @@ while true; do
         # shellcheck disable=SC2086
         (
             "$cxx" -std=c++17 -fsyntax-only -Werror -Wno-unused-command-line-argument \
-                "${includes[@]}" $qt $ffmpeg \
+                "${includes[@]}" $qt \
                 -DMOQ_FRONTEND_API -DMOQ_FRONTEND_ENABLED -DMOQ_VERSION_STRING='"0.0.0"' "${sources[next]}"
             exit
         ) </dev/null >"$logs/$next" 2>&1 &
