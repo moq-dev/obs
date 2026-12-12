@@ -8,6 +8,10 @@ if [[ -z "${MOQ_LOCAL:-}" || ! -f "$MOQ_LOCAL/cpp/moq/CMakeLists.txt" ]]; then
     echo "MOQ_LOCAL must point to a moq checkout containing cpp/moq (run inside 'nix develop')" >&2
     exit 1
 fi
+if ! command -v flock >/dev/null 2>&1; then
+    echo "flock not on PATH; run inside 'nix develop', which supplies it on every platform" >&2
+    exit 1
+fi
 if ! command -v uniffi-bindgen-cpp >/dev/null 2>&1; then
     echo "uniffi-bindgen-cpp not on PATH; run inside 'nix develop', which supplies it" >&2
     exit 1
@@ -23,12 +27,10 @@ build_moq_cpp() {
     cmake --build "$build" --config Release
     cmake --install "$build" --config Release --prefix "$prefix"
 }
-if command -v flock >/dev/null 2>&1; then
-    (
-        flock -x 9
-        build_moq_cpp
-    ) 9>"$repo_root/.tmp/moq-cpp/lock" >&2
-else
-    build_moq_cpp >&2
-fi
+# plugin-compile and plugin-unit run concurrently and both call this script; the
+# lock keeps them from rendering into the shared build directory at once.
+(
+    flock -x 9
+    build_moq_cpp
+) 9>"$repo_root/.tmp/moq-cpp/lock" >&2
 echo "$prefix"
