@@ -468,7 +468,7 @@ void MoQOutput::Reset()
 		identity.clear();
 		last_failure_code = MoQError::None;
 		last_failure_reason.clear();
-		token_refusal.clear();
+		token_refusal.Clear();
 	}
 	connect_time_ms = 0;
 
@@ -627,7 +627,7 @@ void MoQOutput::CopyLastFailure(int *code, std::string *reason)
 std::string MoQOutput::TokenRefusal()
 {
 	std::lock_guard<std::mutex> lock(mutex);
-	return token_refusal;
+	return token_refusal.Reason();
 }
 
 bool MoQOutput::PresentToken(const std::string &token)
@@ -640,15 +640,20 @@ bool MoQOutput::PresentToken(const std::string &token)
 	if (!tokens)
 		return false;
 
-	auto refused = [this](const std::string &reason) {
-		LOG_WARNING("MoQ relay refused the new publish token: %s", reason.c_str());
-		std::lock_guard<std::mutex> lock(mutex);
-		token_refusal = reason;
-	};
+	uint64_t ticket;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		token_refusal.clear();
+		ticket = token_refusal.Present();
 	}
+	auto refused = [this, ticket](const std::string &reason) {
+		bool current;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			current = token_refusal.Refuse(ticket, reason);
+		}
+		if (current)
+			LOG_WARNING("MoQ relay refused the new publish token: %s", reason.c_str());
+	};
 	if (auto set = tokens->set({token}); !set) {
 		attempt->presenting.reset();
 		refused(set.error().to_string());
