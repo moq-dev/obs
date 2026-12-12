@@ -34,7 +34,7 @@ Decided 2026-12-12 (maintainer, /quest-run): apply the pre-start advisor's revis
 4. **Dock (`plugin/src/moq-dock.cpp`, `.h`).**
    - Add **Use MoQ encoders** as a third `encodingMode` entry that creates `moq_h264`/`moq_hevc` and `moq_opus` by id (`bitrate` + `preset` for video; `preset` + audio bitrate for `moq_opus`).
    - Show only video codec (`H.264`, plus `HEVC` when probed), preset (`Low latency`, `Balanced`, `Quality`), and an explicit positive video bitrate field (kbps); hide `latencyMode` and `encodingBox` (Profile / Encoder path / OBS Video codec / Video encoder / Audio codec) so preset names do not collide with `Profile: Quality` or `Encoder latency`.
-   - Enable **Use MoQ encoders** only when both `moq_opus` and `moq_h264` are registered and a runtime probe confirms `moq_h264` opens; probe `moq_hevc` separately to gate the HEVC codec choice.
+   - Enable **Use MoQ encoders** whenever `moq_opus` and `moq_h264` are registered, without eagerly probing encoders on OBS's Qt UI thread during dock startup; probe `moq_h264` and `moq_hevc` (to gate the `HEVC` codec choice) only once **Use MoQ encoders** is selected.
    - Surface any encoder creation failure as a visible start error in the dock `status` label; never silently fall back to OBS encoders.
    - Update the `"Both options use OBS encoders..."` note, persist the new mode/codec/preset/bitrate settings, surface `Applied` (active backend and applied preset/controls) in Stats, and stay compatible with the simulcast ladder work in [moq-dev/obs#67](https://github.com/moq-dev/obs/pull/67) (skip `ApplyEncoderLatency` for `moq_*` ids in `MoQDock::CreateVideoEncoder` while preserving scaled layer creation and per-layer bitrate stepping).
 
