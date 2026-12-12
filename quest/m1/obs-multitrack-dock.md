@@ -13,3 +13,7 @@ Migrated from `moq-dev/moq` (`quest/m3/obs-multitrack-check.md`).
 - Extend `g_ladder` in `plugin/test/moq-output-test.cpp` to assert each rendition advertises its own bitrate in the catalog.
 
 Public API: none. Wire: none.
+
+## Waiting
+
+- Maintainer (PC): Live-run the dock's simulcast on OBS 32.2.2, which needs a desktop OBS with a GPU encoder. Build this PR's plugin (`just plugin setup && just plugin build` on macOS outside `nix develop`, or `nix develop .#obs` then `just plugin build` on Linux) and install it; in a profile set Settings > Stream to WHIP with Simulcast layers = 3 (this writes `Stream1/WHIPSimulcastTotalLayers`), then switch the stream service back; start a local MoQ relay and in the MoQ dock set the relay URL and a path, then Go Live. The check: the OBS log shows `Simulcast layer 1: 1280x720` and `Simulcast layer 2: 640x360` (for a 1920x1080 output), the dock's Stats shows `Simulcast 1280x720 · 640x360`, and `<moq-watch>` on that relay and path lists three video renditions, each with its own bitrate, and plays when switched to each. Paste the log lines and a screenshot into the PR, then delete this quest.

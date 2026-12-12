@@ -6,6 +6,7 @@
 #include <obs.hpp>
 
 #include <memory>
+#include <vector>
 
 #include "moq-dock-stop.h"
 
@@ -45,7 +46,7 @@ private:
 	void SetRunning(bool running);
 	bool CreateConfiguredEncoders();
 	bool CreateCustomEncoders();
-	void CreateVideoEncoder(const char *id, obs_data_t *settings);
+	bool CreateVideoEncoder(const char *id, obs_data_t *settings);
 	void PeelJwtFromRelayUrl();
 	void ClearLiveStats();
 
@@ -93,6 +94,8 @@ private:
 	OBSServiceAutoRelease service;
 	OBSOutputAutoRelease output;
 	OBSEncoderAutoRelease videoEncoder;
+	// The profile's scaled simulcast layers, attached at video encoder slots 1 and up.
+	std::vector<OBSEncoderAutoRelease> simulcastEncoders;
 	OBSEncoderAutoRelease audioEncoder;
 
 	bool running = false;
