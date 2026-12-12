@@ -1,4 +1,4 @@
-# ThreadSanitizer suppressions for `just obs test`.
+# ThreadSanitizer suppressions for `just plugin test`.
 #
 # moq-ffi is Rust built without the sanitizer, so the synchronization inside it
 # (tokio's atomics and parking, the handoffs between its threads) is invisible and
