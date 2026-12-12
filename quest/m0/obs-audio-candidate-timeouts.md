@@ -12,7 +12,3 @@ Migrated from `moq-dev/moq` ([moq-dev/moq#10623](https://github.com/moq-dev/moq/
 2. Fix the source or the test publisher if it never writes the group a Latest join needs.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [OBS restarted sibling rendition audio](/quest/m0/obs-restarted-sibling-audio.md) - sibling `moq-source-test.cpp` audio test failure
