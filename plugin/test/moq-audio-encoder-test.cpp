@@ -186,7 +186,7 @@ std::vector<float> NoiseFrame(uint32_t &state, size_t samples)
 // MoQOutput's conversion of an OBS packet's timestamp to the track's.
 moq::Timestamp PacketTimestamp(const encoder_packet &packet)
 {
-	const int64_t value = packet.pts * packet.timebase_num + packet.timebase_den;
+	const int64_t value = packet.pts + packet.timebase_den;
 	return moq::Timestamp{static_cast<uint64_t>(value), static_cast<uint64_t>(packet.timebase_den)};
 }
 
