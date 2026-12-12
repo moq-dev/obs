@@ -911,6 +911,16 @@ int main()
 			CHECK(high->second == low->second - 1);
 			auto broadcast = relayBroadcast(relay);
 
+			// Each rendition advertises its own encoder's bitrate, not the first one's.
+			auto initial = relayCatalog(broadcast, [&](const moq::Catalog &catalog) {
+				return catalog.video.count(high->first) && catalog.video.count(low->first);
+			});
+			CHECK(initial.has_value());
+			if (initial) {
+				CHECK(initial->video.at(high->first).bitrate.value_or(0) == 8'000'000);
+				CHECK(initial->video.at(low->first).bitrate.value_or(0) == 2'000'000);
+			}
+
 			MoQOutputStatsTest::Retarget(o, VIDEO_ENCODER, moq::RateTarget::kDisabled{});
 			auto disabled = relayCatalog(broadcast, [&](const moq::Catalog &catalog) {
 				auto it = catalog.video.find(high->first);

@@ -9,6 +9,7 @@
 #include "moq-encoder-rate.h"
 #include "moq-quality-defaults.h"
 #include "moq-settings.h"
+#include "moq-simulcast.h"
 #include "logger.h"
 
 #include <obs-module.h>
@@ -894,10 +895,10 @@ bool MoQDock::CreateConfiguredEncoders()
 	obs_data_set_bool(videoSettings, "repeat_headers", true);
 	obs_data_set_int(audioSettings, "bitrate", audioBitrate);
 
-	CreateVideoEncoder(videoId, videoSettings);
+	const bool video = CreateVideoEncoder(videoId, videoSettings);
 	audioEncoder = OBSEncoderAutoRelease(
 		obs_audio_encoder_create(audioId, "moq_dock_audio", audioSettings, audioMixerIdx, nullptr));
-	if (!videoEncoder || !audioEncoder) {
+	if (!video || !audioEncoder) {
 		LOG_ERROR("Failed to create encoders (%s / %s)", videoId, audioId);
 		return false;
 	}
@@ -972,7 +973,7 @@ bool MoQDock::CreateCustomEncoders()
 	obs_data_set_bool(videoSettings, "repeat_headers", true);
 	obs_data_set_int(audioSettings, "bitrate", audioBitrate);
 
-	CreateVideoEncoder(videoId.toUtf8().constData(), videoSettings);
+	const bool video = CreateVideoEncoder(videoId.toUtf8().constData(), videoSettings);
 	size_t audioMixerIdx = 0;
 	if (config_t *config = obs_frontend_get_profile_config()) {
 		const char *mode = config_get_string(config, "Output", "Mode");
@@ -986,7 +987,7 @@ bool MoQDock::CreateCustomEncoders()
 
 	audioEncoder = OBSEncoderAutoRelease(obs_audio_encoder_create(audioId.toUtf8().constData(), "moq_dock_audio",
 								      audioSettings, audioMixerIdx, nullptr));
-	if (!videoEncoder || !audioEncoder) {
+	if (!video || !audioEncoder) {
 		LOG_ERROR("Failed to create custom encoders (%s / %s)", videoId.toUtf8().constData(),
 			  audioId.toUtf8().constData());
 		return false;
@@ -1018,7 +1019,7 @@ bool MoQDock::CreateCustomEncoders()
 	return true;
 }
 
-void MoQDock::CreateVideoEncoder(const char *id, obs_data_t *settings)
+bool MoQDock::CreateVideoEncoder(const char *id, obs_data_t *settings)
 {
 	obs_video_info ovi = {};
 	const double fps = obs_get_video_info(&ovi) && ovi.fps_den ? (double)ovi.fps_num / ovi.fps_den : 0;
@@ -1026,6 +1027,45 @@ void MoQDock::CreateVideoEncoder(const char *id, obs_data_t *settings)
 									       : "Encoder settings unchanged");
 	LOG_INFO("%s", latencySummary.toUtf8().constData());
 	videoEncoder = OBSEncoderAutoRelease(obs_video_encoder_create(id, "moq_dock_video", settings, nullptr));
+	simulcastEncoders.clear();
+	if (!videoEncoder)
+		return false;
+
+	// The profile's WHIP simulcast layer count (Settings > Stream), scaled the way OBS's own
+	// WHIP output scales them, since stock Settings > Stream cannot select moq_service.
+	config_t *config = obs_frontend_get_profile_config();
+	if (!config)
+		return true;
+	const long long total = config_get_int(config, "Stream1", "WHIPSimulcastTotalLayers");
+	int filter = (int)config_get_int(config, "AdvOut", "RescaleFilter");
+	if (filter == OBS_SCALE_DISABLE)
+		filter = OBS_SCALE_BICUBIC;
+	video_t *video = obs_get_video();
+	for (const auto &layer :
+	     SimulcastLadder(total, video_output_get_width(video), video_output_get_height(video))) {
+		if (layer.width == 0 || layer.height == 0) {
+			LOG_ERROR("%lld simulcast layers leave layer %zu with no pixels", total, layer.slot);
+			simulcastEncoders.clear();
+			return false;
+		}
+		OBSDataAutoRelease layerSettings = obs_data_create();
+		obs_data_apply(layerSettings, settings);
+		SimulcastLayerRate(id, layerSettings, layer, total);
+		const std::string name = "moq_dock_video_" + std::to_string(layer.slot);
+		OBSEncoderAutoRelease encoder(obs_video_encoder_create(id, name.c_str(), layerSettings, nullptr));
+		if (!encoder) {
+			LOG_ERROR("Failed to create simulcast layer %zu (%s)", layer.slot, id);
+			simulcastEncoders.clear();
+			return false;
+		}
+		obs_encoder_set_video(encoder, video);
+		obs_encoder_set_scaled_size(encoder, layer.width, layer.height);
+		obs_encoder_set_gpu_scale_type(encoder, (obs_scale_type)filter);
+		LOG_INFO("Simulcast layer %zu: %ux%u, %lld kbps", layer.slot, layer.width, layer.height,
+			 obs_data_get_int(layerSettings, "bitrate"));
+		simulcastEncoders.push_back(std::move(encoder));
+	}
+	return true;
 }
 
 void MoQDock::StartStream()
@@ -1084,6 +1124,8 @@ void MoQDock::StartStream()
 
 	obs_output_set_service(output, service);
 	obs_output_set_video_encoder(output, videoEncoder);
+	for (size_t i = 0; i < simulcastEncoders.size(); i++)
+		obs_output_set_video_encoder2(output, simulcastEncoders[i], i + 1);
 	obs_output_set_audio_encoder(output, audioEncoder, 0);
 
 	signal_handler_connect(obs_output_get_signal_handler(output), "stop", OnOutputStopped, stopCookie.get());
@@ -1098,6 +1140,14 @@ void MoQDock::StartStream()
 		return;
 	}
 
+	if (!simulcastEncoders.empty()) {
+		QStringList sizes;
+		for (const auto &encoder : simulcastEncoders)
+			sizes << QString("%1x%2")
+					 .arg(obs_encoder_get_width(encoder))
+					 .arg(obs_encoder_get_height(encoder));
+		publishSummary += QStringLiteral("\nSimulcast ") + sizes.join(QStringLiteral(" · "));
+	}
 	if (auto *moq = static_cast<MoQOutput *>(obs_obj_get_data(output))) {
 		const auto identity = moq->GetIdentity();
 		if (!identity.empty())
@@ -1125,6 +1175,7 @@ void MoQDock::StopStream()
 	output = nullptr;
 	service = nullptr;
 	videoEncoder = nullptr;
+	simulcastEncoders.clear();
 	audioEncoder = nullptr;
 
 	SetRunning(false);
