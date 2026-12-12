@@ -357,7 +357,8 @@ Resources:
         - !Sub "arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy"
       Policies:
         # Session Manager only, instead of AmazonSSMManagedInstanceCore's account-wide
-        # ssm:GetParameter(s), so instances read no parameter but their own config.
+        # ssm:GetParameter(s), so instances read only their own config (plus the
+        # AmazonCloudWatch-* agent parameters CloudWatchAgentServerPolicy grants).
         - PolicyName: session-manager
           PolicyDocument:
             Version: "2012-10-17"
