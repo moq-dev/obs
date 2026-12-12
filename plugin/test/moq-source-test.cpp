@@ -11,7 +11,7 @@
 // Every scenario ends by checking that destroy released the connection and closed
 // the worker, and that nothing the source allocated outlived it.
 //
-// Run with `just obs test` (ThreadSanitizer) or `just obs ci` (plain). This is
+// Run with `just plugin test` (ThreadSanitizer) or `just plugin unit` (plain). This is
 // not part of the plugin build.
 #include <algorithm>
 #include <atomic>
