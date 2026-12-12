@@ -131,8 +131,9 @@ Parameters:
     Description: >
       Optional SSM Parameter Store name (starting with "/") holding the full config.toml,
       ideally as a SecureString. Each instance fetches it at boot, so secrets never appear in
-      the LaunchTemplate UserData. Overrides every other config parameter below; leave
-      ConfigTomlBase64 empty when set.
+      the LaunchTemplate UserData. When set, leave ConfigTomlBase64, AdminToken,
+      RouteWebhookUrl, EventWebhookUrl, WebhookBearerToken, MoqTargetUrl, and RtmpBackupUrl
+      empty and put them in that config.toml instead.
 
   ConfigSsmKmsKeyArn:
     Type: String
