@@ -11,7 +11,7 @@
 // Every scenario ends by checking that destroy released the connection and closed
 // the worker, and that nothing the source allocated outlived it.
 //
-// Run with `just obs test` (ThreadSanitizer) or `just obs ci` (plain). This is
+// Run with `just plugin test` (ThreadSanitizer) or `just plugin unit` (plain). This is
 // not part of the plugin build.
 #include <algorithm>
 #include <atomic>
@@ -1390,14 +1390,18 @@ int main()
 		sibling.reset();
 		sibling = std::make_unique<Publisher>(relay, "obs/sibling", false, false);
 		pcm = TestOk(sibling->broadcast->publish_track("pcm", timed), "restarted pcm track");
-		timestamp_us = g_audio_end / 1000 - 500'000;
+		const uint64_t held_us = g_audio_end / 1000;
+		timestamp_us = held_us - 500'000;
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
 		}
-		// Its audio plays from its first frame, behind the end of what OBS held.
+		// Its audio plays whole from where the subscription joins, behind the end of what OBS
+		// held. Each frame is its own group and writing stops one frame short of that end, so a
+		// Latest join lands behind it however late the subscription arrives.
 		CHECK(WaitFor([&] {
-			write();
+			if (timestamp_us + 20'000 <= held_us)
+				write();
 			return g_audio_rewound.load();
 		}));
 		destroySource(source);

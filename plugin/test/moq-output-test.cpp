@@ -7,7 +7,7 @@
 // racing a Stop(). The stubs record what OBS was told and when, and can hold an
 // OBS call open so a test can drive the other side into it.
 //
-// Run with `just obs test` (ThreadSanitizer) or `just obs ci` (plain). This is not
+// Run with `just plugin test` (ThreadSanitizer) or `just plugin unit` (plain). This is not
 // part of the plugin build.
 #include <algorithm>
 #include <atomic>
@@ -197,7 +197,7 @@ const char *obs_encoder_get_codec(const obs_encoder_t *encoder)
 }
 
 // VideoInit reads coded size and CBR from the encoder. Any new libobs call in
-// src/moq-output.cpp needs a stub here or `just obs ci` fails at link. The
+// src/moq-output.cpp needs a stub here or `just plugin unit` fails at link. The
 // settings are the encoder itself, so each reports its own bitrate.
 obs_data_t *obs_encoder_get_settings(const obs_encoder_t *encoder)
 {
