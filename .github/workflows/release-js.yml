@@ -28,6 +28,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Full history so a tag publish can prove its commit is on main.
+          fetch-depth: 0
           persist-credentials: false
       - uses: cachix/install-nix-action@382a9ed9481c7c7f94f68b72ef105b3417c73877 # v32.1.0
         with:
@@ -39,6 +41,11 @@ jobs:
       - name: Dry run
         if: github.event_name != 'push'
         run: nix develop --command js/release.sh dry-run
+      - name: Require the tag on main
+        if: github.event_name == 'push'
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
       - name: Publish
         if: github.event_name == 'push'
         env:

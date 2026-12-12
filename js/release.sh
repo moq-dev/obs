@@ -34,6 +34,8 @@ case $mode in
 esac
 
 bun run build
+# npm only packs files inside js/, and the dual license must ship with the package.
+cp ../LICENSE-MIT ../LICENSE-APACHE .
 bun x publint --strict .
 
 if [[ $mode == dry-run ]]; then
