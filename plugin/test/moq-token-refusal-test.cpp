@@ -21,9 +21,9 @@ int main()
 		MoQTokenRefusal refusal;
 		const uint64_t stale = refusal.Present();
 		const uint64_t current = refusal.Present();
-		refusal.Refuse(stale, "expired");
+		CHECK(!refusal.Refuse(stale, "expired"));
 		CHECK(refusal.Reason().empty());
-		refusal.Refuse(current, "forbidden");
+		CHECK(refusal.Refuse(current, "forbidden"));
 		CHECK(refusal.Reason() == "forbidden");
 	}
 	printf("a replaced token's answer is ignored: ok\n");

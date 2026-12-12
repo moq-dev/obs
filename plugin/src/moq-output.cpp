@@ -646,9 +646,13 @@ bool MoQOutput::PresentToken(const std::string &token)
 		ticket = token_refusal.Present();
 	}
 	auto refused = [this, ticket](const std::string &reason) {
-		LOG_WARNING("MoQ relay refused the new publish token: %s", reason.c_str());
-		std::lock_guard<std::mutex> lock(mutex);
-		token_refusal.Refuse(ticket, reason);
+		bool current;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			current = token_refusal.Refuse(ticket, reason);
+		}
+		if (current)
+			LOG_WARNING("MoQ relay refused the new publish token: %s", reason.c_str());
 	};
 	if (auto set = tokens->set({token}); !set) {
 		attempt->presenting.reset();

@@ -879,7 +879,6 @@ int main()
 			CHECK(held->video_decoder->got_keyframe);
 			CHECK(state->held.size() == pending);
 			CHECK(g_output_frames == frames);
-			CHECK(g_output_frames == frames);
 			if (gap) {
 				inject(moq::MediaRead{
 					moq::MediaRead::kGap{Micros(123456), std::chrono::microseconds(78901)}});

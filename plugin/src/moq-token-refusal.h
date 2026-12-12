@@ -17,10 +17,13 @@ public:
 		return ++generation;
 	}
 
-	void Refuse(uint64_t ticket, std::string refusal)
+	// Records the refusal unless a later token replaced `ticket`'s, returning whether it did.
+	bool Refuse(uint64_t ticket, std::string refusal)
 	{
-		if (ticket == generation)
-			reason = std::move(refusal);
+		if (ticket != generation)
+			return false;
+		reason = std::move(refusal);
+		return true;
 	}
 
 	// Forgets the refusal and turns every outstanding ticket stale.
