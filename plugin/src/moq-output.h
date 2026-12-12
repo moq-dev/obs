@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include "logger.h"
+#include "moq-token-refusal.h"
 #include "moq-worker.h"
 
 class MoQOutput {
@@ -200,7 +201,7 @@ private:
 	std::string identity;
 	int last_failure_code = 0;
 	std::string last_failure_reason;
-	std::string token_refusal;
+	MoQTokenRefusal token_refusal;
 
 	// Written on the worker, read by GetConnectTime().
 	std::atomic<int> connect_time_ms{0};

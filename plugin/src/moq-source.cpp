@@ -1331,6 +1331,10 @@ static Sent moq_source_send_packet(VideoDecoder &decoder, const moq::MediaFrame 
 	if (!decoder.codec_ctx)
 		return Sent::Failed;
 
+	// FFmpeg reads an empty packet as end of stream and would drain the decoder.
+	if (frame_data.payload.empty())
+		return Sent::Accepted;
+
 	// Skip non-keyframes until we get the first one
 	if (!decoder.got_keyframe && !frame_data.keyframe) {
 		decoder.frames_waiting_for_keyframe++;
