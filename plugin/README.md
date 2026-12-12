@@ -5,7 +5,7 @@ An OBS Studio plugin for publishing to and subscribing from MoQ relays.
 It loads into a stock OBS Studio install (no OBS source build required) and links
 the `moq-cpp` C++ package from [`moq-dev/moq`](https://github.com/moq-dev/moq)
 (`cpp/moq` over `rs/moq-ffi`). Usage, feature details, and prebuilt install
-links live in the [OBS plugin documentation](https://moq.dev/bin/obs/).
+links live in the [OBS plugin documentation](https://doc.moq.dev/bin/obs).
 
 ## Building from source
 
@@ -19,7 +19,7 @@ just plugin build
 
 # macOS (run outside `nix develop`; needs full Xcode) / Windows (Visual Studio 2022, Git Bash):
 # `just plugin setup` downloads libobs, Qt6, and FFmpeg via buildspec.json (obs-deps)
-MOQ_LOCAL=/path/to/moq just plugin setup
+just plugin setup "" /path/to/moq
 just plugin build
 ```
 
@@ -27,10 +27,9 @@ Inside `nix develop` (the default shell, without full `obs-studio`), you can
 type-check and run unit tests with `just plugin compile`, `just plugin unit`,
 and `just plugin test`.
 
-Outside Nix (or to override the flake's pinned `moq` source), point `MOQ_LOCAL`
-at a local `moq-dev/moq` checkout, or pass it to `setup` as the second
-positional argument (`just plugin setup "" /path/to/moq`, replacing `""` with a
-preset name when needed).
+Outside Nix (or to override the flake's pinned `moq` source), pass a local
+`moq-dev/moq` checkout as the second `setup` argument; the first selects a
+preset (`""` for the platform default).
 
 ## Packaging
 

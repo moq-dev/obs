@@ -6,7 +6,7 @@
 // by a real moq-audio subscriber, which checks both the audio and where each
 // decoded sample is stamped.
 //
-// Run with `just obs test` (ThreadSanitizer) or `just obs ci` (plain). This is not
+// Run with `just plugin test` (ThreadSanitizer) or `just plugin unit` (plain). This is not
 // part of the plugin build.
 #include <chrono>
 #include <cmath>

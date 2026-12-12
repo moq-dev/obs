@@ -5,7 +5,7 @@
 // obs_module_unload returns, so a runtime or dispatcher thread still running in
 // it would crash the process on exit.
 //
-// Run with `just obs test` (ThreadSanitizer) or `just obs ci` (plain). This is not
+// Run with `just plugin test` (ThreadSanitizer) or `just plugin unit` (plain). This is not
 // part of the plugin build.
 #include <chrono>
 #include <cstdio>

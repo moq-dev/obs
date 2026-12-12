@@ -17,7 +17,7 @@ default:
     just --list
 
 # Configure via CMake presets. MOQ_LOCAL defaults to the dev shell's pinned moq source;
-# set MOQ_LOCAL=/some/moq (or pass `"" /some/moq`) to override it.
+# pass `"" /some/moq` to override it.
 setup preset="" path="":
     cmake --preset "$(sh/preset.sh '{{ preset }}')" {{ if path == "" { "" } else { "-DMOQ_LOCAL=" + quote(path) } }}
 
