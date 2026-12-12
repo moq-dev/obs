@@ -378,7 +378,8 @@ int avcodec_send_packet(AVCodecContext *ctx, const AVPacket *packet)
 	auto &state = *static_cast<DecodeState *>(ctx->opaque);
 	if (state.draining)
 		return AVERROR_EOF;
-	if (!packet) {
+	// Like FFmpeg, an empty packet flushes the same as a null one.
+	if (!packet || (!packet->data && packet->size == 0)) {
 		state.draining = true;
 		std::sort(state.held.begin(), state.held.end());
 		state.ready.insert(state.ready.end(), state.held.begin(), state.held.end());
@@ -870,6 +871,11 @@ int main()
 			};
 			// A read kind this build cannot name is read past, keeping the decoder's references.
 			inject(moq::MediaRead{moq::MediaRead::kUnknown{}});
+			CHECK(held->video_decoder->got_keyframe);
+			CHECK(state->held.size() == pending);
+			// An empty frame is skipped rather than draining the decoder as end of stream.
+			inject(moq::MediaRead{moq::MediaRead::kFrame{moq::MediaFrame{{}, ticks(end - 1), true}}});
+			CHECK(!state->draining);
 			CHECK(held->video_decoder->got_keyframe);
 			CHECK(state->held.size() == pending);
 			CHECK(g_output_frames == frames);
