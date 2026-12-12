@@ -1,0 +1,53 @@
+name: release-js
+
+# Publishes @moq/obs to npm when a `js-v<version>` tag is pushed; `workflow_dispatch` only builds and
+# packs. Never runs on pull requests: npm trusted publishing needs GitHub-hosted runners.
+on:
+  push:
+    tags: ["js-v*"]
+  workflow_dispatch:
+
+# Publishes serialize in one group; dry-runs get a per-ref group so they never displace a queued publish.
+concurrency:
+  group: release-js-${{ github.event_name == 'push' && 'publish' || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: github.repository_owner == 'moq-dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # npm's trusted publisher requires this environment, so only a tag push can publish.
+    environment: ${{ github.event_name == 'push' && 'npm' || '' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history so a tag publish can prove its commit is on main.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c7f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+            max-jobs = auto
+      - name: Install dependencies
+        run: nix develop --command bun install --frozen-lockfile
+      - name: Dry run
+        if: github.event_name != 'push'
+        run: nix develop --command js/release.sh dry-run
+      - name: Require the tag on main
+        if: github.event_name == 'push'
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: nix develop --command js/release.sh publish "$TAG"

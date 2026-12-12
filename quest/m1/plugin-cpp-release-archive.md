@@ -20,4 +20,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Ship a prebuilt Linux obs-moq bundle](/quest/m1/obs-moq-video/linux-bundle.md) - adds the Linux tarball once FFmpeg linkage is removed
-- [Add @moq/obs npm packaging and release workflow](/quest/m1/js-release-workflow.md) - handles `@moq/obs` npm releases independently of `moq-cpp` archives
