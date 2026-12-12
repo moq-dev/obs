@@ -112,6 +112,7 @@
                 qt6.qtbase
                 ffmpeg-headless
                 cmake
+                flock
                 pkg-config
                 clang-tools
                 gersemi
