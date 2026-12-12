@@ -101,3 +101,11 @@ tier = "gate"
 paths = ["plugin/", "flake.nix", "flake.lock"]
 after = ["moq-cpp"]
 run = "plugin/sh/unit.sh plain"
+
+[tests.ts-pack]
+tier = "gate"
+paths = ["js/", "package.json", "bun.lock", "tsconfig.json", ".quest/tsconfig.json", "flake.nix"]
+run = """
+bun install --frozen-lockfile
+js/release.sh dry-run
+"""

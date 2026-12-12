@@ -15,4 +15,4 @@ Low is tests, docs, benchmarks, or quest plans with no shipped behavior impact.
 - `flake.nix` - defines the pinned toolchain and dev shell for `moq-dev/obs`
 - `quest.toml` - defines the merge gate checks
 - `ingest/deploy/` - AWS CloudFormation IAM, networking, and secret-delivery templates
-- `js/api/` - public API surface of `@moq/obs`
+- `js/release.sh` - publishes `@moq/obs` to npm from `.github/workflows/release-js.yml`

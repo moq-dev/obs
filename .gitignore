@@ -10,3 +10,4 @@ js/dist/
 plugin/build*/
 plugin/.deps/
 ingest/config.toml
+js/LICENSE-*

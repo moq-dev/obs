@@ -30,6 +30,11 @@ Format all files:
 just fix
 ```
 
+## Releasing `@moq/obs`
+
+Bump `version` in `js/package.json`, merge it, then push a matching `js-v<version>` tag from `main`.
+`.github/workflows/release-js.yml` publishes it to npm with trusted publishing and provenance; running that workflow by hand only builds and packs (`js/release.sh dry-run`, also part of `just ci`).
+
 ## Licensing
 
 The repository as a whole (`ingest/`, `js/`, and tooling) is dual-licensed under **MIT** or **Apache-2.0** (`LICENSE-MIT`, `LICENSE-APACHE`).

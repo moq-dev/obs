@@ -116,6 +116,7 @@
                 clang-tools
                 gersemi
                 uniffi-bindgen-cpp
+                nodejs
               ]
               ++ lib.optionals (!stdenv.hostPlatform.isDarwin) [
                 ninja
