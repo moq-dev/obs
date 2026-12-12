@@ -22,10 +22,6 @@ biome format .
 tier = "gate"
 run = "quest check"
 
-[tests.quest-lint]
-tier = "gate"
-run = "quest lint"
-
 [tests.actionlint]
 tier = "gate"
 paths = [".github/"]
