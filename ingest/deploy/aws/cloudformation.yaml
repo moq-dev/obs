@@ -137,6 +137,9 @@ Parameters:
   ConfigSsmKmsKeyArn:
     Type: String
     Default: ""
+    # kms:Decrypt matches the key ARN only, so an alias ARN would silently deny decryption.
+    AllowedPattern: "^$|^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[a-zA-Z0-9-]+$"
+    ConstraintDescription: must be a KMS key ARN (arn:...:key/...), not an alias.
     Description: >
       ARN of the customer-managed KMS key encrypting ConfigSsmParameter. Instances may decrypt
       with this key only. Leave empty for a String parameter or the AWS managed aws/ssm key.
@@ -208,6 +211,16 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref ConfigTomlBase64, ""]
         AssertDescription: Set ConfigSsmParameter or ConfigTomlBase64, not both.
+      # These would still render into the launch template UserData, so put them in the
+      # SSM config instead and clear them here.
+      - Assert: !And
+          - !Equals [!Ref AdminToken, ""]
+          - !Equals [!Ref WebhookBearerToken, ""]
+          - !Equals [!Ref MoqTargetUrl, ""]
+          - !Equals [!Ref RtmpBackupUrl, ""]
+        AssertDescription: >-
+          ConfigSsmParameter requires empty AdminToken, WebhookBearerToken, MoqTargetUrl, and
+          RtmpBackupUrl; set these secrets in the SSM config.toml instead.
   KmsKeyNeedsParameter:
     RuleCondition: !Not [!Equals [!Ref ConfigSsmKmsKeyArn, ""]]
     Assertions:
