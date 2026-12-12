@@ -1391,8 +1391,8 @@ int main()
 			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
 		}
 		// Its audio plays whole from where the subscription joins, behind the end of what OBS
-		// held. Its timeline stops short of that end, a group a frame, so the join lands behind
-		// it however long the subscription takes to arrive.
+		// held. Each frame is its own group and writing stops one frame short of that end, so a
+		// Latest join lands behind it however late the subscription arrives.
 		CHECK(WaitFor([&] {
 			if (timestamp_us + 20'000 <= held_us)
 				write();
