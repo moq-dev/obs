@@ -4,7 +4,7 @@
 // defaults come from the library, and every stored key lands on its config field, so a
 // scene collection written before the C++ migration applies again.
 //
-// Run with `just obs test` (ThreadSanitizer) or `just obs ci` (plain). This is not
+// Run with `just plugin test` (ThreadSanitizer) or `just plugin unit` (plain). This is not
 // part of the plugin build.
 #include <chrono>
 #include <cstdio>
