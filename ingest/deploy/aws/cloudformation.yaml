@@ -211,16 +211,19 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref ConfigTomlBase64, ""]
         AssertDescription: Set ConfigSsmParameter or ConfigTomlBase64, not both.
-      # These would still render into the launch template UserData, so put them in the
-      # SSM config instead and clear them here.
+      # SSM mode means no inline config: these would still render into the launch
+      # template UserData, so put them in the SSM config instead and clear them here.
       - Assert: !And
           - !Equals [!Ref AdminToken, ""]
+          - !Equals [!Ref RouteWebhookUrl, ""]
+          - !Equals [!Ref EventWebhookUrl, ""]
           - !Equals [!Ref WebhookBearerToken, ""]
           - !Equals [!Ref MoqTargetUrl, ""]
           - !Equals [!Ref RtmpBackupUrl, ""]
         AssertDescription: >-
-          ConfigSsmParameter requires empty AdminToken, WebhookBearerToken, MoqTargetUrl, and
-          RtmpBackupUrl; set these secrets in the SSM config.toml instead.
+          ConfigSsmParameter requires empty AdminToken, RouteWebhookUrl, EventWebhookUrl,
+          WebhookBearerToken, MoqTargetUrl, and RtmpBackupUrl; set them in the SSM config.toml
+          instead.
   KmsKeyNeedsParameter:
     RuleCondition: !Not [!Equals [!Ref ConfigSsmKmsKeyArn, ""]]
     Assertions:
@@ -370,12 +373,6 @@ Resources:
                   - ssmmessages:CreateDataChannel
                   - ssmmessages:OpenControlChannel
                   - ssmmessages:OpenDataChannel
-                  - ec2messages:AcknowledgeMessage
-                  - ec2messages:DeleteMessage
-                  - ec2messages:FailMessage
-                  - ec2messages:GetEndpoint
-                  - ec2messages:GetMessages
-                  - ec2messages:SendReply
                 Resource: "*"
         - !If
           - HasConfigSsm
