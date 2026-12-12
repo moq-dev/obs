@@ -1384,14 +1384,18 @@ int main()
 		sibling.reset();
 		sibling = std::make_unique<Publisher>(relay, "obs/sibling", false, false);
 		pcm = TestOk(sibling->broadcast->publish_track("pcm", timed), "restarted pcm track");
-		timestamp_us = g_audio_end / 1000 - 500'000;
+		const uint64_t held_us = g_audio_end / 1000;
+		timestamp_us = held_us - 500'000;
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
 		}
-		// Its audio plays from its first frame, behind the end of what OBS held.
+		// Its audio plays whole from where the subscription joins, behind the end of what OBS
+		// held. Its timeline stops short of that end, a group a frame, so the join lands behind
+		// it however long the subscription takes to arrive.
 		CHECK(WaitFor([&] {
-			write();
+			if (timestamp_us + 20'000 <= held_us)
+				write();
 			return g_audio_rewound.load();
 		}));
 		destroySource(source);
