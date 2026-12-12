@@ -713,10 +713,11 @@ void MoQOutput::Data(struct encoder_packet *packet)
 // The packet's timestamp on the broadcast clock, or nothing when it falls before zero.
 static std::optional<moq::Timestamp> PacketTimestamp(const struct encoder_packet *packet)
 {
-	// A tick is num/den seconds, so den units per second hold it exactly, 1001/30000 included.
+	// OBS counts PTS in 1/timebase_den seconds: video steps it by timebase_num (1001 at
+	// 30000/1001 fps) per frame, so multiplying by timebase_num again would stretch it.
 	// Offset by one second to cover the negative PTS of audio priming frames, and video by
 	// the same for A/V sync.
-	const int64_t value = packet->pts * packet->timebase_num + packet->timebase_den;
+	const int64_t value = packet->pts + packet->timebase_den;
 	if (value < 0)
 		return std::nullopt;
 	return moq::Timestamp{static_cast<uint64_t>(value), static_cast<uint64_t>(packet->timebase_den)};

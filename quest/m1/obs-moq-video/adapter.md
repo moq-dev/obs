@@ -58,6 +58,5 @@ Public API: none. Wire: none.
 ## Related
 
 - [GPU texture input and device-loss recovery for the MoQ video encoder](/quest/m1/obs-moq-video/adapter-gpu.md) - follow-up for zero-copy `encode_texture2` and device-loss recovery
-- [Fix OBS fractional-FPS video timestamps in MoQOutput](/quest/m0/obs-fractional-fps-timestamps.md) - fixes `MoQOutput::PacketTimestamp` multiplying `packet->pts` by `timebase_num` at fractional frame rates
 - [The MoQ dock's Go Live publishes OBS simulcast layers](/quest/m1/obs-multitrack-dock.md) - shares `MoQDock::CreateVideoEncoder`
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - replaces the `flake.nix` `moq` + `moq-ffi` pin once `cpp-v*` archives publish

@@ -382,13 +382,16 @@ void reset(std::string url)
 	g_destroyed = false;
 }
 
-encoder_packet videoPacket(std::vector<uint8_t> &payload, int64_t pts)
+// OBS stamps video packets with a timebase of fps_den * divisor / fps_num and a PTS that
+// advances by timebase_num per frame, so seconds are pts / timebase_den.
+encoder_packet videoPacket(std::vector<uint8_t> &payload, int64_t pts, int32_t timebase_num = 1,
+			   int32_t timebase_den = 30)
 {
 	encoder_packet packet{};
 	packet.type = OBS_ENCODER_VIDEO;
 	packet.encoder = VIDEO_ENCODER;
-	packet.timebase_num = 1;
-	packet.timebase_den = 30;
+	packet.timebase_num = timebase_num;
+	packet.timebase_den = timebase_den;
 	packet.pts = pts;
 	packet.data = payload.data();
 	packet.size = payload.size();
@@ -713,6 +716,64 @@ int main()
 		o.Stop();
 	}
 	printf("a restart counts bytes from zero: ok\n");
+
+	// OBS counts video PTS in timebase_num steps of 1/timebase_den seconds, so a frame at
+	// 30000/1001 fps is 1001/30000 s after the last, not 1001 times that.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		CHECK(WaitFor([&] { return o.IsLiveSession(); }));
+
+		auto keyframe = TestH264Keyframe();
+		auto first = videoPacket(keyframe, 0, 1001, 30000);
+		o.Data(&first);
+		std::vector<uint8_t> opus = {0xfc, 0xff, 0xfe};
+		auto audio = audioPacket(opus, 0);
+		o.Data(&audio);
+		auto broadcast = relayBroadcast(relay);
+		auto catalog = relayCatalog(broadcast);
+		CHECK(catalog.has_value());
+		if (catalog) {
+			const auto &[name, rendition] = *catalog->video.begin();
+			moq::MediaTrackConfig config{moq::Rendition::kVideo{name, rendition}, moq::Subscription{}};
+			auto media = TestOk(moq::MediaTrackConsumer::subscribe(broadcast, config).get(),
+					    "container consumer");
+			// Subscribed before the later frames are written, so each arrives live.
+			auto next = media->next();
+			CHECK(next.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+			auto read = TestOk(next.get(), "first frame");
+			const auto *frame = read ? std::get_if<moq::MediaRead::kFrame>(&read->get_variant()) : nullptr;
+			CHECK(frame != nullptr);
+			if (frame) {
+				// A copy: `read` is reused for each later frame.
+				const auto t0 = frame->frame.timestamp;
+				for (int64_t pts : {1001, 2002}) {
+					auto packet = videoPacket(keyframe, pts, 1001, 30000);
+					o.Data(&packet);
+					next = media->next();
+					CHECK(next.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+					read = TestOk(next.get(), "later frame");
+					const auto *later =
+						read ? std::get_if<moq::MediaRead::kFrame>(&read->get_variant())
+						     : nullptr;
+					CHECK(later != nullptr);
+					if (later) {
+						const auto &t = later->frame.timestamp;
+						// The track's scale rounds, so allow one tick: (t - t0) / scale == pts / 30000.
+						const uint64_t scale = t.scale.value_or(0);
+						const uint64_t expected =
+							(static_cast<uint64_t>(pts) * scale + 15000) / 30000;
+						const uint64_t delta = t.value - t0.value;
+						CHECK(scale > 0 && delta + 1 >= expected && delta <= expected + 1);
+					}
+				}
+			}
+		}
+		o.Stop();
+	}
+	printf("fractional frame rates keep their video timestamps: ok\n");
 
 	// Video follows the grant when the encoder retunes live: the output made every
 	// rate control one the bitrate drives. Every track reserves either way once the
