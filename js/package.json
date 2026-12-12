@@ -11,12 +11,23 @@
 	},
 	"sideEffects": false,
 	"exports": {
-		".": "./src/index.ts"
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		}
+	},
+	"files": [
+		"dist"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
 	},
 	"scripts": {
-		"build": "rm -rf dist && tsc -b tsconfig.build.json",
+		"build": "rm -rf dist && tsc -p tsconfig.build.json",
 		"check": "tsc --noEmit",
-		"test": "bun test --only-failures"
+		"test": "bun test --only-failures",
+		"release": "./release.sh"
 	},
 	"dependencies": {
 		"@moq/clock": "^0.22.0",
@@ -25,6 +36,7 @@
 	},
 	"devDependencies": {
 		"@types/bun": "^1.4.5",
+		"publint": "^0.3.25",
 		"typescript": "7.0.2"
 	}
 }
