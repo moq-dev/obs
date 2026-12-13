@@ -3,11 +3,13 @@
 An unpublished, experimental page that plays a [Media over QUIC](https://moq.dev/) broadcast inside an
 OBS Studio Browser Source with [`@moq/watch`](https://www.npmjs.com/package/@moq/watch), so a stock OBS
 needs no plugin. It exists to measure OBS's embedded Chromium (CEF) against the native MoQ Source; see
-[the benchmark](../docs/browser-source-cef-benchmark.md). It is not part of the published `@moq/obs` package.
+[the benchmark](../docs/browser-source-cef-benchmark.md). It is not part of the published `@moq/obs` package
+and keeps its own lockfile, outside the root workspace.
 
 ```sh
+cd browser-source
 bun install
-bun run --cwd browser-source serve   # http://127.0.0.1:8089/
+bun run serve   # http://127.0.0.1:8089/
 ```
 
 Add a Browser Source with this URL:

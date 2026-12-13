@@ -24,6 +24,11 @@ One Windows PC runs everything: the publisher, the page server, and OBS. Windows
 users are, and one machine reads the publisher's clock and OBS's clock from the same source, so the
 latency figures need no clock synchronization.
 
+- **Native player**: the prebuilt `obs-moq` 0.6.28 Windows archive from `moq-dev/moq`, the newest
+  Windows build until this repository publishes its own plugin releases
+  (`quest/m1/plugin-cpp-release-archive.md`). It predates this repository's plugin
+  (`plugin/MIGRATE.md`), so its numbers describe that build; rerun the native rows once a current
+  Windows build exists.
 - **Relay**: the public `https://cdn.moq.dev/anon`. Its certificate is publicly trusted, so
   WebTransport needs no pinned certificate hash. Both players cross the same network path, so the
   comparison between them is fair; the absolute latency includes the round trip to the relay.
@@ -82,7 +87,7 @@ unaltered; Windows PowerShell 5.1 corrupts that pipe.
 Terminal 1, the page server (keep it running):
 
 ```powershell
-cd $HOME\moq-obs; bun install; bun run --cwd browser-source serve
+cd $HOME\moq-obs\browser-source; bun install; bun run serve
 ```
 
 Terminal 2, the publisher. Set `$fps` to 30 for the first pass and 60 for the second; note the
@@ -112,7 +117,7 @@ In OBS, **Settings > Video**: base and output 1920x1080, common FPS matching `$f
 2. **Sources + > Moq Source (MoQ)**, named **Native**: URL `https://cdn.moq.dev/anon`, Broadcast
    `NAME.hang`, no bearer token. Scale it into the left half.
 3. **Sources + > Browser Source**, named **Clock**: URL `http://127.0.0.1:8089/clock`, width 640,
-   height 120, placed top center where neither player's clock is covered.
+   height 120, placed bottom center, clear of both players' burned-in times (top-left of each half).
 
 ### 4. Measure (once at 30 fps, again at 60 fps)
 
@@ -126,8 +131,8 @@ In OBS, **Settings > Video**: base and output 1920x1080, common FPS matching `$f
    apart. In each, subtract each player's burned-in time from **Clock**. Record the median per player,
    and the `delay` the overlay shows.
 3. **CPU and GPU.** Edit **CEF**'s URL to drop `&debug=1` (the overlay costs CPU). Run three 60 s
-   samples, keeping only the named sources in the scene (select a source, Ctrl+C, Delete; Ctrl+V
-   restores it):
+   samples, keeping only the named sources in the scene (select a source and press Delete; **Edit >
+   Undo** (Ctrl+Z) restores it with its settings):
 
    ```powershell
    pwsh -File $HOME\moq-obs\browser-source\bench\usage.ps1 -Seconds 60
@@ -159,7 +164,7 @@ Paste every raw output into [Raw results](#raw-results), fill the tables, and re
 ## Results
 
 Machine: _CPU, GPU, RAM, Windows build, GPU driver_. OBS 32.2.2, Browser Source hardware
-acceleration _on/off_. CEF user agent: _from the overlay_.
+acceleration _on/off_, native player obs-moq 0.6.28. CEF user agent: _from the overlay_.
 
 | | 1080p30 | 1080p60 |
 | --- | --- | --- |

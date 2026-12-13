@@ -10,17 +10,20 @@ function Group-Name([string]$name) {
 
 $cores = [Environment]::ProcessorCount
 $counters = @('\Process(obs*)\% Processor Time', '\Process(obs*)\ID Process', '\GPU Engine(*)\Utilization Percentage')
-$samples = Get-Counter -Counter $counters -SampleInterval 1 -MaxSamples $Seconds
+# A process exiting mid-window (a browser tab, a CEF helper) invalidates its samples; skip those
+# rather than abort the whole run.
+$samples = Get-Counter -Counter $counters -SampleInterval 1 -MaxSamples $Seconds -ErrorAction SilentlyContinue
 
 $cpu = @{}
 $gpu = @{}
 foreach ($sample in $samples) {
 	# GPU engine instances carry the owning pid; map it through this sample's process ids.
 	$names = @{}
-	foreach ($c in $sample.CounterSamples | Where-Object { $_.Path -like '*\id process' }) {
+	$valid = $sample.CounterSamples | Where-Object { $_.Status -eq 0 }
+	foreach ($c in $valid | Where-Object { $_.Path -like '*\id process' }) {
 		$names[[int]$c.CookedValue] = $c.InstanceName
 	}
-	foreach ($c in $sample.CounterSamples) {
+	foreach ($c in $valid) {
 		if ($c.Path -like '*\% processor time') {
 			$group = Group-Name $c.InstanceName
 			if ($group) { $cpu[$group] += $c.CookedValue / $cores }

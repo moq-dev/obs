@@ -31,8 +31,10 @@ export function overlay(parent: HTMLElement, connection: Watch.Net.Connection, p
 		const audioConfig = player.audio.source.out.config.peek();
 
 		const elapsed = last ? (at - last.at) / 1000 : 0;
-		const fps = video && last && elapsed > 0 ? (video.frames - last.frames) / elapsed : undefined;
-		const kbps = video && last && elapsed > 0 ? ((video.bytes - last.bytes) * 8) / elapsed / 1000 : undefined;
+		// The counters restart with a new decoder (a rendition switch or reconnect): no rate for that second.
+		const delta = video && last && elapsed > 0 && video.frames >= last.frames ? video : undefined;
+		const fps = delta && last ? (delta.frames - last.frames) / elapsed : undefined;
+		const kbps = delta && last ? ((delta.bytes - last.bytes) * 8) / elapsed / 1000 : undefined;
 		last = video ? { at, frames: video.frames, bytes: video.bytes } : undefined;
 
 		const sample = {

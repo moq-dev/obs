@@ -56,7 +56,7 @@ export async function probe(): Promise<Capabilities> {
 		secureContext: window.isSecureContext,
 		visibility: document.visibilityState,
 		webtransport: Watch.Net.Connection.isWebTransportSupported(),
-		webgpu: await webgpu(),
+		webgpu: await webgpu().catch(() => undefined),
 		webgl: webgl(),
 		video,
 		audio,
@@ -78,6 +78,7 @@ async function supported(check: () => Promise<{ supported?: boolean }>): Promise
 	}
 }
 
+// Rejects where CEF runs without GPU acceleration or predates `GPUAdapter.info`; the caller reports that as none.
 async function webgpu(): Promise<string | undefined> {
 	const adapter = await navigator.gpu?.requestAdapter();
 	if (!adapter) return undefined;

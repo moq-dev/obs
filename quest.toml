@@ -87,12 +87,13 @@ bun run --cwd js test
 
 [tests.browser-source]
 tier = "gate"
-paths = ["browser-source/", "package.json", "bun.lock", "tsconfig.json", ".quest/tsconfig.json"]
+paths = ["browser-source/", "tsconfig.json", ".quest/tsconfig.json"]
 run = """
+cd browser-source
 bun install --frozen-lockfile
-bun run --cwd browser-source check
-bun run --cwd browser-source test
-bun run --cwd browser-source build
+bun run check
+bun run test
+bun run build
 """
 
 [tests.plugin-check]
