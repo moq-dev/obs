@@ -96,6 +96,22 @@ Set `[webhook].route_url` to authenticate stream keys and pick per-broadcaster d
 
 Return `{"allow": false, "reason": "invalid key"}` (or HTTP `401`/`403`) to reject the publish.
 
+## Provider RTMP(S) Tee Examples
+
+Each example tees one channel to MoQ and a provider's RTMPS ingest, and is parsed and routed by `cargo test`:
+
+| Provider | Config | Ingest URL |
+| --- | --- | --- |
+| Amazon IVS | [`examples/ivs.toml`](examples/ivs.toml) | `rtmps://<ingest-id>.global-contribute.live-video.net:443/app` (optional `?priority=<N>` on the key) |
+| Mux | [`examples/mux.toml`](examples/mux.toml) | `rtmps://global-live.mux.com:443/app` (plaintext `rtmp://…:5222/app`) |
+| Cloudflare Stream | [`examples/cloudflare-stream.toml`](examples/cloudflare-stream.toml) | `rtmps://live.cloudflare.com:443/live/` (RTMPS only) |
+
+Set the provider key with `stream_key`, or omit it and append the key to `url` (`…/app/<key>?priority=10`). Either way, `/v1/streams` and logs show only `scheme://host:port/<app>`.
+
+- **Single channel (static config):** each example matches one incoming `stream_key` (never `"*"`, which would relay any publisher with your provider key), publishes a fixed public MoQ `broadcast` unrelated to either key, and forwards with the provider's `stream_key`.
+- **Many broadcasters:** use `[webhook].route_url` to map each incoming key to its own public MoQ broadcast and per-channel provider `stream_key`.
+- **Active vs. standby:** the examples run both legs `active` for side-by-side evaluation. Set the provider leg to `role = "standby"` to keep it idle until automatic failover or `POST /v1/break-glass` promotes it.
+
 ## Break-Glass & Admin API
 
 All `/v1/*` and `/metrics` endpoints require `Authorization: Bearer <admin.token>` when configured. `/healthz` stays open for load balancer health probes. Stream keys and `?jwt=` query strings are redacted from every response and log line.

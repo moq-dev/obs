@@ -1,0 +1,33 @@
+# Tee one RTMP(S) channel to MoQ and Mux.
+# Run: moq-ingest --config ingest/examples/mux.toml
+# Unset sections ([rtmp], [failover], [moq]) use the defaults shown in ../config.example.toml.
+
+[admin]
+# Required on /v1/* and /metrics; without it the admin API is unauthenticated.
+token = "REPLACE_WITH_ADMIN_TOKEN"
+
+[[routes]]
+app = "live"
+# Only encoders publishing this key are forwarded; never use "*" with a fixed provider stream key.
+stream_key = "REPLACE_WITH_INGEST_KEY"
+
+[[routes.targets]]
+id = "moq"
+group = "moq"
+role = "active"
+kind = "moq"
+url = "https://cdn.moq.pro/my-project?jwt=REPLACE_WITH_PUBLISH_JWT"
+# Public broadcast name; keep it independent of any stream key.
+broadcast = "live/channel.hang"
+
+[[routes.targets]]
+id = "mux"
+group = "rtmp"
+# "active" dual-publishes for evaluation. Use "standby" for zero-cost automatic failover
+# and make-before-break cutover via POST /v1/break-glass.
+role = "active"
+kind = "rtmp"
+# Global RTMPS ingest; regional ingest hosts from the Mux docs work the same way.
+# Plaintext RTMP uses a non-default port: "rtmp://global-live.mux.com:5222/app".
+url = "rtmps://global-live.mux.com:443/app"
+stream_key = "REPLACE_WITH_MUX_STREAM_KEY"
