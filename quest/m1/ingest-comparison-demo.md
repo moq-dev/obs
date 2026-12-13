@@ -6,7 +6,7 @@ An evaluator can start one self-hosted local harness under `ingest/demo/`, strea
 
 ## Plan
 
-Split out of [Add tested RTMP(S) provider tee examples (IVS, Mux, Cloudflare Stream) to moq-ingest](/quest/m1/vendor-tee-presets.md) so the comparison proof lands ahead of provider RTMP(S) examples and optional SRT/WHIP forwarding.
+Split out of [Add tested RTMP(S) provider tee examples (IVS, Mux, Cloudflare Stream) to moq-ingest](/quest/m1/vendor-tee-presets.md) so the comparison proof lands ahead of provider RTMP(S) examples.
 
 Decided 2026-12-12 (maintainer, `/quest-plan`):
 
@@ -33,5 +33,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Add tested RTMP(S) provider tee examples (IVS, Mux, Cloudflare Stream) to moq-ingest](/quest/m1/vendor-tee-presets.md) - RTMP(S) provider tee examples split from this demo
-- [Add SRT ingest and forwarding to moq-ingest](/quest/m1/ingest-srt-forwarding.md) - SRT ingest and forwarding split from the original vendor-tee quest
-- [Add WHIP ingest and teeing to moq-ingest](/quest/m1/ingest-whip-teeing.md) - WHIP ingest and teeing split from the original vendor-tee quest
