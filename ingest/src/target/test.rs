@@ -38,10 +38,6 @@ fn publisher_identity_ignores_credentials_but_keeps_the_route() {
 	assert!(old.same_publisher(&moq("https://relay/project?jwt=new", "cam")));
 	assert!(!old.same_publisher(&moq("https://relay/project", "other")));
 	assert!(!old.same_publisher(&moq("https://relay/other", "cam")));
-	let rtmp = |url: &str, key: Option<&str>| Destination::Rtmp {
-		url: Url::parse(url).unwrap(),
-		stream_key: key.map(String::from),
-	};
 	let old = rtmp("rtmps://HOST/app/cam?token=old", None);
 	assert!(old.same_publisher(&rtmp("rtmps://host:443/app", Some("cam?token=new"))));
 	assert!(!old.same_publisher(&rtmp("rtmps://host/app/other", None)));
@@ -99,4 +95,10 @@ fn redacts_embedded_key_even_with_explicit_stream_key() {
 		);
 		assert_eq!(dest.redacted_endpoint(), "rtmps://ingest.example.com/app");
 	}
+	// A key in both places would dial app `app/sk_embedded`, which the redacted view hides.
+	assert!(
+		rtmp("rtmps://ingest.example.com/app/sk_embedded", Some("replacement"))
+			.resolve_rtmp()
+			.is_err()
+	);
 }

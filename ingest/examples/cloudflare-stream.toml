@@ -1,6 +1,10 @@
 # Tee one RTMP(S) channel to MoQ and Cloudflare Stream.
 # Run: moq-ingest --config ingest/examples/cloudflare-stream.toml
-# Unset sections ([rtmp], [admin], [failover], [moq]) use the defaults shown in ../config.example.toml.
+# Unset sections ([rtmp], [failover], [moq]) use the defaults shown in ../config.example.toml.
+
+[admin]
+# Required on /v1/* and /metrics; without it the admin API is unauthenticated.
+token = "REPLACE_WITH_ADMIN_TOKEN"
 
 [[routes]]
 app = "live"

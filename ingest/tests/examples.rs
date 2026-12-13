@@ -56,6 +56,7 @@ async fn provider_examples_route_one_channel_to_moq_and_the_provider() {
 		}
 		let name = path.file_name().unwrap().to_string_lossy().into_owned();
 		let config = load(&path);
+		assert!(config.admin.token.is_some(), "{name}: admin API must require a token");
 		let router = router(&config);
 		let [route] = config.routes.as_slice() else {
 			panic!("{name}: expected exactly one static route");
@@ -115,11 +116,12 @@ async fn default_example_config_routes_any_key() {
 		.await
 		.unwrap();
 	assert!(decision.allow);
-	for target in &decision.targets {
-		if let Destination::Rtmp { .. } = target.destination {
-			let (_, key) = target.destination.resolve_rtmp().unwrap();
-			assert_eq!(key, "test");
-			assert!(!target.destination.redacted_endpoint().contains("test"));
-		}
-	}
+	let rtmp = decision
+		.targets
+		.iter()
+		.find(|target| matches!(target.destination, Destination::Rtmp { .. }))
+		.expect("config.example.toml has an RTMP backup target");
+	let (_, key) = rtmp.destination.resolve_rtmp().unwrap();
+	assert_eq!(key, "test");
+	assert!(!rtmp.destination.redacted_endpoint().contains("test"));
 }

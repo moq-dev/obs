@@ -125,6 +125,10 @@ impl Destination {
 			dial.set_fragment(None);
 			let app = dial.path().trim_matches('/').to_string();
 			anyhow::ensure!(!app.is_empty(), "RTMP target URL must include an app segment");
+			anyhow::ensure!(
+				!app.contains('/'),
+				"RTMP target URL must be rtmp[s]://host/<app> when stream_key is set (put the key in one place)"
+			);
 			dial.set_path(&app);
 			return Ok((dial, key.to_string()));
 		}
