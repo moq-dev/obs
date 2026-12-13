@@ -39,6 +39,10 @@ Broadcaster (OBS / Mobile / Hardware Encoder)
 - **Failure isolation**: every destination runs on its own task with a bounded queue. If MoQ degrades or goes down, the broadcaster's RTMP connection and any RTMP leg keep streaming uninterrupted while MoQ reconnects with jittered exponential backoff.
 - **Zero-disconnect break-glass & active-standby failover**: `moq-ingest` caches each stream's latest `onMetaData` and video/audio sequence headers. Standby targets stay dormant (zero duplicate ingest cost) and can be **hot-attached mid-stream** on the next video keyframe (~1-2 s), either automatically after `failover_after_ms` or instantaneously via `POST /v1/break-glass`, without dropping a single broadcaster.
 
+## Compare both paths locally
+
+Run `nix develop .#demo --command just demo` from the repository root. The [comparison demo](demo/) sends one stream to **two active targets** so you can watch MoQ and RTMP → HLS side by side and interrupt either leg. Start with its [dual-active config](demo/dual-active.toml) to evaluate both continuously. For **active-standby** failover, the [example below](config.example.toml) keeps RTMP idle until promotion.
+
 ## Quickstart
 
 ```bash

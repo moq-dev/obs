@@ -1,0 +1,9 @@
+[listen]
+bind = "127.0.0.1:14443"
+tls.generate = ["localhost"]
+
+[web.http]
+listen = "127.0.0.1:14443"
+
+[auth]
+public = ""

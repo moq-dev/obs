@@ -1,0 +1,13 @@
+moq: false
+rtsp: false
+webrtc: false
+srt: false
+rtmpAddress: 127.0.0.1:11935
+hlsAddress: 127.0.0.1:18888
+hlsAllowOrigins: ["http://127.0.0.1:18000"]
+hlsAlwaysRemux: true
+hlsVariant: fmp4
+paths:
+  live/demo:
+api: true
+apiAddress: 127.0.0.1:19997

@@ -24,7 +24,3 @@ Implementation guidance:
   - Add cutover tests in both directions (MoQ → RTMP and RTMP → MoQ) asserting the outgoing leg continues forwarding frames while the replacement dials and primes on the next keyframe, plus a same-destination replacement test verifying stop-first behavior and a cutover-timeout test verifying retiring legs still shut down when the replacement fails to dial.
 
 Public API: optional additive cutover timeout field in `ingest` `[failover]` config if needed; existing `/v1/break-glass` and `/v1/streams/{id}/targets` contracts unchanged. Wire: none.
-
-## Related
-
-- [Ship a self-hosted side-by-side MoQ vs RTMP comparison demo in moq-ingest](/quest/m1/ingest-comparison-demo.md) - exercises live break-glass cutover visually

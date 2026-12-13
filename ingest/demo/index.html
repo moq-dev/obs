@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ingest comparison</title>
+<link rel="icon" href="data:,">
+<style>
+* {box-sizing:border-box}
+body {margin:0 auto; max-width:1280px; padding:5vw 3vw; color:#e9f1fa; background:#0c1119; font:16px system-ui; font-variant-numeric:tabular-nums}
+header,nav,footer {display:flex; align-items:center; gap:12px; flex-wrap:wrap}
+h1 {font-size:clamp(26px,4vw,46px); letter-spacing:-.05em; margin:0}
+p,small,dt {color:#a4b5c9}
+main {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));gap:18px;margin:28px 0}
+section {background:#151e2b; border:1px solid #2b3849; border-radius:16px; overflow:hidden}
+h2 {margin:0; font-size:19px}
+header,footer {padding:16px 20px; justify-content:space-between}
+canvas,video,moq-watch {display:block; width:100%; aspect-ratio:16/9; background:#04070b;object-fit:contain}
+dl {display:flex; flex-wrap:wrap; gap:16px; justify-content:space-between; margin:20px}
+dt {font-size:14px}
+dd {margin:6px 0 0; font-size:20px}
+button {cursor:pointer; color:inherit; background:#233247; border:1px solid #435873; border-radius:8px; padding:10px 15px; font:inherit}
+button:hover {background:#334866}
+nav button:last-child {background:#acf5db;color:#082824}
+output {color:#ffcc87}
+output[data-state="connected"] {color:#78ecc2}
+#error {color:#ffab9f}
+</style>
+<h1>One encoder, two paths</h1>
+<p id="encoder">Waiting for rtmp://127.0.0.1:1935/live/demo</p>
+<main>
+<section id="moq">
+<header><h2>MoQ</h2><output>Idle</output></header>
+<moq-watch muted backend="2d" visible="always" name="demo.hang"><canvas></canvas></moq-watch>
+</section>
+<section id="rtmp">
+<header><h2>RTMP → HLS</h2><output>Idle</output></header>
+<video muted playsinline autoplay crossorigin="anonymous"></video>
+</section>
+</main>
+<template>
+<dl>
+<div><dt>Glass to glass</dt><dd>—</dd></div>
+<div><dt>First frame</dt><dd>—</dd></div>
+<div><dt>Freezes · total</dt><dd>0 · 0.0 s</dd></div>
+</dl>
+<footer><small>Muted</small><button type="button">Unmute</button></footer>
+</template>
+<nav aria-label="Routing">
+<button type="button" data-disable="moq">Disable MoQ</button>
+<button type="button" data-disable="rtmp">Disable RTMP</button>
+<button type="button">Restore both</button>
+</nav>
+<p id="error" role="alert"></p>
+<p>Use the demo clock source for glass-to-glass readings. Freezes count frame gaps of 500 ms or more, including interruptions.</p>
+<script type="module" src="/page.js"></script>
+</html>

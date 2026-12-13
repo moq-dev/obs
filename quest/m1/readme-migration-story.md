@@ -19,5 +19,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Ship a self-hosted side-by-side MoQ vs RTMP comparison demo in moq-ingest](/quest/m1/ingest-comparison-demo.md) - demo link once shipped
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - populates prebuilt plugin downloads on this repo's Releases page
