@@ -25,7 +25,7 @@ Set both `RTMP_URL` (full RTMP or RTMPS publish URL including the key) and `HLS_
 
 ## Smoke check
 
-With the default launcher running and no other publisher, run the following in a second terminal.
+With the default launcher running and no other publisher, run the following in a second terminal. After a session the page watched, moq-ingest keeps the stream slot for about 30 s ([follow-up](../../quest/m0/ingest-prompt-stream-teardown.md)), so wait that long before republishing or running the smoke.
 
 ```sh
 nix develop .#demo --command bun ingest/demo/smoke.ts
