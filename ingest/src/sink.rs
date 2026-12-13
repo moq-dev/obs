@@ -180,11 +180,13 @@ impl Output {
 			Self::Moq(moq) => {
 				let Moq { importer, conn } = *moq;
 				if unpublished {
+					// Lingers the finished broadcast for late subscribers (`moq_mux::Linger::DEFAULT`).
 					let _ = importer.finish().await;
 				} else {
 					let _ = importer.close();
 				}
-				let _ = conn.close().await;
+				// Bounded like the RTMP finish, so a relay that never acknowledges cannot hold the worker.
+				let _ = timeout(limit, conn.close()).await;
 			}
 		}
 	}
