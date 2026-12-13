@@ -542,15 +542,10 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 		}
 	}
 
-	// Shut down all running target workers cleanly.
-	for target in running.into_values().chain(cutover.draining) {
-		// Dialing and backing-off workers cannot drain a full queue. Connected
-		// workers still consume the queued shutdown after the last media.
-		let _ = target.shutdown_tx.send(Some(unpublished));
-		let _ = target.tx.send(SinkInput::Shutdown { unpublished }).await;
-		let _ = target.handle.await;
-	}
-
+	// Free the slot as soon as the encoder leaves: a cleanly finished MoQ sink keeps its
+	// broadcast up for late subscribers (`moq_mux::Linger::DEFAULT`, 30 s), and a reconnecting
+	// encoder must not be refused (or have its registry entry removed) while that runs.
+	drop(published);
 	rt.registry.unregister(&stream_id).await;
 	rt.metrics.streams_active.fetch_sub(1, Ordering::Relaxed);
 	rt.router.emit_event(WebhookEvent {
@@ -562,6 +557,20 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 		detail: Some(ended_reason),
 	});
 	tracing::info!(%stream_id, %peer, %app, unpublished, "RTMP ingest session finished");
+
+	// Drain every target concurrently so one slow sink never idles its siblings.
+	let mut drains = tokio::task::JoinSet::new();
+	for target in running.into_values().chain(cutover.draining) {
+		drains.spawn(async move {
+			// Dialing and backing-off workers cannot drain a full queue. Connected
+			// workers still consume the queued shutdown after the last media.
+			let _ = target.shutdown_tx.send(Some(unpublished));
+			let _ = target.tx.send(SinkInput::Shutdown { unpublished }).await;
+			let _ = target.handle.await;
+		});
+	}
+	drains.join_all().await;
+	tracing::debug!(%stream_id, "RTMP ingest targets drained");
 }
 
 async fn all_running_unhealthy(running: &HashMap<String, RunningTarget>) -> bool {

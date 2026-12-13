@@ -277,9 +277,20 @@ async fn media(
 	path: &str,
 	audio: bool,
 ) -> (moq_net::track::Subscriber, moq_net::group::Consumer) {
+	let broadcast = timeout(IO_WAIT, origin.follow(path, None).unwrap().available())
+		.await
+		.expect("waiting for broadcast")
+		.unwrap()
+		.unwrap();
+	first_group(&broadcast, audio).await
+}
+
+async fn first_group(
+	broadcast: &moq_net::broadcast::Consumer,
+	audio: bool,
+) -> (moq_net::track::Subscriber, moq_net::group::Consumer) {
 	timeout(IO_WAIT, async {
-		let broadcast = origin.follow(path, None).unwrap().available().await.unwrap().unwrap();
-		let mut catalogs = hang::Catalog::<()>::subscribe(&broadcast).await.unwrap();
+		let mut catalogs = hang::Catalog::<()>::subscribe(broadcast).await.unwrap();
 		loop {
 			let catalog = catalogs.next().await.unwrap().unwrap().value;
 			let name = if audio {
@@ -918,6 +929,97 @@ async fn invalid_destinations_fail_without_reconnecting() {
 	for target in ingest.registry.list().await[0].targets.iter().filter(|t| t.id != "old") {
 		assert_eq!(target.reconnects, 0, "{}", target.kind);
 	}
+	enc.unpublish().await.unwrap();
+	ingest.shutdown().await;
+}
+
+/// A MoQ sink lingers its finished broadcast for late subscribers after a clean unpublish;
+/// that must neither hold the stream's `max_streams` slot nor delay a sibling sink's teardown.
+#[tokio::test]
+async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
+	let (moq_url, moq_consumer, _moq_handle) = spawn_moq_receiver().await;
+	let mut rtmp = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let rtmp_addr = rtmp.local_addr().unwrap();
+	let mut cfg = Config::default();
+	cfg.rtmp.bind = "127.0.0.1:0".parse().unwrap();
+	cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+	cfg.rtmp.max_streams = 1;
+	cfg.moq = MoqConfig {
+		tls_disable_verify: true,
+	};
+	cfg.routes = vec![StaticRoute {
+		app: None,
+		stream_key: None,
+		targets: vec![
+			StaticTarget {
+				id: "moq".into(),
+				group: "moq".into(),
+				role: TargetRole::Active,
+				required: false,
+				kind: "moq".into(),
+				url: moq_url.to_string(),
+				broadcast: "{app}/{stream_key}".into(),
+				stream_key: None,
+			},
+			StaticTarget {
+				id: "rtmp".into(),
+				group: "rtmp".into(),
+				role: TargetRole::Active,
+				required: false,
+				kind: "rtmp".into(),
+				url: format!("rtmp://{rtmp_addr}/app/{{stream_key}}"),
+				broadcast: String::new(),
+				stream_key: None,
+			},
+		],
+	}];
+	let ingest = moq_ingest::start(cfg).await.unwrap();
+	let mut enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "cam")
+		.await
+		.unwrap();
+	let Request::Publish(remote) = timeout(IO_WAIT, rtmp.accept()).await.unwrap() else {
+		panic!("expected publish")
+	};
+	let mut remote = remote.open().await.unwrap();
+	for msg in [
+		Message::new(MessageKind::Video, avc_seq_header(), 0),
+		Message::new(MessageKind::Video, avc_keyframe(1), 33),
+	] {
+		enc.send(&msg).await.unwrap();
+	}
+	let mut following = moq_consumer.follow("live/cam", None).unwrap();
+	let first = timeout(IO_WAIT, following.available()).await.unwrap().unwrap().unwrap();
+	let (_track, mut video) = first_group(&first, false).await;
+	assert_frame(&mut video, 33, &avc_keyframe(1)[5..]).await;
+
+	enc.unpublish().await.unwrap();
+	timeout(IO_WAIT, async {
+		while ingest.registry.active_count().await > 0 {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("stream with MoQ subscribers should unregister promptly");
+	timeout(IO_WAIT, async {
+		while remote.next().await.unwrap().is_some() {}
+	})
+	.await
+	.expect("the RTMP sibling should unpublish without waiting for the MoQ linger");
+
+	// The freed slot admits a republish, whose media reaches the same MoQ path.
+	let mut enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "cam")
+		.await
+		.unwrap();
+	for msg in [
+		Message::new(MessageKind::Video, avc_seq_header(), 0),
+		Message::new(MessageKind::Video, avc_keyframe(2), 66),
+	] {
+		enc.send(&msg).await.unwrap();
+	}
+	// The new publisher takes the path over from the lingering one.
+	let next = timeout(IO_WAIT, following.available()).await.unwrap().unwrap().unwrap();
+	let (_track, mut video) = first_group(&next, false).await;
+	assert_frame(&mut video, 66, &avc_keyframe(2)[5..]).await;
 	enc.unpublish().await.unwrap();
 	ingest.shutdown().await;
 }
