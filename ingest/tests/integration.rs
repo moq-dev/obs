@@ -1000,11 +1000,9 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 	})
 	.await
 	.expect("stream with MoQ subscribers should unregister promptly");
-	timeout(IO_WAIT, async {
-		while remote.next().await.unwrap().is_some() {}
-	})
-	.await
-	.expect("the RTMP sibling should unpublish without waiting for the MoQ linger");
+	timeout(IO_WAIT, async { while remote.next().await.unwrap().is_some() {} })
+		.await
+		.expect("the RTMP sibling should unpublish without waiting for the MoQ linger");
 
 	// The freed slot admits a republish, whose media reaches the same MoQ path.
 	let mut enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "cam")
