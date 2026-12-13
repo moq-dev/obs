@@ -47,16 +47,16 @@ Run `nix develop .#demo --command just demo` from the repository root. The [comp
 
 ```bash
 cp ingest/config.example.toml ingest/config.toml
-# Edit ingest/config.toml with your MoQ relay URL and optional RTMP(S) backup URL
+# Edit ingest/config.toml with your ingest key, MoQ relay URL, and optional RTMP(S) backup
 cargo run --release -p moq-ingest -- --config ingest/config.toml
 ```
 
-Stream from OBS or FFmpeg to `rtmp://127.0.0.1:1935/live/<stream-key>`:
+Stream from OBS or FFmpeg to `rtmp://127.0.0.1:1935/live/<stream-key>`, using the route's `stream_key`. The example config serves one channel; for many broadcasters, set `[webhook].route_url` so each key gets its own broadcast name:
 
 ```bash
 ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 \
   -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -c:a aac \
-  -f flv rtmp://127.0.0.1:1935/live/test
+  -f flv "rtmp://127.0.0.1:1935/live/$INGEST_KEY"
 ```
 
 ## Routing Webhook Contract
@@ -169,11 +169,15 @@ aws cloudformation deploy \
   --parameter-overrides \
     InstanceType=c7g.medium \
     AdminToken="$ADMIN_TOKEN" \
+    IngestStreamKey="$INGEST_KEY" \
     MoqTargetUrl="https://cdn.moq.pro/my-project?jwt=$PUBLISH_JWT" \
-    RtmpBackupUrl="rtmps://ingest.backup.example.com/app/{stream_key}" \
+    MoqTargetBroadcast=live/channel.hang \
+    RtmpBackupUrl="rtmps://ingest.backup.example.com/app/$BACKUP_STREAM_KEY" \
     RtmpBackupRole=standby \
     EnableGlobalAccelerator=false
 ```
+
+These parameters build one static route for a single channel: only `IngestStreamKey` is accepted, and it publishes to the public `MoqTargetBroadcast` name. To route many broadcasters, set `RouteWebhookUrl` (or a full config with `ConfigTomlBase64`) instead.
 
 ## License
 

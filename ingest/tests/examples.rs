@@ -109,19 +109,42 @@ async fn provider_examples_route_one_channel_to_moq_and_the_provider() {
 }
 
 #[tokio::test]
-async fn default_example_config_routes_any_key() {
+async fn default_example_config_routes_one_channel() {
+	let peer = "203.0.113.10:50000".parse().unwrap();
 	let config = load(&ingest_dir().join("config.example.toml"));
-	let decision = router(&config)
-		.resolve("live", "test", None, "203.0.113.10:50000".parse().unwrap())
-		.await
-		.unwrap();
+	let router = router(&config);
+	let [route] = config.routes.as_slice() else {
+		panic!("config.example.toml: expected exactly one static route");
+	};
+	let app = route.app.as_deref().unwrap();
+	let key = route.stream_key.as_deref().unwrap();
+	assert_ne!(key, "*", "the default route must not accept any key");
+
+	let rejected = router.resolve(app, "some-other-key", None, peer).await.unwrap();
+	assert!(!rejected.allow, "unmatched incoming keys must be rejected");
+
+	let decision = router.resolve(app, key, None, peer).await.unwrap();
 	assert!(decision.allow);
+	let Some(Destination::Moq { broadcast, .. }) = decision
+		.targets
+		.iter()
+		.map(|target| &target.destination)
+		.find(|destination| matches!(destination, Destination::Moq { .. }))
+	else {
+		panic!("config.example.toml has a MoQ target");
+	};
+	assert!(!broadcast.contains(key), "MoQ broadcast must not expose the ingest key");
+
 	let rtmp = decision
 		.targets
 		.iter()
 		.find(|target| matches!(target.destination, Destination::Rtmp { .. }))
 		.expect("config.example.toml has an RTMP backup target");
-	let (_, key) = rtmp.destination.resolve_rtmp().unwrap();
-	assert_eq!(key, "test");
-	assert!(!rtmp.destination.redacted_endpoint().contains("test"));
+	let (_, backup_key) = rtmp.destination.resolve_rtmp().unwrap();
+	assert_ne!(backup_key, key, "the backup leg uses its own provider key");
+	assert!(
+		!broadcast.contains(&backup_key),
+		"MoQ broadcast must not expose the provider key"
+	);
+	assert!(!rtmp.destination.redacted_endpoint().contains(&backup_key));
 }
