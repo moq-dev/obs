@@ -1,6 +1,7 @@
 import { Duration, now, sleep, timeout } from "@moq/clock";
 import { Effect, type GetPromise, type Getter, race, Signal } from "@moq/signals";
 import * as z from "zod/mini";
+import { RequestError } from "./error.ts";
 import { Session } from "./session.ts";
 
 /** obs-websocket's default port. */
@@ -175,6 +176,8 @@ const StreamStatus = z.object({
 const ObsStats = z.object({ outputSkippedFrames: z.number() });
 const ProgramScene = z.object({ currentProgramSceneName: z.string() });
 const PreviewScene = z.object({ currentPreviewSceneName: z.string() });
+// obs-websocket's RequestStatus::StudioModeNotActive.
+const STUDIO_MODE_NOT_ACTIVE = 506;
 const StudioMode = z.object({ studioModeEnabled: z.boolean() });
 const StreamStateChanged = z.object({ outputActive: z.boolean(), outputState: z.string() });
 const ProfileChanged = z.object({ profileName: z.string() });
@@ -446,8 +449,8 @@ export class Obs {
 	/** Adds a MoQ Source playing `source.broadcast` to a scene, hidden unless `source.enabled`. */
 	async addSource(source: Source): Promise<void> {
 		this.#requirePlugin();
-		const url = new URL(source.url);
 		if (source.token) {
+			const url = new URL(source.url);
 			if (["http:", "ws:", "tcp:"].includes(url.protocol))
 				throw new Error("Bearer token requires a secure relay URL");
 			const params =
@@ -465,7 +468,9 @@ export class Obs {
 		await this.#session.request("CreateInput", {
 			sceneName: await this.#scene(source.scene),
 			// The host alone: a relay URL's path or query may carry a token, and names show in screenshots.
-			inputName: source.name ?? (broadcast ? `MoQ ${broadcast}` : url.host ? `MoQ ${url.host}` : "MoQ"),
+			// Parsed only when needed, so a URL this cannot parse still reaches the plugin, which judges it.
+			inputName:
+				source.name ?? (broadcast ? `MoQ ${broadcast}` : `MoQ ${URL.parse(source.url)?.host ?? ""}`.trimEnd()),
 			inputKind: "moq_source",
 			inputSettings: { url: String(source.url), broadcast, bearer_token: source.token },
 			sceneItemEnabled: source.enabled ?? false,
@@ -476,10 +481,20 @@ export class Obs {
 		if (scene !== undefined && scene !== "program" && scene !== "preview") return scene;
 		if (scene !== "program") {
 			const { studioModeEnabled } = StudioMode.parse(await this.#session.request("GetStudioModeEnabled"));
-			if (studioModeEnabled)
-				return PreviewScene.parse(await this.#session.request("GetCurrentPreviewScene"))
-					.currentPreviewSceneName;
-			if (scene === "preview") throw new Error("Turn on Studio Mode in OBS to add a source to the preview scene");
+			if (studioModeEnabled) {
+				try {
+					return PreviewScene.parse(await this.#session.request("GetCurrentPreviewScene"))
+						.currentPreviewSceneName;
+				} catch (error) {
+					// Studio Mode turned off since the check; only an explicit "preview" must fail.
+					if (
+						scene === "preview" ||
+						!(error instanceof RequestError && error.code === STUDIO_MODE_NOT_ACTIVE)
+					)
+						throw error;
+				}
+			} else if (scene === "preview")
+				throw new Error("Turn on Studio Mode in OBS to add a source to the preview scene");
 		}
 		return ProgramScene.parse(await this.#session.request("GetCurrentProgramScene")).currentProgramSceneName;
 	}

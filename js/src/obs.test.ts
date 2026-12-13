@@ -611,6 +611,39 @@ test("resolves the target scene from Studio Mode", async () => {
 	client.close();
 });
 
+test("falls back to program when Studio Mode turns off mid-request, unless preview was asked", async () => {
+	obs();
+	const client = await connect();
+	const handle = fake.handle.bind(fake);
+	fake.handle = (type, data) => {
+		const response = handle(type, data);
+		if (type === "GetStudioModeEnabled") fake.studioMode = false;
+		return response;
+	};
+	fake.studioMode = true;
+	await client.addSource({ url: "https://relay.example", broadcast: "b" });
+	expect(created()[0]?.sceneName).toBe("Scene");
+	fake.log = [];
+	fake.studioMode = true;
+	await expect(client.addSource({ url: "https://relay.example", broadcast: "b", scene: "preview" })).rejects.toThrow(
+		"code 506",
+	);
+	expect(created()).toEqual([]);
+	client.close();
+});
+
+test("passes a URL it cannot parse through to the plugin", async () => {
+	obs();
+	const client = await connect();
+	await client.addSource({ url: "relay.example", broadcast: "b" });
+	await client.addSource({ url: "relay.example" });
+	expect(created()).toMatchObject([
+		{ inputName: "MoQ b", inputSettings: { url: "relay.example" } },
+		{ inputName: "MoQ", inputSettings: { url: "relay.example" } },
+	]);
+	client.close();
+});
+
 test("names a source without a broadcast after the relay host alone", async () => {
 	obs();
 	const client = await connect();
