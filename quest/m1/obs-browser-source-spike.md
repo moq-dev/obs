@@ -1,8 +1,8 @@
-# [M] Prototype and benchmark a zero-install @moq/watch OBS Browser Source in CEF
+# [S] Benchmark the zero-install @moq/watch OBS Browser Source in CEF
 
 ## Goal
 
-A minimal standalone `@moq/watch` OBS Browser Source page (configurable by URL query parameters and OBS drag-and-drop hints) is built and benchmarked inside stock OBS Studio 32.2.2's embedded Chromium (CEF), producing a checked-in empirical report measuring WebTransport vs WebSocket transport, WebCodecs codec support, audio routing, latency, and CPU/GPU overhead versus native `moq-source` so follow-up zero-install guest work is grounded in real CEF behavior.
+`docs/browser-source-cef-benchmark.md` holds measured results from stock OBS Studio 32.2.2's embedded Chromium (CEF) playing the `browser-source/` `@moq/watch` page against native `moq_source` at 1080p30 and 1080p60: transport negotiated (WebTransport vs WebSocket, and why), WebCodecs codec and hardware decode support, audio routing and A/V sync drift, and glass-to-glass latency, CPU, and GPU, ending in a clear recommendation (including whether a follow-up phone-to-OBS guest flow should reuse `join.studio.moq.dev` / `@moq/publish`) so zero-install guest work is grounded in real CEF behavior.
 
 ## Plan
 
@@ -10,19 +10,13 @@ Decided 2026-12-12 (maintainer, `/quest-plan`):
 
 - **Spike deliverable:** ✅ minimal `@moq/watch` Browser Source prototype + CEF benchmark report (rejected: zero-code test against existing watch pages; building a full phone-publish + Browser Source product flow before measuring CEF).
 
-Implementation guidance:
+The prototype page (`browser-source/`), the wall-clock page, the CPU/GPU sampler (`browser-source/bench/usage.ps1`), and the copy-paste methodology landed in [moq-dev/obs#76](https://github.com/moq-dev/obs/pull/76). What remains:
 
-- **Minimal Browser Source prototype (kept outside published `@moq/obs` package deps):**
-  - Keep the throwaway prototype in its own unpublished directory/package (never adding `@moq/watch` to `js/package.json`'s published `dependencies` or `files`, so `js-v*` releases of `@moq/obs` do not pull in the watch player stack).
-  - Accept URL parameters for `url` (relay URL), optional `broadcast`, optional `token` (preferring URL fragment `#token=...` so tokens stay out of HTTP logs where supported), `muted`, and OBS's native drag-and-drop URL parameters (`layer-name`, `layer-width`, `layer-height`).
-  - Render edge-to-edge transparent-background video via `@moq/watch` with automatic reconnect and a minimal optional `?debug=1` stats overlay (active transport, codec, decoded FPS, jitter/latency, dropped frames) for benchmarking; defer extensive UI/reconnect test machinery until the CEF benchmark confirms viability.
-- **Stock OBS 32.2.2 CEF benchmark:**
-  - Load the prototype page as an OBS Browser Source (and verify dragging the URL directly onto an OBS scene creates a properly named and sized source).
-  - Measure against a local MoQ publisher at 1080p30 and 1080p60:
-    1. Transport negotiated inside OBS CEF (whether WebTransport/QUIC works out of the box or falls back to WebSocket, and why).
-    2. Codec decode support and hardware acceleration in CEF WebCodecs (H.264, HEVC, AV1, Opus/AAC).
-    3. Audio routing via OBS's "Control audio via OBS" Browser Source setting and A/V sync drift over a sustained run.
-    4. Glass-to-glass latency, CPU%, and GPU% compared directly against native `moq_source` receiving the same broadcast on the same machine.
-- **Report:** check in the benchmark methodology, rerunnable capture/measurement steps, raw numbers, and a clear recommendation (including whether a follow-up phone-to-OBS guest flow should reuse `join.studio.moq.dev` / `@moq/publish`) in `docs/browser-source-cef-benchmark.md`. If stock OBS with CEF is unavailable in the agent environment, pause on a `Maintainer (PC):` wait with exact copy-paste measurement instructions after landing the minimal prototype.
+- Fill the report's Results tables from the maintainer's raw outputs, explain each number (why CEF lands where it does against native), and write the recommendation. Prototype or methodology fixes the run exposes land in the same PR.
+- Keep the prototype outside `@moq/obs`'s published `dependencies` and `files`.
 
 Public API: none (experimental prototype page; not exported from `@moq/obs` npm API yet). Wire: none.
+
+## Waiting
+
+- Maintainer (PC): on a Windows PC with stock OBS Studio 32.2.2, follow `docs/browser-source-cef-benchmark.md` Steps 1-4 (install, page server and publisher, scene, then measurements at 30 and 60 fps), paste every raw output (overlay text, `usage.ps1` outputs, per-screenshot latency readings, `ffmpeg` sync output) into its Raw results section in a PR, and delete this item; an agent then completes the analysis in that PR.

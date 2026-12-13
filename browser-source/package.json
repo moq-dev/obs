@@ -1,0 +1,20 @@
+{
+	"name": "@moq/obs-browser-source",
+	"private": true,
+	"type": "module",
+	"description": "Spike: a zero-install @moq/watch page for an OBS Studio Browser Source.",
+	"license": "(MIT OR Apache-2.0)",
+	"scripts": {
+		"serve": "bun src/serve.ts",
+		"build": "rm -rf dist && bun build src/index.html src/clock.html --outdir dist --minify",
+		"check": "tsc --noEmit",
+		"test": "bun test --only-failures"
+	},
+	"dependencies": {
+		"@moq/watch": "^0.22.0"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.4.5",
+		"typescript": "7.0.2"
+	}
+}
