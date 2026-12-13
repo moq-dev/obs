@@ -1,0 +1,27 @@
+[rtmp]
+bind = "127.0.0.1:1935"
+max_streams = 1
+
+[admin]
+bind = "127.0.0.1:18080"
+# The launcher supplies a random MOQ_INGEST_ADMIN_TOKEN.
+
+[[routes]]
+app = "live"
+stream_key = "demo"
+
+[[routes.targets]]
+id = "moq"
+group = "moq"
+role = "active"
+kind = "moq"
+# http:// pins the relay's self-signed certificate via /certificate.sha256 while TLS verification stays on.
+url = "http://127.0.0.1:14443"
+broadcast = "demo.hang"
+
+[[routes.targets]]
+id = "rtmp"
+group = "rtmp"
+role = "active"
+kind = "rtmp"
+url = "rtmp://127.0.0.1:11935/live/demo"

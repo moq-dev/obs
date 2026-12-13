@@ -1,0 +1,13 @@
+{
+	"name": "ingest-demo",
+	"private": true,
+	"type": "module",
+	"dependencies": {
+		"@moq/watch": "0.22.0",
+		"hls.js": "1.7.5"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.4.5",
+		"typescript": "7.0.2"
+	}
+}

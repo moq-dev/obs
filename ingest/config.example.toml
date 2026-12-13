@@ -46,10 +46,14 @@ tls_disable_verify = false
 # fallback_to_static = false
 
 # Static routing rules (used when [webhook].route_url is unset, or when fallback_to_static = true).
-# Supports {app} and {stream_key} interpolation.
+# A static route serves one channel: match a single incoming key and publish a fixed MoQ broadcast.
+# Use [webhook].route_url to give many broadcasters their own broadcasts.
+# Targets interpolate {app} and {stream_key}; use {stream_key} only in RTMP(S) provider URLs, never in
+# `broadcast`, which is public and shown in /v1/streams and logs.
 [[routes]]
 app = "live"
-stream_key = "*"
+# Only encoders publishing this key are forwarded.
+stream_key = "REPLACE_WITH_INGEST_KEY"
 
 # Primary leg: convert RTMP -> MoQ right on this edge and publish over QUIC.
 [[routes.targets]]
@@ -58,7 +62,8 @@ group = "moq"
 role = "active"
 kind = "moq"
 url = "https://cdn.moq.pro/my-project?jwt=REPLACE_WITH_PUBLISH_JWT"
-broadcast = "{app}/{stream_key}.hang"
+# Public broadcast name; keep it independent of any stream key.
+broadcast = "live/channel.hang"
 
 # Backup leg: verbatim RTMP(S) passthrough (metadata, captions, E-RTMP multitrack preserved).
 # Set role = "active" for active-active dual-publish, or role = "standby" for zero-cost
@@ -68,4 +73,5 @@ id = "rtmp-backup"
 group = "rtmp"
 role = "standby"
 kind = "rtmp"
-url = "rtmps://ingest.backup-provider.example.com/app/{stream_key}"
+url = "rtmps://ingest.backup-provider.example.com/app"
+stream_key = "REPLACE_WITH_BACKUP_PROVIDER_STREAM_KEY"

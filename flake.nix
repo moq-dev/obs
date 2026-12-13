@@ -100,6 +100,30 @@
             tar -xzf "${moqFfiArchive}" -C "$out"
           '';
 
+          demoTool =
+            pname: version: bin: hashes:
+            pkgs.stdenv.mkDerivation {
+              inherit pname version;
+              src = pkgs.fetchurl {
+                url = "https://github.com/moq-dev/moq/releases/download/${pname}-v${version}/${pname}-v${version}-${moqFfiSpec.target}.tar.gz";
+                sha256 = hashes.${system};
+              };
+              nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.autoPatchelfHook ];
+              buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.stdenv.cc.cc.lib ];
+              installPhase = "install -Dm755 bin/${bin} $out/bin/${bin}";
+            };
+
+          relay = demoTool "moq-relay" "0.22.2" "moq-relay" {
+            x86_64-linux = "76495de8cb450d24164c8abdb4c17b97f549fb34a4615d5143819c9a582b55fa";
+            aarch64-linux = "3ac8c7fca5e6ed33e85fc5f62b930e763af8cfa3eb034cb28b1cad2d7caeeef1";
+            aarch64-darwin = "97d111906d7f653c488a068f871f25022d7db2b4d3e1ee3958bdee7489e942a6";
+          };
+          cli = demoTool "moq-cli" "0.22.3" "moq" {
+            x86_64-linux = "2154b1d4b1d308d0831a6d68a6353c633ad5cbac394b2cfe146d56f42f5598ec";
+            aarch64-linux = "084b3eb2578a85c62b1733fa95b47f16850acee554ffba0819be88335613e377";
+            aarch64-darwin = "58119c04f7d36845ba69aea975e1f2e34792604a97ea70e7162a38bd52095f08";
+          };
+
           obs-linked-version = pkgs.obs-studio.version;
         in
         {
@@ -134,8 +158,18 @@
             hardeningDisable = [ "fortify" ];
           };
 
-          # `nix develop .#obs`: default shell plus full obs-studio for linking the Linux plugin.
-          legacyPackages = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          legacyPackages = {
+            # `nix develop .#demo`: default shell plus the MoQ relay, CLI, and MediaMTX for ingest/demo.
+            demo = self.devShells.${system}.default.overrideAttrs (old: {
+              nativeBuildInputs = old.nativeBuildInputs ++ [
+                relay
+                cli
+                pkgs.mediamtx
+              ];
+            });
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # `nix develop .#obs`: default shell plus full obs-studio for linking the Linux plugin.
             obs = self.devShells.${system}.default.overrideAttrs (old: {
               nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.obs-studio ];
             });

@@ -197,7 +197,8 @@ pub struct StaticRoute {
 	/// Optional RTMP stream key filter (`None` or `"*"` matches any stream key).
 	#[serde(default)]
 	pub stream_key: Option<String>,
-	/// Targets to publish to; supports `{app}` and `{stream_key}` interpolation in URLs/broadcasts.
+	/// Targets to publish to; supports `{app}` and `{stream_key}` interpolation.
+	/// Use `{stream_key}` only in RTMP(S) provider URLs: MoQ `broadcast` names are public and logged.
 	pub targets: Vec<StaticTarget>,
 }
 

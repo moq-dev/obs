@@ -31,10 +31,10 @@ pub enum Destination {
 	},
 	/// Forward raw RTMP(S) audio, video, and AMF0 data verbatim to a remote RTMP ingest.
 	Rtmp {
-		/// Remote RTMP(S) URL: either `rtmps://host/app` (with `stream_key` set) or
-		/// `rtmps://host/app/<stream_key>` (including any query like `?priority=1`).
+		/// Remote RTMP(S) URL: either `rtmps://host/<app>` (with `stream_key` set) or
+		/// `rtmps://host/<app>/<stream_key>` (including any query like `?priority=1`).
 		url: Url,
-		/// Optional explicit stream key (takes precedence over a key segment in `url`).
+		/// Explicit stream key; when set (non-empty), `url` must end at the single `/<app>` segment.
 		#[serde(default)]
 		stream_key: Option<String>,
 	},
@@ -69,19 +69,18 @@ impl Destination {
 					format!("{clean} [broadcast={broadcast}]")
 				}
 			}
-			Self::Rtmp { url, stream_key } => {
+			Self::Rtmp { url, .. } => {
+				// Keep only `/<app>`: RTMP dials a single app segment, so anything after it is
+				// key material (`resolve_rtmp` rejects such targets when `stream_key` is set).
 				let mut clean = clean_url(url);
-				if stream_key.is_none() {
-					// Strip any embedded stream key segment, keeping only `/<app>`.
-					let app = clean
-						.path()
-						.trim_matches('/')
-						.split_once('/')
-						.map(|(app, _)| app.to_string());
-					if let Some(app) = app {
-						clean.set_path(&app);
-					}
-				}
+				let app = clean
+					.path()
+					.trim_matches('/')
+					.split('/')
+					.next()
+					.unwrap_or_default()
+					.to_string();
+				clean.set_path(&app);
 				clean.to_string()
 			}
 		}
@@ -126,6 +125,10 @@ impl Destination {
 			dial.set_fragment(None);
 			let app = dial.path().trim_matches('/').to_string();
 			anyhow::ensure!(!app.is_empty(), "RTMP target URL must include an app segment");
+			anyhow::ensure!(
+				!app.contains('/'),
+				"RTMP target URL must be rtmp[s]://host/<app> with a single app segment when stream_key is set"
+			);
 			dial.set_path(&app);
 			return Ok((dial, key.to_string()));
 		}

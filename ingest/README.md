@@ -39,20 +39,24 @@ Broadcaster (OBS / Mobile / Hardware Encoder)
 - **Failure isolation**: every destination runs on its own task with a bounded queue. If MoQ degrades or goes down, the broadcaster's RTMP connection and any RTMP leg keep streaming uninterrupted while MoQ reconnects with jittered exponential backoff.
 - **Zero-disconnect break-glass & active-standby failover**: `moq-ingest` caches each stream's latest `onMetaData` and video/audio sequence headers. Standby targets stay dormant (zero duplicate ingest cost) and can be **hot-attached mid-stream** on the next video keyframe (~1-2 s), either automatically after `failover_after_ms` or instantaneously via `POST /v1/break-glass`, without dropping a single broadcaster.
 
+## Compare both paths locally
+
+Run `nix develop .#demo --command just demo` from the repository root. The [comparison demo](demo/) sends one stream to **two active targets** so you can watch MoQ and RTMP → HLS side by side and interrupt either leg. Start with its [dual-active config](demo/dual-active.toml) to evaluate both continuously. For **active-standby** failover, the [example below](config.example.toml) keeps RTMP idle until promotion.
+
 ## Quickstart
 
 ```bash
 cp ingest/config.example.toml ingest/config.toml
-# Edit ingest/config.toml with your MoQ relay URL and optional RTMP(S) backup URL
+# Edit ingest/config.toml with your ingest key, MoQ relay URL, and optional RTMP(S) backup
 cargo run --release -p moq-ingest -- --config ingest/config.toml
 ```
 
-Stream from OBS or FFmpeg to `rtmp://127.0.0.1:1935/live/<stream-key>`:
+Stream from OBS or FFmpeg to `rtmp://127.0.0.1:1935/live/<stream-key>`, using the route's `stream_key`. The example config serves one channel; for many broadcasters, set `[webhook].route_url` so each key gets its own broadcast name:
 
 ```bash
 ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 \
   -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -c:a aac \
-  -f flv rtmp://127.0.0.1:1935/live/test
+  -f flv "rtmp://127.0.0.1:1935/live/$INGEST_KEY"
 ```
 
 ## Routing Webhook Contract
@@ -95,6 +99,22 @@ Set `[webhook].route_url` to authenticate stream keys and pick per-broadcaster d
 ```
 
 Return `{"allow": false, "reason": "invalid key"}` (or HTTP `401`/`403`) to reject the publish.
+
+## Provider RTMP(S) Tee Examples
+
+Each example tees one channel to MoQ and a provider's RTMPS ingest, and is parsed and routed by `cargo test`:
+
+| Provider | Config | Ingest URL |
+| --- | --- | --- |
+| Amazon IVS | [`examples/ivs.toml`](examples/ivs.toml) | `rtmps://<ingest-id>.global-contribute.live-video.net:443/app` (optional `?priority=<N>` on the key) |
+| Mux | [`examples/mux.toml`](examples/mux.toml) | `rtmps://global-live.mux.com:443/app` (plaintext `rtmp://…:5222/app`) |
+| Cloudflare Stream | [`examples/cloudflare-stream.toml`](examples/cloudflare-stream.toml) | `rtmps://live.cloudflare.com:443/live/` (RTMPS only) |
+
+Set the provider key with `stream_key`, or omit it and append the key to `url` (`…/app/<key>?priority=10`). Either way, `/v1/streams` and logs show only `scheme://host:port/<app>`.
+
+- **Single channel (static config):** each example matches one incoming `stream_key` (never `"*"`, which would relay any publisher with your provider key), publishes a fixed public MoQ `broadcast` unrelated to either key, and forwards with the provider's `stream_key`.
+- **Many broadcasters:** use `[webhook].route_url` to map each incoming key to its own public MoQ broadcast and per-channel provider `stream_key`.
+- **Active vs. standby:** the examples run both legs `active` for side-by-side evaluation. Set the provider leg to `role = "standby"` to keep it idle until automatic failover or `POST /v1/break-glass` promotes it.
 
 ## Break-Glass & Admin API
 
@@ -149,11 +169,15 @@ aws cloudformation deploy \
   --parameter-overrides \
     InstanceType=c7g.medium \
     AdminToken="$ADMIN_TOKEN" \
+    IngestStreamKey="$INGEST_KEY" \
     MoqTargetUrl="https://cdn.moq.pro/my-project?jwt=$PUBLISH_JWT" \
-    RtmpBackupUrl="rtmps://ingest.backup.example.com/app/{stream_key}" \
+    MoqTargetBroadcast=live/channel.hang \
+    RtmpBackupUrl="rtmps://ingest.backup.example.com/app/$BACKUP_STREAM_KEY" \
     RtmpBackupRole=standby \
     EnableGlobalAccelerator=false
 ```
+
+These parameters build one static route for a single channel: only `IngestStreamKey` is accepted, and it publishes to the public `MoqTargetBroadcast` name. To route many broadcasters, set `RouteWebhookUrl` (or a full config with `ConfigTomlBase64`) instead.
 
 ## License
 
