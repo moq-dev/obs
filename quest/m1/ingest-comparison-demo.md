@@ -19,7 +19,7 @@ Implementation guidance:
   - Provide a single-command local launcher (e.g. `docker compose` / `just ingest demo` script) wiring:
     1. `moq-ingest` configured with dual-active targets (local MoQ relay + local RTMP→HLS/FLV origin such as FFmpeg/MediaMTX or equivalent minimal container/process).
     2. A local MoQ relay (`moq-relay`) serving the converted MoQ broadcast.
-    3. A lightweight static/proxy server serving the comparison page and proxying `/v1/streams` + `/v1/break-glass` (with the demo admin bearer token kept server-side or configured for localhost only).
+    3. Serve the single comparison HTML page and wire `/v1/streams` + `/v1/break-glass` cleanly without adding an unnecessary heavyweight proxy tier (e.g., via a localhost-only demo static/CORS mode on `moq-ingest`'s admin server or a minimal local runner script, keeping the demo admin bearer token localhost-only).
   - Allow overriding the RTMP target URL and comparison playback URL via environment variables so operators can also compare MoQ against their own RTMP/HLS provider without editing code.
 - **Side-by-side comparison page (`ingest/demo/`):**
   - Render the MoQ player (`@moq/watch`) beside the RTMP/HLS player (e.g., `hls.js` / native HLS) with synchronized metrics per pane: startup time (time to first video frame), glass-to-glass latency (compatible with a wall-clock burn-in test source or FFmpeg `drawtext` UTC timestamp), stall/freeze count & duration, and audio continuity/mute toggles.
@@ -29,11 +29,8 @@ Implementation guidance:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Make-before-break cutover, shared sink lifecycle, and media-level tests in moq-ingest](/quest/m0/ingest-failover-overlap.md) - ensures live break-glass cutover in the demo overlaps cleanly without playback gaps
-
 ## Related
 
+- [Make-before-break cutover, shared sink lifecycle, and media-level tests in moq-ingest](/quest/m0/ingest-failover-overlap.md) - complementary active-standby cutover hardening (not required for the dual-active demo)
 - [Add vendor-tee presets (IVS, Mux, Cloudflare Stream, SRT/WHIP) to moq-ingest](/quest/m1/vendor-tee-presets.md) - remaining vendor configs and SRT/WHIP support split from this demo
 - [Rewrite README around the incremental MoQ migration story](/quest/m1/readme-migration-story.md) - links to the comparison demo

@@ -13,7 +13,7 @@ Decided 2026-12-12 (maintainer, `/quest-plan`):
 Implementation guidance:
 
 - Update `Source` in `js/src/obs.ts`:
-  - Change `broadcast: string` to `broadcast?: string` (passing `source.broadcast ?? ""` to `moq_source`'s `broadcast` input setting, and falling back to a readable default `inputName` derived from the URL path when `broadcast` is empty/omitted).
+  - Change `broadcast: string` to `broadcast?: string` (passing `source.broadcast ?? ""` to `moq_source`'s `broadcast` input setting). When `name` is omitted and `broadcast` is empty/omitted, fall back to a host-only or generic name (e.g., `MoQ <host>` or `MoQ`)—never derive it from the relay URL path or query string, matching `plugin/src/moq-url.h`'s redaction rule so embedded path/query tokens cannot leak into OBS's Sources list, screenshots, or saved scene collections.
   - Add `enabled?: boolean` (default `false`), passed as `sceneItemEnabled` to `CreateInput`.
   - Document and support `scene?: string | "program" | "preview"`:
     - When `scene` is omitted: query `GetStudioModeEnabled`; if enabled, resolve `GetCurrentPreviewScene`, otherwise `GetCurrentProgramScene`.
