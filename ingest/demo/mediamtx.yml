@@ -9,5 +9,3 @@ hlsAlwaysRemux: true
 hlsVariant: fmp4
 paths:
   live/demo:
-api: true
-apiAddress: 127.0.0.1:19997

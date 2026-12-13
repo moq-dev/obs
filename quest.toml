@@ -72,7 +72,7 @@ paths = [
 run = """
 bun install --frozen-lockfile
 bun run --cwd js check
-bun run tsc -p ingest/demo
+bun run tsc -p ingest/demo --noEmit
 """
 
 [setup.moq-cpp]

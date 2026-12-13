@@ -71,6 +71,7 @@ const moq = pane("moq", watch);
 const rtmp = pane("rtmp", video);
 let start: number | undefined;
 let hls: Hls | undefined;
+let retry: ReturnType<typeof setTimeout> | undefined;
 let lastTimestamp: number | undefined;
 let animation: number;
 function paint() {
@@ -86,6 +87,7 @@ function onVideo() {
 }
 
 function stopHls() {
+	clearTimeout(retry);
 	hls?.destroy();
 	hls = undefined;
 	video.removeAttribute("src");
@@ -95,9 +97,14 @@ function startHls() {
 	if (Hls.isSupported()) {
 		hls = new Hls();
 		hls.on(Hls.Events.ERROR, (_, data) => {
-			if (data.fatal) {
-				error.textContent = `HLS playback failed (${data.details}). Check the playback URL and CORS, then reload.`;
+			if (!data.fatal) return;
+			// Origins publish the playlist only after the first segments, well after the RTMP handshake.
+			if (data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR && data.response?.code === 404) {
+				stopHls();
+				retry = setTimeout(startHls, 500);
+				return;
 			}
+			error.textContent = `HLS playback failed (${data.details}). Check the playback URL and CORS, then reload.`;
 		});
 		hls.attachMedia(video);
 		hls.loadSource(playback);
@@ -162,6 +169,10 @@ const metrics = setInterval(() => {
 	moq.update(now);
 	rtmp.update(now);
 }, 200);
+// Teardown is final, so restart from scratch when the back/forward cache restores the page.
+window.addEventListener("pageshow", (event) => {
+	if (event.persisted) location.reload();
+});
 window.addEventListener("pagehide", () => {
 	controller.abort();
 	clearInterval(metrics);

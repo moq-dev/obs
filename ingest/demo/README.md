@@ -15,13 +15,13 @@ Both targets in [dual-active.toml](dual-active.toml) start active. The relay and
 
 - **Glass to glass** estimates capture-to-display delay from the FFmpeg clock strip sampled every 200 ms. It includes encoding and playback buffering. The source and viewer share a wall clock. An absent strip, crop or reading over one minute shows a dash. For OBS, compare a visible UTC clock in the scene with the local clock manually.
 - **First frame** starts when the page sees the encoder session and ends on each player's first painted frame. Reload to measure a fresh join.
-- **Freezes** count gaps of at least 500 ms between painted frames, including the whole ongoing gap. Background tabs can inflate them. Badges show ingest state and local HLS startup. Audio status reflects decoder or player readiness. Listen to the tone to check continuity.
+- **Freezes** count gaps of at least 500 ms between painted frames, including the whole ongoing gap. Background tabs can inflate them. Badges show ingest state, and the HLS player retries its playlist until the origin publishes it. Audio status reflects decoder or player readiness. Listen to the tone to check continuity.
 
-Stop the source and launcher with Ctrl-C. Use a trusted machine. The relay grants anonymous local access and uses a self-signed certificate. The launcher creates a temporary admin token and forwards only stream status and routing controls. All listeners bind to loopback. Keep ports 1935, 11935, 14443 (TCP and UDP), 18000, 18080, 18888 and 19997 free.
+Stop the source and launcher with Ctrl-C. Use a trusted machine. The relay grants anonymous local access and uses a self-signed certificate. The launcher creates a temporary admin token and forwards only stream status and routing controls. All listeners bind to loopback. Keep ports 1935, 11935, 14443 (TCP and UDP), 18000, 18080 and 18888 free.
 
 ## Compare a provider
 
-Set both `RTMP_URL` (full RTMP or RTMPS publish URL including the key) and `HLS_URL` (HTTP or HTTPS playlist) in the launcher's environment before running the same command. The local HLS origin is then omitted. Only the playback URL is sent to the page. The provider must allow browser access from `http://127.0.0.1:18000` to the playlist and its media via CORS. If the provider takes time to publish the playlist, reload once it is live.
+Set both `RTMP_URL` (full RTMP or RTMPS publish URL including the key) and `HLS_URL` (HTTP or HTTPS playlist) in the launcher's environment before running the same command. The local HLS origin is then omitted. Only the playback URL is sent to the page. The provider must allow browser access from `http://127.0.0.1:18000` to the playlist and its media via CORS.
 
 ## Smoke check
 

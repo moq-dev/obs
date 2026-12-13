@@ -37,10 +37,9 @@ process.on("SIGTERM", () => process.exit());
 
 const config = join(dir, "config.toml");
 const template = await Bun.file("dual-active.toml").text();
-await Bun.write(
-	config,
-	target ? template.replace('"rtmp://127.0.0.1:11935/live/demo"', () => JSON.stringify(target)) : template,
-);
+const local = '"rtmp://127.0.0.1:11935/live/demo"';
+if (!template.includes(local)) throw Error(`dual-active.toml must route rtmp to ${local}`);
+await Bun.write(config, target ? template.replace(local, () => JSON.stringify(target)) : template);
 launch(["moq-relay", "relay.toml"]);
 if (!target) launch(["mediamtx", "mediamtx.yml"]);
 launch([Bun.argv[2], "--config", config], {
@@ -72,13 +71,6 @@ const server = Bun.serve({
 			};
 			const stream = streams[0];
 			const states = Object.fromEntries(stream?.targets.map((t) => [t.group, t.state]) ?? []);
-			// RTMP handshake precedes codec discovery. Opening HLS any earlier gets a 404.
-			if (!target && states.rtmp === "connected") {
-				const muxers = await fetch("http://127.0.0.1:19997/v3/hlsmuxers/list");
-				if (!muxers.ok) return new Response(null, { status: muxers.status });
-				const { items } = (await muxers.json()) as { items: { path: string }[] };
-				if (!items.some((m) => m.path === "live/demo")) states.rtmp = "starting HLS";
-			}
 			return Response.json({ id: stream?.id, started: stream?.started_at, states });
 		}
 		if (path === "/v1/break-glass" && req.headers.get("origin") === origin) {

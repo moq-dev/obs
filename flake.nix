@@ -158,8 +158,8 @@
             hardeningDisable = [ "fortify" ];
           };
 
-          # `nix develop .#obs`: default shell plus full obs-studio for linking the Linux plugin.
           legacyPackages = {
+            # `nix develop .#demo`: default shell plus the MoQ relay, CLI, and MediaMTX for ingest/demo.
             demo = self.devShells.${system}.default.overrideAttrs (old: {
               nativeBuildInputs = old.nativeBuildInputs ++ [
                 relay
@@ -169,6 +169,7 @@
             });
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # `nix develop .#obs`: default shell plus full obs-studio for linking the Linux plugin.
             obs = self.devShells.${system}.default.overrideAttrs (old: {
               nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.obs-studio ];
             });

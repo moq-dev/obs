@@ -73,6 +73,8 @@ async function status() {
 }
 assert.equal(await (await fetch(`${origin}/playback`)).json(), playlist, "Smoke requires a local HLS origin");
 assert.equal((await status()).started, undefined, "Stop other publishers first");
+// Overrides outlive streams, so clear any the page left behind.
+assert((await fetch(`${origin}/v1/break-glass`, { method: "DELETE", headers: { Origin: origin } })).ok);
 const encoder = publish(true);
 const progress = encoder.stdout.getReader();
 process.on("exit", () => encoder.kill());
@@ -95,11 +97,11 @@ async function check(disable?: "moq" | "rtmp") {
 			assert(announced.ok);
 			if ((await announced.text()).trim()) continue;
 		}
-		if (disable === "rtmp") {
-			const muxers = await fetch("http://127.0.0.1:19997/v3/hlsmuxers/list");
-			assert(muxers.ok);
-			if (((await muxers.json()) as { itemCount: number }).itemCount) continue;
-		}
+		// The playlist is withdrawn with the RTMP leg and appears only after its first segments.
+		const hls = await fetch(playlist);
+		await hls.body?.cancel();
+		if (hls.ok === (disable === "rtmp")) continue;
+		if (!hls.ok) assert.equal(hls.status, 404);
 		if (disable !== "moq") await decode("moq");
 		if (disable !== "rtmp") await decode("rtmp");
 		assert.deepEqual(await status(), { id, started: current.started, states: expected });

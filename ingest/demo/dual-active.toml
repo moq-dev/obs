@@ -6,10 +6,6 @@ max_streams = 1
 bind = "127.0.0.1:18080"
 # The launcher supplies a random MOQ_INGEST_ADMIN_TOKEN.
 
-[moq]
-# Only for the self-signed loopback relay.
-tls_disable_verify = true
-
 [[routes]]
 app = "live"
 stream_key = "demo"
@@ -19,7 +15,8 @@ id = "moq"
 group = "moq"
 role = "active"
 kind = "moq"
-url = "https://127.0.0.1:14443"
+# http:// pins the relay's self-signed certificate via /certificate.sha256 while TLS verification stays on.
+url = "http://127.0.0.1:14443"
 broadcast = "demo.hang"
 
 [[routes.targets]]
