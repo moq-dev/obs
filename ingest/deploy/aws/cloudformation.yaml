@@ -16,6 +16,7 @@ Metadata:
           - EventWebhookUrl
           - WebhookBearerToken
           - AdminToken
+          - IngestStreamKey
           - MoqTargetUrl
           - MoqTargetBroadcast
           - RtmpBackupUrl
@@ -134,6 +135,15 @@ Parameters:
     Default: ""
     Description: Optional Bearer token sent to RouteWebhookUrl and EventWebhookUrl.
 
+  IngestStreamKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >
+      Incoming RTMP stream key the static route accepts (any app); other keys are rejected.
+      Required when MoqTargetUrl or RtmpBackupUrl is set without ConfigTomlBase64 or
+      RouteWebhookUrl. Use RouteWebhookUrl to route many broadcasters.
+
   MoqTargetUrl:
     Type: String
     NoEcho: true
@@ -144,15 +154,18 @@ Parameters:
 
   MoqTargetBroadcast:
     Type: String
-    Default: "{app}/{stream_key}.hang"
-    Description: Broadcast path template for the static primary MoQ target.
+    Default: live/channel.hang
+    Description: >
+      Public broadcast name for the static primary MoQ target. It appears in /v1/streams
+      and logs, so never include {stream_key}.
 
   RtmpBackupUrl:
     Type: String
     NoEcho: true
     Default: ""
     Description: >
-      Optional static RTMP(S) backup URL (e.g. rtmps://ingest.example.com/app/{stream_key})
+      Optional static RTMP(S) backup URL ending in the backup provider's own stream key
+      (e.g. rtmps://ingest.example.com/app/<provider-stream-key>)
       used when ConfigTomlBase64 and RouteWebhookUrl are empty.
 
   RtmpBackupRole:
@@ -164,6 +177,20 @@ Parameters:
     Description: >
       Role of the static RTMP backup target: `active` (dual-publish) or `standby`
       (auto-failover + break-glass hot-attach).
+
+Rules:
+  StaticRouteNeedsStreamKey:
+    RuleCondition: !And
+      - !Equals [!Ref ConfigTomlBase64, ""]
+      - !Equals [!Ref RouteWebhookUrl, ""]
+      - !Or
+        - !Not [!Equals [!Ref MoqTargetUrl, ""]]
+        - !Not [!Equals [!Ref RtmpBackupUrl, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref IngestStreamKey, ""]]
+        AssertDescription: >-
+          Set IngestStreamKey to the key your encoder publishes with, or use RouteWebhookUrl
+          to route many broadcasters.
 
 Conditions:
   HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
@@ -477,7 +504,7 @@ Resources:
 
             [[routes]]
             app = "*"
-            stream_key = "*"
+            stream_key = "${IngestStreamKey}"
             ROUTE
                 if [[ -n "${MoqTargetUrl}" ]]; then
                   cat <<EOF >> /etc/moq-ingest/config.toml
