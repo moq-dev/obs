@@ -554,7 +554,11 @@ test("an older plugin cannot create an authenticated source", async () => {
 	client.close();
 });
 
-test("adds a MoQ Source to the program scene", async () => {
+function created() {
+	return fake.log.filter((entry) => entry.type === "CreateInput").map((entry) => entry.data);
+}
+
+test("stages a MoQ Source off-air in the program scene", async () => {
 	obs();
 	const client = await connect();
 	await client.addSource({ url: "https://relay.example", broadcast: "bbb.hang" });
@@ -564,15 +568,15 @@ test("adds a MoQ Source to the program scene", async () => {
 		token: "secret",
 		name: "Guest",
 		scene: "Other",
+		enabled: true,
 	});
-	const created = fake.log.filter((entry) => entry.type === "CreateInput").map((entry) => entry.data);
-	expect(created).toEqual([
+	expect(created()).toEqual([
 		{
 			sceneName: "Scene",
 			inputName: "MoQ bbb.hang",
 			inputKind: "moq_source",
 			inputSettings: { url: "https://relay.example", broadcast: "bbb.hang" },
-			sceneItemEnabled: true,
+			sceneItemEnabled: false,
 		},
 		{
 			sceneName: "Other",
@@ -581,6 +585,42 @@ test("adds a MoQ Source to the program scene", async () => {
 			inputSettings: { url: "https://relay.example/", broadcast: "x", bearer_token: "secret" },
 			sceneItemEnabled: true,
 		},
+	]);
+	client.close();
+});
+
+test("resolves the target scene from Studio Mode", async () => {
+	const url = "https://relay.example";
+	obs();
+	const client = await connect();
+	for (const studioMode of [false, true]) {
+		fake.studioMode = studioMode;
+		for (const scene of [undefined, "program", "preview", "Other"]) {
+			fake.log = [];
+			const added = client.addSource({ url, broadcast: "b", scene });
+			if (scene === "preview" && !studioMode) {
+				await expect(added).rejects.toThrow("Turn on Studio Mode");
+				expect(created()).toEqual([]);
+				continue;
+			}
+			await added;
+			const expected = scene === "Other" ? "Other" : scene === "program" || !studioMode ? "Scene" : "Preview";
+			expect([studioMode, scene, created()[0]?.sceneName]).toEqual([studioMode, scene, expected]);
+		}
+	}
+	client.close();
+});
+
+test("names a source without a broadcast after the relay host alone", async () => {
+	obs();
+	const client = await connect();
+	await client.addSource({ url: "https://user:pass@relay.example:4443/secret/path?jwt=abc#frag" });
+	await client.addSource({ url: "https://relay.example/anon", broadcast: "" });
+	await client.addSource({ url: "unix:///run/relay.sock?path=%2Fsecret%3Fjwt%3Dabc" });
+	expect(created()).toMatchObject([
+		{ inputName: "MoQ relay.example:4443", inputSettings: { broadcast: "" } },
+		{ inputName: "MoQ relay.example", inputSettings: { broadcast: "" } },
+		{ inputName: "MoQ", inputSettings: { broadcast: "" } },
 	]);
 	client.close();
 });

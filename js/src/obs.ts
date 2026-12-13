@@ -131,14 +131,22 @@ export interface Stats {
 export interface Source {
 	/** The relay URL. */
 	url: string | URL;
-	/** The broadcast path to play. */
-	broadcast: string;
+	/** The broadcast path to play. Defaults to empty, the relay URL's own broadcast. */
+	broadcast?: string;
 	/** Optional bearer token for the relay, stored separately from the source URL. */
 	token?: string;
-	/** The source's name in OBS. Defaults to `MoQ <broadcast>`. */
+	/**
+	 * The source's name in OBS. Defaults to `MoQ <broadcast>`, or `MoQ <host>` without a broadcast,
+	 * never including the URL's path or query, which may carry credentials.
+	 */
 	name?: string;
-	/** The scene to add it to. Defaults to the scene on program. */
+	/**
+	 * The scene to add it to: `"program"`, `"preview"` (requires Studio Mode), or a scene name.
+	 * Defaults to the preview scene while Studio Mode is on, else the scene on program.
+	 */
 	scene?: string;
+	/** Whether the source is visible once added. Defaults to `false`, staged off-air for the user to reveal. */
+	enabled?: boolean;
 }
 
 const VersionResponse = z.object({ obsVersion: z.string(), obsWebSocketVersion: z.string() });
@@ -166,6 +174,8 @@ const StreamStatus = z.object({
 });
 const ObsStats = z.object({ outputSkippedFrames: z.number() });
 const ProgramScene = z.object({ currentProgramSceneName: z.string() });
+const PreviewScene = z.object({ currentPreviewSceneName: z.string() });
+const StudioMode = z.object({ studioModeEnabled: z.boolean() });
 const StreamStateChanged = z.object({ outputActive: z.boolean(), outputState: z.string() });
 const ProfileChanged = z.object({ profileName: z.string() });
 
@@ -433,11 +443,11 @@ export class Obs {
 		await this.#transition("StopStream", "STOPPED");
 	}
 
-	/** Adds a MoQ Source playing `source.broadcast` to a scene. */
+	/** Adds a MoQ Source playing `source.broadcast` to a scene, hidden unless `source.enabled`. */
 	async addSource(source: Source): Promise<void> {
 		this.#requirePlugin();
+		const url = new URL(source.url);
 		if (source.token) {
-			const url = new URL(source.url);
 			if (["http:", "ws:", "tcp:"].includes(url.protocol))
 				throw new Error("Bearer token requires a secure relay URL");
 			const params =
@@ -451,16 +461,27 @@ export class Obs {
 			if (defaults.defaultInputSettings.bearer_token === undefined)
 				throw new Error("Update the MoQ Source plugin to use a bearer token");
 		}
-		const scene =
-			source.scene ??
-			ProgramScene.parse(await this.#session.request("GetCurrentProgramScene")).currentProgramSceneName;
+		const broadcast = source.broadcast ?? "";
 		await this.#session.request("CreateInput", {
-			sceneName: scene,
-			inputName: source.name ?? `MoQ ${source.broadcast}`,
+			sceneName: await this.#scene(source.scene),
+			// The host alone: a relay URL's path or query may carry a token, and names show in screenshots.
+			inputName: source.name ?? (broadcast ? `MoQ ${broadcast}` : url.host ? `MoQ ${url.host}` : "MoQ"),
 			inputKind: "moq_source",
-			inputSettings: { url: String(source.url), broadcast: source.broadcast, bearer_token: source.token },
-			sceneItemEnabled: true,
+			inputSettings: { url: String(source.url), broadcast, bearer_token: source.token },
+			sceneItemEnabled: source.enabled ?? false,
 		});
+	}
+
+	async #scene(scene: string | undefined): Promise<string> {
+		if (scene !== undefined && scene !== "program" && scene !== "preview") return scene;
+		if (scene !== "program") {
+			const { studioModeEnabled } = StudioMode.parse(await this.#session.request("GetStudioModeEnabled"));
+			if (studioModeEnabled)
+				return PreviewScene.parse(await this.#session.request("GetCurrentPreviewScene"))
+					.currentPreviewSceneName;
+			if (scene === "preview") throw new Error("Turn on Studio Mode in OBS to add a source to the preview scene");
+		}
+		return ProgramScene.parse(await this.#session.request("GetCurrentProgramScene")).currentProgramSceneName;
 	}
 
 	/** Closes the connection; OBS keeps running and keeps streaming if it was. */

@@ -28,8 +28,10 @@ await obs.start();
 obs.stats.subscribe((stats) => console.log(stats?.bitrate, stats?.frames.dropped));
 await obs.stop();
 
-// Play a broadcast in the scene on program.
+// Stage a broadcast off-air: hidden, in Studio Mode's preview scene when it is on, else on program.
 await obs.addSource({ url: "https://relay.example.com/anon", broadcast: "guest.hang" });
+// Or show it live right away, in the scene on program.
+await obs.addSource({ url: "https://relay.example.com/anon", broadcast: "cam.hang", scene: "program", enabled: true });
 obs.close();
 ```
 
@@ -46,5 +48,7 @@ Safari cannot reach OBS from an HTTPS page: it blocks `ws://` to loopback as mix
 `configure` refuses while any OBS output runs, and keeps the user's other profiles as they were.
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
 and `addSource` need the [MoQ plugin](https://github.com/moq-dev/obs). `addSource` passes `token` through the
-source's bearer-token setting, so it stays out of the visible source URL.
+source's bearer-token setting, so it stays out of the visible source URL. Without a `name` or
+`broadcast`, the source is named after the relay host alone, never its path or query.
+`scene: "preview"` fails unless Studio Mode is on.
 Whoever holds the password controls that OBS, so keep it only as long as the page needs it.
