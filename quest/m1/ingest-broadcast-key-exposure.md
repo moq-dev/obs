@@ -8,9 +8,15 @@
 
 Found by review of https://github.com/moq-dev/obs/pull/83, whose `ingest/examples/*.toml` already use a fixed broadcast with a non-wildcard route.
 
-## Waiting
+Decided 2026-12-13 (maintainer, `/quest-run`):
 
-- Maintainer: How should the wildcard default config name MoQ broadcasts without exposing incoming stream keys?
-  - Single-channel default (Recommended) - match one placeholder incoming key and publish a fixed broadcast, like `ingest/examples/*.toml`, and point multi-broadcaster setups at `[webhook].route_url`; it adds no new code
-  - Hashed key placeholder - add a `{stream_key_hash}` interpolation so wildcard routes keep working with per-key names; this adds a config feature
-  - Document only - keep `{stream_key}` and drop the README's redaction claim for broadcasts; it leaves keys public
+- **Default broadcast naming:** ✅ single-channel default (rejected: a `{stream_key_hash}` interpolation, which adds a config feature; documenting the exposure only, which leaves keys public).
+
+Implementation guidance:
+
+- Change `ingest/config.example.toml` to match one placeholder incoming stream key (no `"*"`) and publish a fixed MoQ broadcast that contains no stream key, like `ingest/examples/*.toml`.
+- Change `ingest/deploy/aws/cloudformation.yaml`'s generated default config the same way; coordinate with the open AWS hardening draft (https://github.com/moq-dev/obs/pull/53) that also edits this template.
+- In `ingest/README.md`, point multi-broadcaster setups at `[webhook].route_url`, which returns a per-stream broadcast name, and keep the redaction claim true.
+- Keep the config-parsing test over `config.example.toml` and `examples/*.toml` passing, and add an assertion that no example's MoQ `broadcast` interpolates `{stream_key}`.
+
+Public API: none (example configs and docs only). Wire: none.
