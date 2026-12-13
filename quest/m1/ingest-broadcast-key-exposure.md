@@ -8,9 +8,15 @@
 
 Found by review of https://github.com/moq-dev/obs/pull/83, whose `ingest/examples/*.toml` already use a fixed broadcast with a non-wildcard route.
 
-## Waiting
+Decided 2026-12-13 (maintainer, `/quest-run`):
 
-- Maintainer: How should the wildcard default config name MoQ broadcasts without exposing incoming stream keys?
-  - Single-channel default (Recommended) - match one placeholder incoming key and publish a fixed broadcast, like `ingest/examples/*.toml`, and point multi-broadcaster setups at `[webhook].route_url`; it adds no new code
-  - Hashed key placeholder - add a `{stream_key_hash}` interpolation so wildcard routes keep working with per-key names; this adds a config feature
-  - Document only - keep `{stream_key}` and drop the README's redaction claim for broadcasts; it leaves keys public
+- **Default broadcast naming:** ✅ single-channel default (rejected: a `{stream_key_hash}` interpolation, which adds a config feature; documenting the exposure only, which leaves keys public).
+
+Implementation guidance:
+
+- Change `ingest/config.example.toml` to match one placeholder incoming stream key (no `"*"`) and publish a fixed MoQ broadcast that contains no stream key, like `ingest/examples/*.toml`. Give its RTMP backup target its own provider `stream_key` instead of forwarding the incoming key in `.../app/{stream_key}`, and reword the comment above the static routes so `{stream_key}` belongs only in RTMP provider URLs, never in `broadcast`.
+- Change `ingest/deploy/aws/cloudformation.yaml`'s generated static-route config the same way: add a `NoEcho` `IngestStreamKey` parameter that sets the route's `stream_key` (replacing the hardcoded `"*"`), change the `MoqTargetBroadcast` default to a fixed name that contains no key, and stop steering `RtmpBackupUrl`'s description toward `{stream_key}`. Coordinate with the open AWS hardening draft (https://github.com/moq-dev/obs/pull/53), which also edits this template.
+- In `ingest/README.md`, point multi-broadcaster setups at `[webhook].route_url`, which returns a per-stream broadcast name; update the deploy example's backup URL that builds on `{stream_key}`; and keep the redaction claim true.
+- Update `ingest/tests/examples.rs`: `default_example_config_routes_any_key` resolves the placeholder key instead of `"test"`, asserts a non-matching key is denied, and extends the existing resolved-broadcast check so the default example's broadcast never contains the key.
+
+Public API: the CloudFormation template gains an `IngestStreamKey` parameter and changes the `MoqTargetBroadcast` default (deployments relying on the wildcard static route must set the key or use `RouteWebhookUrl`). Config schema and wire: none.
