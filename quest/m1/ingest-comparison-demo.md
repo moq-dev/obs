@@ -31,6 +31,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Make-before-break cutover, shared sink lifecycle, and media-level tests in moq-ingest](/quest/m0/ingest-failover-overlap.md) - complementary active-standby cutover hardening (not required for the dual-active demo)
 - [Add vendor-tee presets (IVS, Mux, Cloudflare Stream, SRT/WHIP) to moq-ingest](/quest/m1/vendor-tee-presets.md) - remaining vendor configs and SRT/WHIP support split from this demo
 - [Rewrite README around the incremental MoQ migration story](/quest/m1/readme-migration-story.md) - links to the comparison demo

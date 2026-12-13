@@ -1,6 +1,6 @@
 //! Live stream supervisor, registry, isolated fanout, automatic failover, and hot-attach control.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -16,8 +16,7 @@ use crate::cache::HeaderCache;
 use crate::config::FailoverConfig;
 use crate::metrics::Metrics;
 use crate::router::{BreakGlassState, Router, WebhookEvent, unix_now};
-use crate::sink_moq;
-use crate::sink_rtmp::{self, HealthUpdate, SinkInput, TargetStatus};
+use crate::sink::{Dialer, Event, Events, SinkInput, TargetStatus, Worker};
 use crate::target::{Destination, TargetRole, TargetSpec, TargetState};
 
 /// Commands sent from the Admin API to a live [`StreamSession`].
@@ -229,11 +228,47 @@ pub struct Runtime {
 }
 
 struct RunningTarget {
-	spec: TargetSpec,
 	status: Arc<TargetStatus>,
 	tx: mpsc::Sender<SinkInput>,
 	shutdown_tx: watch::Sender<Option<bool>>,
 	handle: JoinHandle<()>,
+}
+
+impl RunningTarget {
+	async fn stop(self) {
+		// Retiring a publisher must also interrupt a stalled write or a full queue.
+		// Joining drops the transport before its slot can be dialed again.
+		self.handle.abort();
+		let _ = self.handle.await;
+	}
+}
+
+#[derive(Default)]
+struct Cutover {
+	draining: Vec<RunningTarget>,
+	pending: HashSet<String>,
+	deadline: Option<tokio::time::Instant>,
+}
+
+impl Cutover {
+	async fn retire(&mut self, statuses: &RwLock<Vec<Arc<TargetStatus>>>) {
+		self.deadline = None;
+		self.pending.clear();
+		statuses
+			.write()
+			.await
+			.retain(|status| !self.draining.iter().any(|t| Arc::ptr_eq(status, &t.status)));
+		for target in self.draining.drain(..) {
+			target.stop().await;
+		}
+	}
+}
+
+async fn deadline(at: Option<tokio::time::Instant>) {
+	match at {
+		Some(at) => tokio::time::sleep_until(at).await,
+		None => std::future::pending().await,
+	}
 }
 
 struct DormantTarget {
@@ -316,7 +351,8 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 		detail: Some(app.clone()),
 	});
 
-	let (health_tx, mut health_rx) = mpsc::unbounded_channel::<HealthUpdate>();
+	let (health_tx, mut health_rx) = mpsc::unbounded_channel();
+	let mut cutover = Cutover::default();
 	let mut configured_targets = decision.targets;
 	let mut break_glass = rt.router.break_glass().await;
 	let mut running: HashMap<String, RunningTarget> = HashMap::new();
@@ -331,6 +367,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 		auto_promoted,
 		false,
 		&mut running,
+		&mut cutover,
 		&mut dormant,
 		&statuses,
 		&headers,
@@ -344,15 +381,12 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	let ended_reason;
 
 	loop {
-		let sleep_failover = async {
-			match failover_deadline {
-				Some(deadline) => tokio::time::sleep_until(deadline).await,
-				None => std::future::pending().await,
-			}
-		};
-
 		tokio::select! {
 			biased;
+			_ = deadline(cutover.deadline) => {
+				tracing::warn!(%stream_id, pending = ?cutover.pending, "cutover timed out");
+				cutover.retire(&statuses).await;
+			}
 			cmd = cmd_rx.recv() => {
 				match cmd {
 					Some(StreamCommand::UpdateTargets(next_targets)) => {
@@ -369,6 +403,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 							auto_promoted,
 							true,
 							&mut running,
+							&mut cutover,
 							&mut dormant,
 							&statuses,
 							&headers,
@@ -387,6 +422,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 							auto_promoted,
 							true,
 							&mut running,
+							&mut cutover,
 							&mut dormant,
 							&statuses,
 							&headers,
@@ -403,7 +439,18 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 					None => {}
 				}
 			}
-			Some(update) = health_rx.recv() => {
+			Some((status, event)) = health_rx.recv() => {
+				// Queued events from a previous generation can carry the same ID.
+				let id = &status.spec.id;
+				if !running.get(id).is_some_and(|target| Arc::ptr_eq(&target.status, &status)) {
+					continue;
+				}
+				let Event::Health(update) = event else {
+					if cutover.pending.remove(id) && cutover.pending.is_empty() {
+						cutover.retire(&statuses).await;
+					}
+					continue;
+				};
 				if update.state == TargetState::Connected {
 					rt.router.emit_event(WebhookEvent {
 						event: "target.connected".into(),
@@ -433,7 +480,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 				)
 				.await;
 			}
-			_ = sleep_failover => {
+			_ = deadline(failover_deadline) => {
 				failover_deadline = None;
 				if !auto_promoted && !dormant.is_empty() && all_running_unhealthy(&running).await {
 					auto_promoted = true;
@@ -455,6 +502,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 						auto_promoted,
 						true,
 						&mut running,
+						&mut cutover,
 						&mut dormant,
 						&statuses,
 						&headers,
@@ -472,7 +520,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 						rt.metrics.bytes_ingested_total.fetch_add(len, Ordering::Relaxed);
 						headers.write().await.observe(&msg);
 						let shared = Arc::new(msg);
-						for target in running.values() {
+						for target in running.values().chain(&cutover.draining) {
 							if target.tx.try_send(SinkInput::Message(shared.clone())).is_err() {
 								target.status.messages_dropped.fetch_add(1, Ordering::Relaxed);
 								rt.metrics.messages_dropped_total.fetch_add(1, Ordering::Relaxed);
@@ -495,7 +543,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	}
 
 	// Shut down all running target workers cleanly.
-	for (_, target) in running.drain() {
+	for target in running.into_values().chain(cutover.draining) {
 		let _ = target.tx.send(SinkInput::Shutdown { unpublished }).await;
 		let _ = target.shutdown_tx.send(Some(unpublished));
 		let _ = target.handle.await;
@@ -562,10 +610,11 @@ async fn reconcile_targets(
 	auto_promoted: bool,
 	hot_attach: bool,
 	running: &mut HashMap<String, RunningTarget>,
+	cutover: &mut Cutover,
 	dormant: &mut HashMap<String, DormantTarget>,
 	statuses: &Arc<RwLock<Vec<Arc<TargetStatus>>>>,
 	headers: &Arc<RwLock<HeaderCache>>,
-	health_tx: &mpsc::UnboundedSender<HealthUpdate>,
+	health_tx: &mpsc::UnboundedSender<(Arc<TargetStatus>, Event)>,
 	rt: &Runtime,
 ) {
 	let mut desired_active: HashMap<String, TargetSpec> = HashMap::new();
@@ -590,65 +639,75 @@ async fn reconcile_targets(
 		}
 	}
 
-	// Stop any running targets that were removed, disabled, demoted, or changed destination.
-	let to_stop: Vec<String> = running
-		.iter()
-		.filter(|(id, cur)| {
-			desired_active
-				.get(*id)
-				.is_none_or(|next| next.destination != cur.spec.destination)
-		})
-		.map(|(id, _)| id.clone())
-		.collect();
-	for id in to_stop {
-		if let Some(target) = running.remove(&id) {
-			let _ = target.tx.try_send(SinkInput::Shutdown { unpublished: false });
-			let _ = target.shutdown_tx.send(Some(false));
-			tokio::spawn(async move {
-				let _ = target.handle.await;
+	// A repeated update keeps the original deadline and any outstanding replacements.
+	let removed = running.extract_if(|id, cur| {
+		desired_active
+			.get(id)
+			.is_none_or(|next| next.destination != cur.status.spec.destination)
+	});
+	let mut outgoing = Vec::new();
+	for (id, target) in removed {
+		cutover.pending.remove(&id);
+		outgoing.push(target);
+	}
+	desired_active.retain(|id, _| !running.contains_key(id));
+	if desired_active.is_empty() {
+		for target in outgoing {
+			target.stop().await;
+		}
+	} else {
+		cutover.draining.extend(outgoing);
+	}
+	let mut keep = Vec::new();
+	for target in cutover.draining.drain(..) {
+		if desired_active
+			.values()
+			.any(|next| target.status.spec.destination.same_publisher(&next.destination))
+		{
+			target.stop().await;
+		} else {
+			keep.push(target);
+		}
+	}
+	cutover.draining = keep;
+	if cutover.draining.is_empty() {
+		cutover.pending.clear();
+		cutover.deadline = None;
+	} else {
+		cutover.pending.extend(desired_active.keys().cloned());
+		if cutover.pending.is_empty() {
+			cutover.retire(statuses).await;
+		} else {
+			cutover.deadline.get_or_insert_with(|| {
+				tokio::time::Instant::now() + std::time::Duration::from_millis(rt.failover.cutover_timeout_ms)
 			});
 		}
 	}
 
 	// Spawn newly active targets.
 	for (id, spec) in desired_active {
-		if running.contains_key(&id) {
-			continue;
-		}
 		dormant.remove(&id);
-		let status = TargetStatus::new(spec.clone(), TargetState::Connecting);
+		let status = TargetStatus::new(spec, TargetState::Connecting);
 		let (tx, rx) = mpsc::channel(rt.failover.target_queue_capacity);
 		let (shutdown_tx, shutdown_rx) = watch::channel(None);
-		let handle = match &spec.destination {
-			Destination::Rtmp { .. } => tokio::spawn(sink_rtmp::run(
-				stream_id.to_string(),
-				status.clone(),
-				headers.clone(),
-				rx,
-				shutdown_rx,
-				health_tx.clone(),
-				rt.rtmp_tls.clone(),
-				rt.failover.clone(),
-				rt.metrics.clone(),
-				hot_attach,
-			)),
-			Destination::Moq { .. } => tokio::spawn(sink_moq::run(
-				stream_id.to_string(),
-				status.clone(),
-				headers.clone(),
-				rx,
-				shutdown_rx,
-				health_tx.clone(),
-				rt.moq_client.clone(),
-				rt.failover.clone(),
-				rt.metrics.clone(),
-				hot_attach,
-			)),
+		let dialer = match status.spec.destination {
+			Destination::Rtmp { .. } => Dialer::Rtmp(rt.rtmp_tls.clone()),
+			Destination::Moq { .. } => Dialer::Moq(Box::new(rt.moq_client.clone())),
 		};
+		let worker = Worker {
+			stream_id: stream_id.to_string(),
+			status: status.clone(),
+			headers: headers.clone(),
+			rx,
+			shutdown_rx,
+			events: Events::Supervisor(health_tx.clone()),
+			failover: rt.failover.clone(),
+			metrics: rt.metrics.clone(),
+		};
+		let handle = tokio::spawn(worker.run(dialer, hot_attach));
 		running.insert(
 			id,
 			RunningTarget {
-				spec,
 				status,
 				tx,
 				shutdown_tx,
@@ -667,7 +726,7 @@ async fn reconcile_targets(
 
 	// Refresh status slice exposed to `GET /v1/streams`.
 	let mut all_statuses = Vec::with_capacity(running.len() + dormant.len() + disabled_views.len());
-	for t in running.values() {
+	for t in running.values().chain(&cutover.draining) {
 		all_statuses.push(t.status.clone());
 	}
 	for t in dormant.values() {

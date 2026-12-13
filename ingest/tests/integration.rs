@@ -14,6 +14,7 @@ use moq_rtmp::{Message, MessageKind, Request, Server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc};
+use tokio::time::timeout;
 use url::Url;
 
 use moq_ingest::config::{Config, FailoverConfig, MoqConfig, StaticRoute, StaticTarget, WebhookConfig};
@@ -269,6 +270,55 @@ async fn spawn_moq_receiver() -> (Url, moq_net::origin::Consumer, tokio::sync::w
 	(url, consumer, stop_tx)
 }
 
+const IO_WAIT: Duration = Duration::from_secs(5);
+
+async fn media(
+	origin: &moq_net::origin::Consumer,
+	path: &str,
+	audio: bool,
+) -> (moq_net::track::Subscriber, moq_net::group::Consumer) {
+	timeout(IO_WAIT, async {
+		let broadcast = origin.follow(path, None).unwrap().available().await.unwrap().unwrap();
+		let mut catalogs = hang::Catalog::<()>::subscribe(&broadcast).await.unwrap();
+		loop {
+			let catalog = catalogs.next().await.unwrap().unwrap().value;
+			let name = if audio {
+				catalog.audio.renditions.keys().next()
+			} else {
+				catalog.video.renditions.keys().next()
+			};
+			if let Some(name) = name {
+				let mut track = broadcast.track(name).unwrap().subscribe(None).await.unwrap();
+				let group = track.recv_group().await.unwrap().unwrap();
+				return (track, group);
+			}
+		}
+	})
+	.await
+	.expect("waiting for catalog and media group")
+}
+
+async fn assert_frame(group: &mut moq_net::group::Consumer, timestamp: u32, payload: &[u8]) {
+	let frame = timeout(IO_WAIT, group.read_frame()).await.unwrap().unwrap().unwrap();
+	let frame = hang::container::Frame::decode(frame.payload).unwrap();
+	assert_eq!(frame.timestamp.as_millis().unwrap(), u128::from(timestamp));
+	assert_eq!(frame.payload, payload);
+}
+
+async fn wait_targets(ingest: &moq_ingest::RunningServer, ready: impl Fn(&[moq_ingest::stream::TargetView]) -> bool) {
+	timeout(IO_WAIT, async {
+		loop {
+			let streams = ingest.registry.list().await;
+			if ready(&streams[0].targets) {
+				return;
+			}
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("waiting for target transition");
+}
+
 #[tokio::test]
 async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 	let (rtmp_dst_addr, mut rtmp_rx) = spawn_rtmp_receiver().await;
@@ -321,6 +371,7 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 		Message::new(MessageKind::Audio, aac_seq_header(), 0),
 		Message::new(MessageKind::Data, on_caption_bytes(), 10),
 		Message::new(MessageKind::Video, avc_keyframe(1), 33),
+		Message::new(MessageKind::Audio, Bytes::from_static(&[0xaf, 1, 0xde, 0xad]), 42),
 	];
 	for msg in &initial {
 		enc.send(msg).await.unwrap();
@@ -335,6 +386,11 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 		panic!("expected Present announce, got {ann:?}");
 	};
 	assert_eq!(ann.prefix.as_str(), "live/chan42");
+
+	let (_video_track, mut video) = media(&moq_consumer, "live/chan42", false).await;
+	assert_frame(&mut video, 33, &avc_keyframe(1)[5..]).await;
+	let (_audio_track, mut audio) = media(&moq_consumer, "live/chan42", true).await;
+	assert_frame(&mut audio, 42, &[0xde, 0xad]).await;
 
 	// Verify remote RTMP server received every message verbatim including onCaptionInfo and query param.
 	let mut got_rtmp = Vec::new();
@@ -379,6 +435,7 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 	};
 	cfg.failover = FailoverConfig {
 		dial_timeout_ms: 250,
+		cutover_timeout_ms: 1000,
 		write_timeout_ms: 2_000,
 		failover_after_ms: 200,
 		reconnect_min_ms: 500,
@@ -469,9 +526,10 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 #[tokio::test]
 async fn webhook_routing_and_admin_break_glass_hot_switch() {
 	let (rtmp_dst_addr, mut rtmp_rx) = spawn_rtmp_receiver().await;
-	let (moq_url, _moq_consumer, _moq_handle) = spawn_moq_receiver().await;
+	let (moq_url, moq_consumer, _moq_handle) = spawn_moq_receiver().await;
 
-	// Mock customer routing webhook: allows `good_key` (MoQ active + RTMP standby), denies others.
+	let restore_url = moq_url.clone();
+	// Mock routing webhook: allows `good_key` (MoQ active + RTMP standby), denies others.
 	let seen_reqs: Arc<Mutex<Vec<RouteRequest>>> = Arc::new(Mutex::new(Vec::new()));
 	let seen_clone = seen_reqs.clone();
 	let webhook_app = AxumRouter::new().route(
@@ -604,6 +662,9 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 		"standby RTMP must stay dormant before break-glass"
 	);
 
+	let (_video_track, mut video) = media(&moq_consumer, "live/broadcaster-1", false).await;
+	assert_frame(&mut video, 33, &avc_keyframe(1)[5..]).await;
+
 	// Trigger global break-glass: disable `moq`, promote `rtmp`!
 	let bg_resp = http
 		.post(format!("http://{}/v1/break-glass", ingest.admin_addr))
@@ -618,25 +679,50 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 		.unwrap();
 	assert_eq!(bg_resp.status(), reqwest::StatusCode::OK);
 
-	// Stream keyframes while break-glass hot-attaches RTMP without dropping the encoder!
-	let mut received = Vec::new();
-	let mut ts = 66u32;
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-	while tokio::time::Instant::now() < deadline && received.len() < 3 {
-		enc.send(&Message::new(MessageKind::Video, avc_keyframe(7), ts))
-			.await
-			.unwrap();
-		ts += 33;
-		tokio::time::sleep(Duration::from_millis(60)).await;
-		while let Ok((key, msg)) = rtmp_rx.try_recv() {
-			assert_eq!(key, "secret_backup_key");
-			received.push(msg);
+	use moq_ingest::target::TargetState::Connected;
+	wait_targets(&ingest, |ts| ts.iter().any(|t| t.id == "rtmp" && t.state == Connected)).await;
+	enc.send(&Message::new(MessageKind::Video, avc_interframe(6), 66))
+		.await
+		.unwrap();
+	assert_frame(&mut video, 66, &avc_interframe(6)[5..]).await;
+	enc.send(&Message::new(MessageKind::Video, avc_keyframe(7), 99))
+		.await
+		.unwrap();
+	for expected in [on_metadata_bytes(), avc_seq_header(), avc_keyframe(7)] {
+		let (key, msg) = timeout(IO_WAIT, rtmp_rx.recv()).await.unwrap().unwrap();
+		assert_eq!(key, "secret_backup_key");
+		assert_eq!(msg.data, expected);
+		assert_eq!(msg.timestamp, 99);
+	}
+	wait_targets(&ingest, |ts| ts.iter().all(|t| t.id != "moq" || t.state != Connected)).await;
+
+	// Restore MoQ under the outgoing ID to exercise overlapping generations.
+	let response = http
+		.put(format!("http://{}/v1/streams/broadcaster-1/targets", ingest.admin_addr))
+		.bearer_auth("admin-secret")
+		.json(
+			&serde_json::json!({"targets":[{"id":"rtmp","group":"restored","kind":"moq","url":restore_url,"broadcast":"live/restored"}]}),
+		)
+		.send()
+		.await
+		.unwrap();
+	assert!(response.status().is_success());
+	wait_targets(&ingest, |ts| ts.iter().any(|t| t.kind == "moq" && t.state == Connected)).await;
+	let delta = Message::new(MessageKind::Video, avc_interframe(8), 132);
+	enc.send(&delta).await.unwrap();
+	loop {
+		let (_, msg) = timeout(IO_WAIT, rtmp_rx.recv()).await.unwrap().unwrap();
+		if msg.timestamp > 99 {
+			assert_eq!(msg, delta);
+			break;
 		}
 	}
-	assert!(received.len() >= 3, "break-glass should hot-attach standby RTMP target");
-	assert_eq!(received[0].kind, MessageKind::Data);
-	assert_eq!(received[1].data, avc_seq_header());
-	assert_eq!(received[2].data, avc_keyframe(7));
+	enc.send(&Message::new(MessageKind::Video, avc_keyframe(9), 165))
+		.await
+		.unwrap();
+	let (_restored_track, mut restored) = media(&moq_consumer, "live/restored", false).await;
+	assert_frame(&mut restored, 165, &avc_keyframe(9)[5..]).await;
+	wait_targets(&ingest, |ts| ts.len() == 1 && ts[0].kind == "moq").await;
 
 	// Prometheus metrics endpoint responds cleanly.
 	let prom = http
@@ -653,5 +739,136 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 
 	enc.unpublish().await.unwrap();
 	webhook_task.abort();
+	ingest.shutdown().await;
+}
+
+async fn rtmp_stream(addr: SocketAddr) -> (moq_ingest::RunningServer, TestEncoder, String) {
+	let mut cfg = Config::default();
+	cfg.rtmp.bind = "127.0.0.1:0".parse().unwrap();
+	cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+	cfg.routes = vec![StaticRoute {
+		app: None,
+		stream_key: None,
+		targets: vec![StaticTarget {
+			id: "old".into(),
+			group: "rtmp".into(),
+			role: TargetRole::Active,
+			required: false,
+			kind: "rtmp".into(),
+			url: format!("rtmp://{addr}/app/live?token=old"),
+			broadcast: String::new(),
+			stream_key: None,
+		}],
+	}];
+	let ingest = moq_ingest::start(cfg).await.unwrap();
+	let enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "cam")
+		.await
+		.unwrap();
+	let id = ingest.registry.list().await.pop().unwrap().id;
+	(ingest, enc, id)
+}
+
+fn replacement(addr: SocketAddr, key: &str) -> TargetSpec {
+	TargetSpec {
+		id: "new".into(),
+		group: "rtmp".into(),
+		role: TargetRole::Active,
+		required: false,
+		destination: Destination::Rtmp {
+			url: Url::parse(&format!("rtmp://{addr}/app")).unwrap(),
+			stream_key: Some(key.into()),
+		},
+	}
+}
+
+#[tokio::test]
+async fn rotating_credentials_stops_the_old_publisher_before_republishing() {
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let addr = server.local_addr().unwrap();
+	let (ingest, mut enc, id) = rtmp_stream(addr).await;
+	timeout(IO_WAIT, async {
+		let Request::Publish(first) = server.accept().await else {
+			panic!("expected publish")
+		};
+		assert_eq!(first.stream_key(), "live?token=old");
+		let mut old = first.open().await.unwrap();
+		let header = Message::new(MessageKind::Audio, aac_seq_header(), 0);
+		enc.send(&header).await.unwrap();
+		assert_eq!(old.next().await.unwrap(), Some(header));
+		assert!(
+			ingest
+				.registry
+				.update_targets(&id, vec![replacement(addr, "live?token=new")])
+				.await
+		);
+		tokio::select! {
+			biased;
+			end = old.next() => assert!(end.unwrap().is_none()),
+			_ = server.accept() => panic!("duplicate publisher"),
+		}
+		let Request::Publish(next) = server.accept().await else {
+			panic!("expected republish")
+		};
+		assert_eq!(next.stream_key(), "live?token=new");
+		let mut new = next.open().await.unwrap();
+		wait_targets(&ingest, |ts| {
+			ts.len() == 1 && ts[0].id == "new" && ts[0].state == moq_ingest::target::TargetState::Connected
+		})
+		.await;
+		let audio = Message::new(MessageKind::Audio, Bytes::from_static(&[0xaf, 1, 0x42]), 41);
+		enc.send(&audio).await.unwrap();
+		assert_eq!(
+			new.next().await.unwrap(),
+			Some(Message::new(MessageKind::Audio, aac_seq_header(), 41))
+		);
+		assert_eq!(new.next().await.unwrap(), Some(audio));
+	})
+	.await
+	.unwrap();
+	enc.unpublish().await.unwrap();
+	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn stalled_replacement_keeps_old_media_until_cutover_timeout() {
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let (ingest, mut enc, id) = rtmp_stream(server.local_addr().unwrap()).await;
+	let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let Request::Publish(first) = timeout(IO_WAIT, server.accept()).await.unwrap() else {
+		panic!("expected publish")
+	};
+	let mut old = first.open().await.unwrap();
+	let next = replacement(stalled.local_addr().unwrap(), "elsewhere");
+	let (ready_addr, mut ready_rx) = spawn_rtmp_receiver().await;
+	let mut ready = replacement(ready_addr, "ready");
+	ready.id = "ready".into();
+	assert!(ingest.registry.update_targets(&id, vec![next, ready]).await);
+	let _socket = timeout(IO_WAIT, stalled.accept()).await.unwrap().unwrap();
+	wait_targets(&ingest, |ts| {
+		ts.iter()
+			.any(|t| t.id == "ready" && t.state == moq_ingest::target::TargetState::Connected)
+	})
+	.await;
+	let header = Message::new(MessageKind::Video, avc_seq_header(), 0);
+	enc.send(&header).await.unwrap();
+	assert_eq!(timeout(IO_WAIT, old.next()).await.unwrap().unwrap(), Some(header));
+	let key = Message::new(MessageKind::Video, avc_keyframe(4), 100);
+	enc.send(&key).await.unwrap();
+	assert_eq!(timeout(IO_WAIT, old.next()).await.unwrap().unwrap(), Some(key));
+	for expected in [avc_seq_header(), avc_keyframe(4)] {
+		let (_, msg) = timeout(IO_WAIT, ready_rx.recv()).await.unwrap().unwrap();
+		assert_eq!(msg.data, expected);
+	}
+	// One primed replacement cannot retire the old publisher while the other is dialing.
+	let delta = Message::new(MessageKind::Video, avc_interframe(5), 133);
+	enc.send(&delta).await.unwrap();
+	assert_eq!(timeout(IO_WAIT, old.next()).await.unwrap().unwrap(), Some(delta));
+	assert_eq!(ingest.registry.list().await[0].targets.len(), 3);
+	tokio::time::pause();
+	tokio::time::advance(Duration::from_millis(FailoverConfig::default().cutover_timeout_ms)).await;
+	tokio::time::resume();
+	assert!(timeout(IO_WAIT, old.next()).await.unwrap().unwrap().is_none());
+	wait_targets(&ingest, |ts| ts.len() == 2 && ts.iter().all(|t| t.id != "old")).await;
+	enc.unpublish().await.unwrap();
 	ingest.shutdown().await;
 }

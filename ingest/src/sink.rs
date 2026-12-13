@@ -1,0 +1,302 @@
+//! Shared connection lifecycle and keyframe-aligned priming for both output protocols.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::Context;
+use moq_rtmp::{Client, Connect, Forward, Import, Importer, Message, MessageKind};
+use tokio::sync::{RwLock, mpsc, watch};
+use tokio::time::timeout;
+
+use crate::cache::{HeaderCache, is_sequence_header, is_video_keyframe};
+use crate::config::FailoverConfig;
+use crate::metrics::Metrics;
+use crate::target::{Backoff, Destination, TargetSpec, TargetState};
+
+/// Messages delivered from a stream supervisor to a target worker.
+pub enum SinkInput {
+	Message(Arc<Message>),
+	Shutdown { unpublished: bool },
+}
+
+/// Shared live telemetry for one target leg (read by Admin API and failover watchdog).
+pub struct TargetStatus {
+	pub spec: TargetSpec,
+	pub state: RwLock<TargetState>,
+	pub last_error: RwLock<Option<String>>,
+	pub messages_forwarded: AtomicU64,
+	pub bytes_forwarded: AtomicU64,
+	pub messages_dropped: AtomicU64,
+	pub reconnects: AtomicU64,
+}
+
+impl TargetStatus {
+	pub fn new(spec: TargetSpec, initial: TargetState) -> Arc<Self> {
+		Arc::new(Self {
+			spec,
+			state: RwLock::new(initial),
+			last_error: RwLock::new(None),
+			messages_forwarded: AtomicU64::new(0),
+			bytes_forwarded: AtomicU64::new(0),
+			messages_dropped: AtomicU64::new(0),
+			reconnects: AtomicU64::new(0),
+		})
+	}
+
+	pub async fn set_state(&self, state: TargetState, err: Option<String>) {
+		*self.state.write().await = state;
+		*self.last_error.write().await = err;
+	}
+}
+
+/// Notification sent from a target worker to its stream supervisor when health changes.
+#[derive(Clone, Debug)]
+pub struct HealthUpdate {
+	pub target_id: String,
+	pub group: String,
+	pub state: TargetState,
+	pub detail: Option<String>,
+}
+
+pub(crate) enum Event {
+	Health(HealthUpdate),
+	Primed,
+}
+
+pub(crate) enum Events {
+	External(mpsc::UnboundedSender<HealthUpdate>),
+	Supervisor(mpsc::UnboundedSender<(Arc<TargetStatus>, Event)>),
+}
+
+pub(crate) struct Worker {
+	pub stream_id: String,
+	pub status: Arc<TargetStatus>,
+	pub headers: Arc<RwLock<HeaderCache>>,
+	pub rx: mpsc::Receiver<SinkInput>,
+	pub shutdown_rx: watch::Receiver<Option<bool>>,
+	pub events: Events,
+	pub failover: FailoverConfig,
+	pub metrics: Arc<Metrics>,
+}
+
+pub(crate) enum Dialer {
+	Rtmp(Arc<rustls::ClientConfig>),
+	Moq(Box<moq_tokio::Client>),
+}
+
+enum Output {
+	Rtmp(Box<Forward>),
+	Moq(Box<Moq>),
+}
+
+struct Moq {
+	importer: Importer,
+	conn: moq_tokio::Connection,
+}
+
+impl Dialer {
+	async fn connect(&self, destination: &Destination) -> anyhow::Result<Output> {
+		match (self, destination) {
+			(Self::Rtmp(tls), Destination::Rtmp { .. }) => {
+				let (url, key) = destination.resolve_rtmp()?;
+				let secure = url.scheme() == "rtmps";
+				let mut connect = Connect::new(url);
+				if secure {
+					connect = connect.with_tls(tls.clone());
+				}
+				let client = Client::connect(connect).await?;
+				Ok(Output::Rtmp(Box::new(client.forward(&key).await?)))
+			}
+			(Self::Moq(client), Destination::Moq { url, broadcast }) => {
+				let origin = moq_tokio::origin::spawn();
+				let importer = Import::new(&origin, moq_net::Path::new(broadcast)?).open()?;
+				let conn = client
+					.as_ref()
+					.clone()
+					.with_publisher(origin.consume())
+					.with_reconnect(false)
+					.connect(url.clone())
+					.await?;
+				Ok(Output::Moq(Box::new(Moq { importer, conn })))
+			}
+			_ => anyhow::bail!("sink protocol does not match destination"),
+		}
+	}
+}
+
+impl Output {
+	async fn read(&mut self) -> anyhow::Result<()> {
+		match self {
+			Self::Rtmp(fwd) => Ok(fwd.read().await?),
+			Self::Moq(moq) => {
+				moq.conn.closed().await?;
+				anyhow::bail!("MoQ connection closed by remote")
+			}
+		}
+	}
+
+	async fn send(&mut self, msg: &Message, limit: Duration) -> anyhow::Result<()> {
+		match self {
+			Self::Rtmp(fwd) => timeout(limit, async {
+				fwd.send(msg).await?;
+				fwd.flush().await
+			})
+			.await
+			.context("RTMP forward write timed out")??,
+			Self::Moq(moq) => moq.importer.push(msg)?,
+		}
+		Ok(())
+	}
+
+	async fn close(self, unpublished: bool, limit: Duration) {
+		match self {
+			Self::Rtmp(fwd) => {
+				if unpublished {
+					let _ = timeout(limit, fwd.finish()).await;
+				} else {
+					fwd.close().await;
+				}
+			}
+			Self::Moq(moq) => {
+				let Moq { importer, conn } = *moq;
+				if unpublished {
+					let _ = importer.finish().await;
+				} else {
+					let _ = importer.close();
+				}
+				let _ = conn.close().await;
+			}
+		}
+	}
+}
+
+impl Worker {
+	async fn health(&self, state: TargetState, detail: Option<String>) {
+		self.status.set_state(state, detail.clone()).await;
+		let update = HealthUpdate {
+			target_id: self.status.spec.id.clone(),
+			group: self.status.spec.effective_group().into(),
+			state,
+			detail,
+		};
+		match &self.events {
+			Events::External(tx) => {
+				let _ = tx.send(update);
+			}
+			Events::Supervisor(tx) => {
+				let _ = tx.send((self.status.clone(), Event::Health(update)));
+			}
+		}
+	}
+
+	pub async fn run(mut self, dialer: Dialer, mut needs_prime: bool) {
+		let mut backoff = Backoff::new(self.failover.reconnect_min(), self.failover.reconnect_max());
+		let endpoint = self.status.spec.destination.redacted_endpoint();
+		let limit = self.failover.dial_timeout();
+		loop {
+			self.health(TargetState::Connecting, None).await;
+			let dial = tokio::select! {
+				biased;
+				_ = self.shutdown_rx.wait_for(Option::is_some) => return,
+				result = timeout(limit, dialer.connect(&self.status.spec.destination)) => {
+					result.context("target dial timed out").and_then(|out| out)
+				}
+			};
+			let err = match dial {
+				Ok(mut output) => {
+					backoff.reset();
+					// Drop only the backlog from before connection. Once Connected is visible,
+					// the very next keyframe must be eligible for priming.
+					if needs_prime {
+						for _ in 0..self.rx.len() {
+							if let Ok(SinkInput::Shutdown { unpublished }) = self.rx.try_recv() {
+								output.close(unpublished, limit).await;
+								return;
+							}
+						}
+					}
+					self.health(TargetState::Connected, None).await;
+					tracing::info!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, needs_prime, "target connected");
+					let result = self.pump(&mut output, needs_prime).await;
+					output.close(matches!(result, Ok(true)), limit).await;
+					match result {
+						Ok(_) => return,
+						Err(err) => err,
+					}
+				}
+				Err(err) => err,
+			};
+			tracing::warn!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, %err, "target failed; reconnecting");
+			self.status.reconnects.fetch_add(1, Ordering::Relaxed);
+			self.metrics.target_reconnects_total.fetch_add(1, Ordering::Relaxed);
+			self.health(TargetState::Reconnecting, Some(err.to_string())).await;
+			needs_prime = true;
+			tokio::select! {
+				_ = tokio::time::sleep(backoff.next_delay()) => {}
+				_ = self.shutdown_rx.wait_for(Option::is_some) => return,
+			}
+		}
+	}
+
+	async fn pump(&mut self, output: &mut Output, mut needs_prime: bool) -> anyhow::Result<bool> {
+		let limit = self.failover.write_timeout();
+		loop {
+			let msg = tokio::select! {
+				biased;
+				res = output.read() => {
+					res?;
+					if let Output::Rtmp(fwd) = output {
+						timeout(limit, fwd.flush()).await.context("RTMP forward flush timed out")??;
+					}
+					continue;
+				}
+				item = self.rx.recv() => match item {
+					Some(SinkInput::Message(msg)) => msg,
+					Some(SinkInput::Shutdown { unpublished }) => return Ok(unpublished),
+					None => return Ok(false),
+				}
+			};
+			if needs_prime {
+				let cache = self.headers.read().await;
+				let ready = if cache.has_video_header() {
+					is_video_keyframe(&msg)
+				} else {
+					msg.kind == MessageKind::Audio && !is_sequence_header(&msg)
+				};
+				if !ready {
+					continue;
+				}
+				let snapshot = cache.snapshot();
+				drop(cache);
+				for mut header in snapshot {
+					header.timestamp = msg.timestamp;
+					output.send(&header, limit).await?;
+				}
+			}
+			output.send(&msg, limit).await?;
+			if needs_prime {
+				needs_prime = false;
+				if let Events::Supervisor(tx) = &self.events {
+					let _ = tx.send((self.status.clone(), Event::Primed));
+				}
+			}
+
+			let (messages, bytes) = match output {
+				Output::Rtmp(_) => (
+					&self.metrics.messages_forwarded_rtmp_total,
+					&self.metrics.bytes_forwarded_rtmp_total,
+				),
+				Output::Moq(..) if msg.kind == MessageKind::Data => continue,
+				Output::Moq(..) => (
+					&self.metrics.messages_forwarded_moq_total,
+					&self.metrics.bytes_forwarded_moq_total,
+				),
+			};
+			let len = msg.data.len() as u64;
+			self.status.messages_forwarded.fetch_add(1, Ordering::Relaxed);
+			self.status.bytes_forwarded.fetch_add(len, Ordering::Relaxed);
+			messages.fetch_add(1, Ordering::Relaxed);
+			bytes.fetch_add(len, Ordering::Relaxed);
+		}
+	}
+}
