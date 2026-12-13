@@ -4,7 +4,8 @@
  *
  * {@link connect} reaches OBS with the password the user set; {@link Obs.configure} puts a MoQ relay
  * or an RTMP(S) server in a dedicated profile tuned for low latency, {@link Obs.start} goes live, and
- * {@link Obs.stream} and {@link Obs.stats} follow it. {@link Obs.addSource} plays a broadcast in a scene.
+ * {@link Obs.stream} and {@link Obs.stats} follow it. {@link Obs.addSource} stages a broadcast
+ * off-air, in Studio Mode's preview scene when it is on.
  *
  * @module
  */
