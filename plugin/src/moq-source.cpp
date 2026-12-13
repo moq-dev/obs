@@ -1559,7 +1559,7 @@ void register_moq_source()
 	info.type = OBS_SOURCE_TYPE_INPUT;
 	info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE;
 	info.get_name = [](void *) -> const char * {
-		return "Moq Source (MoQ)";
+		return "MoQ Source";
 	};
 	info.create = moq_source_create;
 	info.destroy = moq_source_destroy;
