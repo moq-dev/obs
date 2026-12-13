@@ -139,6 +139,8 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ""
+    AllowedPattern: '^[^"\\]*$'
+    ConstraintDescription: must not contain a double quote or backslash (it is written into config.toml).
     Description: >
       Incoming RTMP stream key the static route accepts (any app); other keys are rejected.
       Required when MoqTargetUrl or RtmpBackupUrl is set without ConfigTomlBase64 or
