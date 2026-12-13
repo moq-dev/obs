@@ -8,11 +8,11 @@ This repository ships the client-side and server-side pieces that let broadcaste
 
 | I want to… | How |
 | --- | --- |
-| Bring remote guests into my scene with sub-second latency | Add a **MoQ Source** with the [`obs-moq` plugin](plugin/README.md). |
+| Bring remote guests into my scene with sub-second latency | Add a **MoQ Source** with the [`obs-moq` plugin](https://doc.moq.dev/bin/obs). |
 | Try MoQ today with stock OBS and no plugin | Run a local [RTMP-to-MoQ bridge](#local-rtmp-to-moq-bridge) or point OBS's [WHIP output at the MoQ WebRTC gateway](#whip-to-the-moq-webrtc-gateway). |
-| Convert my existing RTMP ingest to MoQ at the edge, with no broadcaster changes | Run [`moq-ingest`](ingest/README.md) as an edge RTMP(S)-to-MoQ gateway. |
+| Convert my existing RTMP ingest to MoQ at the edge, with no broadcaster software changes | Run [`moq-ingest`](ingest/README.md) as an edge RTMP(S)-to-MoQ gateway. |
 | Evaluate MoQ side by side with my current provider | Route streams to both MoQ and RTMP(S) at once with [`moq-ingest`](ingest/README.md)'s per-stream routing. |
-| Publish directly over MoQ from OBS | Install the [`obs-moq` plugin](plugin/README.md) and Go Live from its **MoQ** dock. |
+| Publish directly over MoQ from OBS | Install the [`obs-moq` plugin](https://doc.moq.dev/bin/obs) and Go Live from its **MoQ** dock. |
 | Keep feeding RTMP-only platforms | Send RTMP(S) legs or standby targets from [`moq-ingest`](ingest/README.md), or restream a MoQ broadcast with [`moq export rtmp`](https://doc.moq.dev/bin/rtmp). |
 | Configure a broadcaster's OBS in one click from my web page | Use [`@moq/obs`](js/README.md) over OBS's built-in `obs-websocket`, for MoQ or RTMP(S). |
 | Move to a MoQ-native studio | Use [`moq-studio`](https://github.com/moq-dev/studio) once you no longer need OBS. |
@@ -26,7 +26,7 @@ This repository ships the client-side and server-side pieces that let broadcaste
                                               └─QUIC──► MoQ relay ──► Viewers
 
 3. Direct MoQ       OBS + obs-moq ──QUIC──► MoQ relay ──► Viewers
-                                  (moq-ingest keeps RTMP(S) as break-glass)
+                                  (switching OBS back to RTMP via moq-ingest stays a rollback)
 
 4. Fully migrated   OBS + obs-moq or moq-studio ──QUIC──► MoQ relay ──► Viewers
 ```
@@ -62,7 +62,7 @@ OBS 30 and newer ship a built-in **WHIP** output. Run the [MoQ WebRTC gateway](h
 moq --connect https://relay.example.com/anon --broadcast my-stream.hang import webrtc --listen '127.0.0.1:8080'
 ```
 
-In OBS, set **Settings → Stream → Service** to **WHIP** and the server to `http://127.0.0.1:8080/my-stream.hang`. WebRTC contribution sends no B-frames, so it starts low-latency without encoder tuning. The listener is plain HTTP; put a TLS-terminating proxy in front to expose it beyond localhost.
+In OBS, set **Settings → Stream → Service** to **WHIP** and the server to `http://127.0.0.1:8080/my-stream.hang`. WebRTC contribution sends no B-frames, so it starts low-latency without encoder tuning. This example stays on localhost. For remote publishers, the HTTP listener only carries WHIP signaling: put a TLS-terminating proxy in front of it and make the gateway's UDP media port reachable (`--udp-bind`, plus `--public-addr` behind NAT), as the [gateway docs](https://doc.moq.dev/bin/webrtc) describe.
 
 ## Components
 
