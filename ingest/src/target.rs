@@ -40,6 +40,15 @@ pub enum Destination {
 	},
 }
 
+fn clean_url(url: &Url) -> Url {
+	let mut clean = url.clone();
+	clean.set_query(None);
+	clean.set_fragment(None);
+	let _ = clean.set_username("");
+	let _ = clean.set_password(None);
+	clean
+}
+
 impl Destination {
 	/// Protocol label for metrics and API responses.
 	pub fn kind_name(&self) -> &'static str {
@@ -53,11 +62,7 @@ impl Destination {
 	pub fn redacted_endpoint(&self) -> String {
 		match self {
 			Self::Moq { url, broadcast } => {
-				let mut clean = url.clone();
-				clean.set_query(None);
-				clean.set_fragment(None);
-				let _ = clean.set_username("");
-				let _ = clean.set_password(None);
+				let clean = clean_url(url);
 				if broadcast.is_empty() {
 					clean.to_string()
 				} else {
@@ -65,11 +70,7 @@ impl Destination {
 				}
 			}
 			Self::Rtmp { url, stream_key } => {
-				let mut clean = url.clone();
-				clean.set_query(None);
-				clean.set_fragment(None);
-				let _ = clean.set_username("");
-				let _ = clean.set_password(None);
+				let mut clean = clean_url(url);
 				if stream_key.is_none() {
 					// Strip any embedded stream key segment, keeping only `/<app>`.
 					let app = clean
@@ -83,6 +84,29 @@ impl Destination {
 				}
 				clean.to_string()
 			}
+		}
+	}
+
+	/// Compare publisher slots independently of target IDs and rotated credentials.
+	pub(crate) fn same_publisher(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::Moq { url: a, broadcast: x }, Self::Moq { url: b, broadcast: y }) => {
+				x == y && clean_url(a).as_str().trim_end_matches('/') == clean_url(b).as_str().trim_end_matches('/')
+			}
+			(Self::Rtmp { .. }, Self::Rtmp { .. }) => {
+				let (Ok((a, x)), Ok((b, y))) = (self.resolve_rtmp(), other.resolve_rtmp()) else {
+					return false;
+				};
+				let port = |url: &Url| url.port().unwrap_or(if url.scheme() == "rtmps" { 443 } else { 1935 });
+				a.scheme() == b.scheme()
+					&& port(&a) == port(&b)
+					&& a.host_str()
+						.unwrap_or_default()
+						.eq_ignore_ascii_case(b.host_str().unwrap_or_default())
+					&& a.path() == b.path()
+					&& x.split('?').next() == y.split('?').next()
+			}
+			_ => false,
 		}
 	}
 
@@ -225,34 +249,4 @@ impl Backoff {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn resolves_rtmp_url_preserving_stream_key_query_and_redacts() {
-		let dest = Destination::Rtmp {
-			url: Url::parse("rtmps://ingest.example.com/app/sk_secret_123?priority=1").unwrap(),
-			stream_key: None,
-		};
-		let (dial, key) = dest.resolve_rtmp().unwrap();
-		assert_eq!(dial.as_str(), "rtmps://ingest.example.com/app");
-		assert_eq!(key, "sk_secret_123?priority=1");
-
-		let redacted = dest.redacted_endpoint();
-		assert_eq!(redacted, "rtmps://ingest.example.com/app");
-		assert!(!redacted.contains("sk_secret_123"));
-		assert!(!redacted.contains("priority"));
-	}
-
-	#[test]
-	fn redacts_moq_jwt_query() {
-		let dest = Destination::Moq {
-			url: Url::parse("https://cdn.moq.pro/proj123?jwt=super.secret.token").unwrap(),
-			broadcast: "live/alice.hang".into(),
-		};
-		let redacted = dest.redacted_endpoint();
-		assert!(!redacted.contains("super.secret.token"));
-		assert!(redacted.contains("https://cdn.moq.pro/proj123"));
-		assert!(redacted.contains("live/alice.hang"));
-	}
-}
+mod test;
