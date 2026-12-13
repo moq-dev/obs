@@ -58,6 +58,7 @@ export class FakeObs {
 	// Whether the simulcast layers point at the video OBS renders now; a video reset breaks them.
 	layersFresh = true;
 	streaming = false;
+	studioMode = false;
 	bytes = 0;
 	frames = 0;
 	skipped = 0;
@@ -219,6 +220,11 @@ export class FakeObs {
 				return undefined;
 			case "GetCurrentProgramScene":
 				return { currentProgramSceneName: "Scene", sceneName: "Scene" };
+			case "GetStudioModeEnabled":
+				return { studioModeEnabled: this.studioMode };
+			case "GetCurrentPreviewScene":
+				if (!this.studioMode) throw [506, "Studio mode is not active."];
+				return { currentPreviewSceneName: "Preview", sceneName: "Preview" };
 			case "CreateInput":
 				return { inputUuid: "uuid", sceneItemId: 1 };
 			default:
