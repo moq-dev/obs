@@ -3,7 +3,8 @@
 	"private": true,
 	"type": "module",
 	"workspaces": [
-		"js"
+		"js",
+		"browser-source"
 	],
 	"devDependencies": {
 		"@types/bun": "^1.4.5",

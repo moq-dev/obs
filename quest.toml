@@ -53,7 +53,7 @@ cargo deny --locked --offline check licenses bans sources
 
 [tests.ts-biome]
 tier = "gate"
-paths = ["js/**/*.ts", "js/**/*.json", "package.json", "biome.jsonc", ".quest/biome-base.jsonc"]
+paths = ["js/**/*.ts", "js/**/*.json", "browser-source/", "package.json", "biome.jsonc", ".quest/biome-base.jsonc"]
 run = "biome check --error-on-warnings ."
 
 [tests.ts-tsc]
@@ -83,6 +83,16 @@ paths = ["js/**/*.ts", "package.json", "js/package.json", "bun.lock"]
 run = """
 bun install --frozen-lockfile
 bun run --cwd js test
+"""
+
+[tests.browser-source]
+tier = "gate"
+paths = ["browser-source/", "package.json", "bun.lock", "tsconfig.json", ".quest/tsconfig.json"]
+run = """
+bun install --frozen-lockfile
+bun run --cwd browser-source check
+bun run --cwd browser-source test
+bun run --cwd browser-source build
 """
 
 [tests.plugin-check]
