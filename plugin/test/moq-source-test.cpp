@@ -2108,6 +2108,17 @@ int main()
 	}
 	report("settings change reconnects");
 
+	// An empty broadcast name follows the unnamed broadcast, which a relay scopes to the URL's path.
+	{
+		TestRelay relay;
+		reset(relay.Url(), "");
+		Publisher publisher(relay, "");
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
+		destroySource(source);
+	}
+	report("empty broadcast name plays the URL path");
+
 	// Invalid settings disconnect and blank without dialing.
 	{
 		TestRelay relay;
@@ -2115,7 +2126,7 @@ int main()
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
 		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
-		g_settings.broadcast = "";
+		g_settings.url = "";
 		const int blanks = g_blank_calls;
 		g_info.update(source, settingsData());
 		CHECK(g_blank_calls == blanks + 1);

@@ -88,6 +88,9 @@ pub struct FailoverConfig {
 	/// Timeout for dialing and handshaking an outbound MoQ or RTMP target.
 	#[serde(default = "default_dial_timeout_ms")]
 	pub dial_timeout_ms: u64,
+	/// Maximum overlap while replacement publishers connect and prime.
+	#[serde(default = "default_cutover_timeout_ms")]
+	pub cutover_timeout_ms: u64,
 	/// Write deadline for a stalled outbound RTMP forward target.
 	#[serde(default = "default_write_timeout_ms")]
 	pub write_timeout_ms: u64,
@@ -110,6 +113,7 @@ impl Default for FailoverConfig {
 	fn default() -> Self {
 		Self {
 			dial_timeout_ms: default_dial_timeout_ms(),
+			cutover_timeout_ms: default_cutover_timeout_ms(),
 			write_timeout_ms: default_write_timeout_ms(),
 			failover_after_ms: default_failover_after_ms(),
 			reconnect_min_ms: default_reconnect_min_ms(),
@@ -230,6 +234,9 @@ fn default_max_streams() -> usize {
 }
 fn default_dial_timeout_ms() -> u64 {
 	5_000
+}
+fn default_cutover_timeout_ms() -> u64 {
+	10_000
 }
 fn default_write_timeout_ms() -> u64 {
 	10_000

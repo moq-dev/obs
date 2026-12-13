@@ -1,0 +1,32 @@
+# Tee one RTMP(S) channel to MoQ and Cloudflare Stream.
+# Run: moq-ingest --config ingest/examples/cloudflare-stream.toml
+# Unset sections ([rtmp], [failover], [moq]) use the defaults shown in ../config.example.toml.
+
+[admin]
+# Required on /v1/* and /metrics; without it the admin API is unauthenticated.
+token = "REPLACE_WITH_ADMIN_TOKEN"
+
+[[routes]]
+app = "live"
+# Only encoders publishing this key are forwarded; never use "*" with a fixed provider stream key.
+stream_key = "REPLACE_WITH_INGEST_KEY"
+
+[[routes.targets]]
+id = "moq"
+group = "moq"
+role = "active"
+kind = "moq"
+url = "https://cdn.moq.pro/my-project?jwt=REPLACE_WITH_PUBLISH_JWT"
+# Public broadcast name; keep it independent of any stream key.
+broadcast = "live/channel.hang"
+
+[[routes.targets]]
+id = "cloudflare-stream"
+group = "rtmp"
+# "active" dual-publishes for evaluation. Use "standby" for zero-cost automatic failover
+# and make-before-break cutover via POST /v1/break-glass.
+role = "active"
+kind = "rtmp"
+# Live input RTMPS URL (RTMPS only; note the "/live/" app segment, trailing slash optional).
+url = "rtmps://live.cloudflare.com:443/live/"
+stream_key = "REPLACE_WITH_LIVE_INPUT_STREAM_KEY"

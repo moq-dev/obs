@@ -372,7 +372,8 @@ static void moq_source_update(void *data, obs_data_t *settings)
 	}
 
 	// Check if new settings are valid for connection
-	const bool valid = !url.empty() && !broadcast.empty();
+	// An empty broadcast name follows the unnamed broadcast at the URL path, like the dock and output.
+	const bool valid = !url.empty();
 
 	// If settings changed and are valid, reconnect
 	if (settings_changed && valid) {
@@ -405,7 +406,7 @@ static obs_properties_t *moq_source_properties(void *data)
 
 	obs_properties_add_text(props, "url", "URL", OBS_TEXT_DEFAULT);
 	obs_properties_add_text(props, "bearer_token", "Bearer token", OBS_TEXT_PASSWORD);
-	obs_properties_add_text(props, "broadcast", "Broadcast", OBS_TEXT_DEFAULT);
+	obs_properties_add_text(props, "broadcast", "Broadcast name (optional)", OBS_TEXT_DEFAULT);
 	// Writes TLS session secrets to the file SSLKEYLOGFILE names, to decrypt a packet
 	// capture; without SSLKEYLOGFILE the dial fails.
 	obs_properties_add_bool(props, "quic_keylog", "TLS key log");
@@ -1558,7 +1559,7 @@ void register_moq_source()
 	info.type = OBS_SOURCE_TYPE_INPUT;
 	info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE;
 	info.get_name = [](void *) -> const char * {
-		return "Moq Source (MoQ)";
+		return "MoQ Source";
 	};
 	info.create = moq_source_create;
 	info.destroy = moq_source_destroy;

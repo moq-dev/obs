@@ -31,13 +31,22 @@ pub enum Destination {
 	},
 	/// Forward raw RTMP(S) audio, video, and AMF0 data verbatim to a remote RTMP ingest.
 	Rtmp {
-		/// Remote RTMP(S) URL: either `rtmps://host/app` (with `stream_key` set) or
-		/// `rtmps://host/app/<stream_key>` (including any query like `?priority=1`).
+		/// Remote RTMP(S) URL: either `rtmps://host/<app>` (with `stream_key` set) or
+		/// `rtmps://host/<app>/<stream_key>` (including any query like `?priority=1`).
 		url: Url,
-		/// Optional explicit stream key (takes precedence over a key segment in `url`).
+		/// Explicit stream key; when set (non-empty), `url` must end at the single `/<app>` segment.
 		#[serde(default)]
 		stream_key: Option<String>,
 	},
+}
+
+fn clean_url(url: &Url) -> Url {
+	let mut clean = url.clone();
+	clean.set_query(None);
+	clean.set_fragment(None);
+	let _ = clean.set_username("");
+	let _ = clean.set_password(None);
+	clean
 }
 
 impl Destination {
@@ -53,36 +62,50 @@ impl Destination {
 	pub fn redacted_endpoint(&self) -> String {
 		match self {
 			Self::Moq { url, broadcast } => {
-				let mut clean = url.clone();
-				clean.set_query(None);
-				clean.set_fragment(None);
-				let _ = clean.set_username("");
-				let _ = clean.set_password(None);
+				let clean = clean_url(url);
 				if broadcast.is_empty() {
 					clean.to_string()
 				} else {
 					format!("{clean} [broadcast={broadcast}]")
 				}
 			}
-			Self::Rtmp { url, stream_key } => {
-				let mut clean = url.clone();
-				clean.set_query(None);
-				clean.set_fragment(None);
-				let _ = clean.set_username("");
-				let _ = clean.set_password(None);
-				if stream_key.is_none() {
-					// Strip any embedded stream key segment, keeping only `/<app>`.
-					let app = clean
-						.path()
-						.trim_matches('/')
-						.split_once('/')
-						.map(|(app, _)| app.to_string());
-					if let Some(app) = app {
-						clean.set_path(&app);
-					}
-				}
+			Self::Rtmp { url, .. } => {
+				// Keep only `/<app>`: RTMP dials a single app segment, so anything after it is
+				// key material (`resolve_rtmp` rejects such targets when `stream_key` is set).
+				let mut clean = clean_url(url);
+				let app = clean
+					.path()
+					.trim_matches('/')
+					.split('/')
+					.next()
+					.unwrap_or_default()
+					.to_string();
+				clean.set_path(&app);
 				clean.to_string()
 			}
+		}
+	}
+
+	/// Compare publisher slots independently of target IDs and rotated credentials.
+	pub(crate) fn same_publisher(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::Moq { url: a, broadcast: x }, Self::Moq { url: b, broadcast: y }) => {
+				x == y && clean_url(a).as_str().trim_end_matches('/') == clean_url(b).as_str().trim_end_matches('/')
+			}
+			(Self::Rtmp { .. }, Self::Rtmp { .. }) => {
+				let (Ok((a, x)), Ok((b, y))) = (self.resolve_rtmp(), other.resolve_rtmp()) else {
+					return false;
+				};
+				let port = |url: &Url| url.port().unwrap_or(if url.scheme() == "rtmps" { 443 } else { 1935 });
+				a.scheme() == b.scheme()
+					&& port(&a) == port(&b)
+					&& a.host_str()
+						.unwrap_or_default()
+						.eq_ignore_ascii_case(b.host_str().unwrap_or_default())
+					&& a.path() == b.path()
+					&& x.split('?').next() == y.split('?').next()
+			}
+			_ => false,
 		}
 	}
 
@@ -102,6 +125,10 @@ impl Destination {
 			dial.set_fragment(None);
 			let app = dial.path().trim_matches('/').to_string();
 			anyhow::ensure!(!app.is_empty(), "RTMP target URL must include an app segment");
+			anyhow::ensure!(
+				!app.contains('/'),
+				"RTMP target URL must be rtmp[s]://host/<app> with a single app segment when stream_key is set"
+			);
 			dial.set_path(&app);
 			return Ok((dial, key.to_string()));
 		}
@@ -225,34 +252,4 @@ impl Backoff {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn resolves_rtmp_url_preserving_stream_key_query_and_redacts() {
-		let dest = Destination::Rtmp {
-			url: Url::parse("rtmps://ingest.example.com/app/sk_secret_123?priority=1").unwrap(),
-			stream_key: None,
-		};
-		let (dial, key) = dest.resolve_rtmp().unwrap();
-		assert_eq!(dial.as_str(), "rtmps://ingest.example.com/app");
-		assert_eq!(key, "sk_secret_123?priority=1");
-
-		let redacted = dest.redacted_endpoint();
-		assert_eq!(redacted, "rtmps://ingest.example.com/app");
-		assert!(!redacted.contains("sk_secret_123"));
-		assert!(!redacted.contains("priority"));
-	}
-
-	#[test]
-	fn redacts_moq_jwt_query() {
-		let dest = Destination::Moq {
-			url: Url::parse("https://cdn.moq.pro/proj123?jwt=super.secret.token").unwrap(),
-			broadcast: "live/alice.hang".into(),
-		};
-		let redacted = dest.redacted_endpoint();
-		assert!(!redacted.contains("super.secret.token"));
-		assert!(redacted.contains("https://cdn.moq.pro/proj123"));
-		assert!(redacted.contains("live/alice.hang"));
-	}
-}
+mod test;

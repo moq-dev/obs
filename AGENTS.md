@@ -6,6 +6,7 @@ Backwards compatibility with existing OBS Studio clients, shipping both client-s
 
 - `plugin/` - OBS Studio C++ plugin (`obs-moq`, GPL-2.0-or-later): MoQ output, MoQ source, Qt dock, and advanced settings dialog over `moq-cpp` / `moq-ffi`.
 - `js/` - `@moq/obs` TypeScript package (MIT OR Apache-2.0): browser-side one-click OBS Studio setup and live stats over `obs-websocket` for both MoQ and RTMP(S) destinations.
+- `browser-source/` - unpublished `@moq/watch` OBS Browser Source spike page (MIT OR Apache-2.0), benchmarked in `docs/browser-source-cef-benchmark.md`; never a dependency of `@moq/obs`.
 - `ingest/` - `moq-ingest` Rust server (MIT OR Apache-2.0): self-hosted RTMP(S) ingest router and splitter for edge RTMP-to-MoQ conversion and zero-disconnect RTMP(S) failover, plus Docker and AWS CloudFormation deployment templates.
 
 ## Development

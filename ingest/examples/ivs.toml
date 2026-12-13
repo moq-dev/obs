@@ -1,0 +1,34 @@
+# Tee one RTMP(S) channel to MoQ and Amazon IVS.
+# Run: moq-ingest --config ingest/examples/ivs.toml
+# Unset sections ([rtmp], [failover], [moq]) use the defaults shown in ../config.example.toml.
+
+[admin]
+# Required on /v1/* and /metrics; without it the admin API is unauthenticated.
+token = "REPLACE_WITH_ADMIN_TOKEN"
+
+[[routes]]
+app = "live"
+# Only encoders publishing this key are forwarded; never use "*" with a fixed provider stream key.
+stream_key = "REPLACE_WITH_INGEST_KEY"
+
+[[routes.targets]]
+id = "moq"
+group = "moq"
+role = "active"
+kind = "moq"
+url = "https://cdn.moq.pro/my-project?jwt=REPLACE_WITH_PUBLISH_JWT"
+# Public broadcast name; keep it independent of any stream key.
+broadcast = "live/channel.hang"
+
+[[routes.targets]]
+id = "ivs"
+group = "rtmp"
+# "active" dual-publishes for evaluation. Use "standby" for zero-cost automatic failover
+# and make-before-break cutover via POST /v1/break-glass.
+role = "active"
+kind = "rtmp"
+# Ingest server from the IVS channel's "Stream configuration" (RTMPS on :443, app "app").
+url = "rtmps://REPLACE-WITH-INGEST-ID.global-contribute.live-video.net:443/app"
+# Append "?priority=<N>" to take over a multi-encoder stream, e.g. "sk_REGION_...?priority=10".
+# Alternatively omit stream_key and put the key in the URL: ".../app/sk_REGION_...?priority=10".
+stream_key = "sk_REGION_REPLACE_WITH_STREAM_KEY"
