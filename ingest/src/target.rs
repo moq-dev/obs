@@ -69,19 +69,18 @@ impl Destination {
 					format!("{clean} [broadcast={broadcast}]")
 				}
 			}
-			Self::Rtmp { url, stream_key } => {
+			Self::Rtmp { url, .. } => {
+				// Keep only `/<app>`: RTMP dials a single app segment, so anything after it is
+				// key material even when an explicit `stream_key` overrides it.
 				let mut clean = clean_url(url);
-				if stream_key.is_none() {
-					// Strip any embedded stream key segment, keeping only `/<app>`.
-					let app = clean
-						.path()
-						.trim_matches('/')
-						.split_once('/')
-						.map(|(app, _)| app.to_string());
-					if let Some(app) = app {
-						clean.set_path(&app);
-					}
-				}
+				let app = clean
+					.path()
+					.trim_matches('/')
+					.split('/')
+					.next()
+					.unwrap_or_default()
+					.to_string();
+				clean.set_path(&app);
 				clean.to_string()
 			}
 		}
