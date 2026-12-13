@@ -544,8 +544,10 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 
 	// Shut down all running target workers cleanly.
 	for target in running.into_values().chain(cutover.draining) {
-		let _ = target.tx.send(SinkInput::Shutdown { unpublished }).await;
+		// Dialing and backing-off workers cannot drain a full queue. Connected
+		// workers still consume the queued shutdown after the last media.
 		let _ = target.shutdown_tx.send(Some(unpublished));
+		let _ = target.tx.send(SinkInput::Shutdown { unpublished }).await;
 		let _ = target.handle.await;
 	}
 

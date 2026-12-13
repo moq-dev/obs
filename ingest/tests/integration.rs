@@ -742,8 +742,11 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 	ingest.shutdown().await;
 }
 
-async fn rtmp_stream(addr: SocketAddr) -> (moq_ingest::RunningServer, TestEncoder, String) {
-	let mut cfg = Config::default();
+async fn rtmp_stream(addr: SocketAddr, failover: FailoverConfig) -> (moq_ingest::RunningServer, TestEncoder, String) {
+	let mut cfg = Config {
+		failover,
+		..Default::default()
+	};
 	cfg.rtmp.bind = "127.0.0.1:0".parse().unwrap();
 	cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
 	cfg.routes = vec![StaticRoute {
@@ -785,7 +788,7 @@ fn replacement(addr: SocketAddr, key: &str) -> TargetSpec {
 async fn rotating_credentials_stops_the_old_publisher_before_republishing() {
 	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 	let addr = server.local_addr().unwrap();
-	let (ingest, mut enc, id) = rtmp_stream(addr).await;
+	let (ingest, mut enc, id) = rtmp_stream(addr, FailoverConfig::default()).await;
 	timeout(IO_WAIT, async {
 		let Request::Publish(first) = server.accept().await else {
 			panic!("expected publish")
@@ -832,7 +835,7 @@ async fn rotating_credentials_stops_the_old_publisher_before_republishing() {
 #[tokio::test]
 async fn stalled_replacement_keeps_old_media_until_cutover_timeout() {
 	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-	let (ingest, mut enc, id) = rtmp_stream(server.local_addr().unwrap()).await;
+	let (ingest, mut enc, id) = rtmp_stream(server.local_addr().unwrap(), FailoverConfig::default()).await;
 	let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let Request::Publish(first) = timeout(IO_WAIT, server.accept()).await.unwrap() else {
 		panic!("expected publish")
@@ -869,6 +872,52 @@ async fn stalled_replacement_keeps_old_media_until_cutover_timeout() {
 	tokio::time::resume();
 	assert!(timeout(IO_WAIT, old.next()).await.unwrap().unwrap().is_none());
 	wait_targets(&ingest, |ts| ts.len() == 2 && ts.iter().all(|t| t.id != "old")).await;
+	enc.unpublish().await.unwrap();
+	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_queue_during_dial_does_not_block_unpublish() {
+	let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let failover = FailoverConfig {
+		target_queue_capacity: 1,
+		..Default::default()
+	};
+	let (ingest, mut enc, _) = rtmp_stream(stalled.local_addr().unwrap(), failover).await;
+	let _socket = timeout(IO_WAIT, stalled.accept()).await.unwrap().unwrap();
+	for ts in 0..2 {
+		enc.send(&Message::new(MessageKind::Audio, aac_seq_header(), ts))
+			.await
+			.unwrap();
+	}
+	wait_targets(&ingest, |ts| ts[0].messages_dropped > 0).await;
+	enc.unpublish().await.unwrap();
+	timeout(IO_WAIT, async {
+		while !ingest.registry.list().await.is_empty() {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("stream should unregister even while the target is dialing");
+	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_destinations_fail_without_reconnecting() {
+	let (addr, _rx) = spawn_rtmp_receiver().await;
+	let (ingest, enc, id) = rtmp_stream(addr, FailoverConfig::default()).await;
+	let rtmp = replacement(addr, "");
+	let mut moq = replacement(addr, "");
+	moq.id = "moq".into();
+	moq.destination = Destination::Moq {
+		url: Url::parse("https://localhost").unwrap(),
+		broadcast: "bad//path".into(),
+	};
+	assert!(ingest.registry.update_targets(&id, vec![rtmp, moq]).await);
+	wait_targets(&ingest, |ts| ts.iter().filter(|t| t.last_error.is_some()).count() == 2).await;
+	for target in ingest.registry.list().await[0].targets.iter().filter(|t| t.id != "old") {
+		assert_eq!(target.reconnects, 0, "{}", target.kind);
+	}
 	enc.unpublish().await.unwrap();
 	ingest.shutdown().await;
 }

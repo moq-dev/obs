@@ -94,22 +94,43 @@ struct Moq {
 	conn: moq_tokio::Connection,
 }
 
+enum Prepared {
+	Rtmp(Connect, String),
+	Moq(Box<moq_tokio::Client>, url::Url, moq_net::Path),
+}
+
 impl Dialer {
-	async fn connect(&self, destination: &Destination) -> anyhow::Result<Output> {
+	fn prepare(self, destination: &Destination) -> anyhow::Result<Prepared> {
 		match (self, destination) {
 			(Self::Rtmp(tls), Destination::Rtmp { .. }) => {
 				let (url, key) = destination.resolve_rtmp()?;
+				anyhow::ensure!(url.has_host(), "RTMP target URL must include a host");
 				let secure = url.scheme() == "rtmps";
 				let mut connect = Connect::new(url);
 				if secure {
-					connect = connect.with_tls(tls.clone());
+					connect = connect.with_tls(tls);
 				}
-				let client = Client::connect(connect).await?;
-				Ok(Output::Rtmp(Box::new(client.forward(&key).await?)))
+				Ok(Prepared::Rtmp(connect, key))
 			}
 			(Self::Moq(client), Destination::Moq { url, broadcast }) => {
+				let path = moq_net::Path::new(broadcast).context("invalid MoQ broadcast path")?;
+				Ok(Prepared::Moq(client, url.clone(), path))
+			}
+			_ => anyhow::bail!("sink protocol does not match destination"),
+		}
+	}
+}
+
+impl Prepared {
+	async fn connect(&self) -> anyhow::Result<Output> {
+		match self {
+			Self::Rtmp(connect, key) => {
+				let client = Client::connect(connect.clone()).await?;
+				Ok(Output::Rtmp(Box::new(client.forward(key).await?)))
+			}
+			Self::Moq(client, url, path) => {
 				let origin = moq_tokio::origin::spawn();
-				let importer = Import::new(&origin, moq_net::Path::new(broadcast)?).open()?;
+				let importer = Import::new(&origin, path.clone()).open()?;
 				let conn = client
 					.as_ref()
 					.clone()
@@ -119,7 +140,6 @@ impl Dialer {
 					.await?;
 				Ok(Output::Moq(Box::new(Moq { importer, conn })))
 			}
-			_ => anyhow::bail!("sink protocol does not match destination"),
 		}
 	}
 }
@@ -190,6 +210,15 @@ impl Worker {
 	}
 
 	pub async fn run(mut self, dialer: Dialer, mut needs_prime: bool) {
+		let prepared = match dialer.prepare(&self.status.spec.destination) {
+			Ok(prepared) => prepared,
+			Err(err) => {
+				tracing::error!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %err, "invalid target");
+				// Keep the existing failure notification for standby promotion.
+				self.health(TargetState::Reconnecting, Some(format!("{err:#}"))).await;
+				return;
+			}
+		};
 		let mut backoff = Backoff::new(self.failover.reconnect_min(), self.failover.reconnect_max());
 		let endpoint = self.status.spec.destination.redacted_endpoint();
 		let limit = self.failover.dial_timeout();
@@ -198,7 +227,7 @@ impl Worker {
 			let dial = tokio::select! {
 				biased;
 				_ = self.shutdown_rx.wait_for(Option::is_some) => return,
-				result = timeout(limit, dialer.connect(&self.status.spec.destination)) => {
+				result = timeout(limit, prepared.connect()) => {
 					result.context("target dial timed out").and_then(|out| out)
 				}
 			};
