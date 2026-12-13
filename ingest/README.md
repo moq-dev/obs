@@ -113,6 +113,8 @@ All `/v1/*` and `/metrics` endpoints require `Authorization: Bearer <admin.token
 
 **Example: immediately fail all live and new streams from MoQ to standby RTMP:**
 
+For live break-glass and target updates, outgoing destinations keep receiving media until all new publishers send their cached headers and first keyframe (first audio frame for audio-only streams). The overlap ends after `[failover].cutover_timeout_ms` (default 10,000 ms) even if a replacement is unreachable. Rotating credentials for the same destination stops the old publisher first. During overlap, `GET /v1/streams` can show both generations of a target ID.
+
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/break-glass \
   -H "Authorization: Bearer $ADMIN_TOKEN" \

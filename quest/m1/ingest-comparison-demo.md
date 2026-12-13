@@ -25,12 +25,11 @@ Implementation guidance:
   - Render the MoQ player (`@moq/watch`) beside the RTMP/HLS player (e.g., `hls.js` / native HLS) with synchronized metrics per pane: startup time (time to first video frame), glass-to-glass latency (compatible with a wall-clock burn-in test source or FFmpeg `drawtext` UTC timestamp), stall/freeze count & duration, and audio continuity/mute toggles.
   - Include live target status badges from `GET /v1/streams` and one-click **Disable MoQ**, **Disable RTMP**, and **Restore both** buttons calling `/v1/break-glass` so evaluators can interrupt either leg mid-stream and watch the encoder stay connected.
 - **Verification:** add an automated smoke check (or headless test) verifying the demo config validates, FFmpeg publishes through the dual-active harness, and both the MoQ and RTMP/HLS legs deliver playable media while `/v1/break-glass` toggles legs cleanly.
+- **Root README:** link the demo from the root `README.md` "Evaluate MoQ side by side" row of the **I want to…** table.
 - Keep all docs, configs, and UI copy strictly generic with zero hosted CDN dependencies or customer mentions.
 
 Public API: none. Wire: none.
 
 ## Related
 
-- [Make-before-break cutover, shared sink lifecycle, and media-level tests in moq-ingest](/quest/m0/ingest-failover-overlap.md) - complementary active-standby cutover hardening (not required for the dual-active demo)
 - [Add vendor-tee presets (IVS, Mux, Cloudflare Stream, SRT/WHIP) to moq-ingest](/quest/m1/vendor-tee-presets.md) - remaining vendor configs and SRT/WHIP support split from this demo
-- [Rewrite README around the incremental MoQ migration story](/quest/m1/readme-migration-story.md) - links to the comparison demo

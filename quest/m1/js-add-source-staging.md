@@ -24,7 +24,3 @@ Implementation guidance:
 - Cover every branch in `js/src/obs.test.ts` (Studio Mode on/off default, explicit `"preview"` with Studio Mode on and off, explicit `"program"`, literal scene name, `enabled` default `false` and explicit `true`, omitted/empty `broadcast` and default input name).
 
 Public API: updates `Source` in `@moq/obs` (`broadcast` optional; new `enabled` defaulting to `false`; `scene` supports `"program"` / `"preview"` and defaults to preview in Studio Mode). Wire: none.
-
-## Required
-
-- [Allow empty broadcast name in moq-source](/quest/m0/moq-source-empty-broadcast.md) - ensures `moq_source` connects when `addSource()` omits `broadcast`
