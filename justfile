@@ -17,7 +17,7 @@ gate *args:
     fi
     exec quest test --tier gate "$@"
 
-# Run the merge gate (matches .githooks/pre-push's recipe check).
+# Run the merge gate.
 [positional-arguments]
 ci *args:
     @just gate "$@"
