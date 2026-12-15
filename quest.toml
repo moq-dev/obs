@@ -56,6 +56,10 @@ tier = "gate"
 paths = ["ingest/demo/", "js/**/*.ts", "js/**/*.json", "browser-source/", "package.json", "biome.jsonc", ".quest/biome-base.jsonc"]
 run = "biome check --error-on-warnings ."
 
+[setup.bun-install]
+inputs = ["package.json", "js/package.json", "ingest/demo/package.json", "bun.lock"]
+run = "bun install --frozen-lockfile"
+
 [tests.ts-tsc]
 tier = "gate"
 paths = [
@@ -69,8 +73,8 @@ paths = [
     "js/package.json",
     "bun.lock",
 ]
+after = ["bun-install"]
 run = """
-bun install --frozen-lockfile
 bun run --cwd js check
 bun run tsc -p ingest/demo --noEmit
 """
@@ -82,10 +86,8 @@ run = "plugin/sh/moq.sh >/dev/null"
 [tests.ts-test]
 tier = "gate"
 paths = ["js/**/*.ts", "package.json", "js/package.json", "bun.lock"]
-run = """
-bun install --frozen-lockfile
-bun run --cwd js test
-"""
+after = ["bun-install"]
+run = "bun run --cwd js test"
 
 [tests.browser-source]
 tier = "gate"
@@ -118,7 +120,5 @@ run = "plugin/sh/unit.sh plain"
 [tests.ts-pack]
 tier = "gate"
 paths = ["js/", "package.json", "bun.lock", "tsconfig.json", ".quest/tsconfig.json", "flake.nix"]
-run = """
-bun install --frozen-lockfile
-js/release.sh dry-run
-"""
+after = ["bun-install"]
+run = "js/release.sh dry-run"
