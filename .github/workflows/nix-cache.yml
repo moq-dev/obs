@@ -29,5 +29,12 @@ jobs:
           extra_nix_config: |
             accept-flake-config = true
             max-jobs = auto
+      - name: Install locked Quest
+        run: |
+          rev=$(jq -er '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
+          echo "Quest revision $rev"
+          nix build --out-link "$RUNNER_TEMP/quest" "github:kixel-ai/quest/$rev"
+          "$RUNNER_TEMP/quest/bin/quest" --version
+          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
       - name: Publish the dev shell
         run: nix develop --command quest cache push

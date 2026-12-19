@@ -11,7 +11,7 @@ Backwards compatibility with existing OBS Studio clients, shipping both client-s
 
 ## Development
 
-- Run `just ci` (or `just gate`) inside `nix develop` to run every gate check in `quest.toml`.
+- Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on the host so `quest` is on `PATH`, then run `just ci` (or `just gate`) inside `nix develop` to run every gate check in `quest.toml`.
 - `just fix` formats Nix, shell, TOML, Rust, TypeScript, C++, and CMake files.
 - `nix develop .#obs` adds full `obs-studio` on Linux for linking the real plugin (`just plugin ci`).
 - Keep `plugin/buildspec.json`, `flake.nix` (`libobs-headers`), and `js/src/obs.ts` (`PLUGIN_OBS`) pinned to the same OBS release (`just plugin check` enforces this).

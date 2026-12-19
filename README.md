@@ -74,7 +74,7 @@ In OBS, set **Settings → Stream → Service** to **WHIP** and the server to `h
 
 ## Development
 
-Enter the Nix development shell (Rust, Bun, CMake, Qt6, FFmpeg, libobs headers, and prebuilt `moq-ffi`) and run every check:
+Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on `PATH`, then enter the Nix development shell (Rust, Bun, CMake, Qt6, FFmpeg, libobs headers, and prebuilt `moq-ffi`) and run every check:
 
 ```sh
 nix develop

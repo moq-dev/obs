@@ -4,7 +4,7 @@ This repository uses [Nix](https://nixos.org/) and [just](https://github.com/cas
 
 ## Prerequisites
 
-Enter the development shell:
+Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on the host so `quest` is on `PATH`, then enter the development shell:
 
 ```sh
 nix develop
