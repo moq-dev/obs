@@ -57,7 +57,6 @@ Public API: none. Wire: none.
 ## Related
 
 - [Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3](/quest/m0/plugin-ffi-local-and-pin.md) - bumps the initial 0.22.3 pin past the `lite-07` video group-span bug before `moq-dev/moq#11391`
-- [GPU texture input and device-loss recovery for the MoQ video encoder](/quest/m1/obs-moq-video/adapter-gpu.md) - follow-up for zero-copy `encode_texture2` and device-loss recovery
 - [Strip OBS vendor-encoder rate-control and latency reverse-engineering](/quest/m1/obs-moq-video/strip-obs-encoder-tuning.md) - removes OBS vendor-encoder tuning once `moq_h264`/`moq_hevc` ship
 - [Replace MoQDock's parallel streaming engine with OBS's native streaming service](/quest/m1/simplify/thin-moq-dock.md) - drops the dock's Encoding tab and unhides `moq_opus` in Settings → Output
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - replaces the `flake.nix` `moq` + `moq-ffi` pin once `cpp-v*` archives publish

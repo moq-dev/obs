@@ -158,8 +158,7 @@ In OBS, **Settings > Video**: base and output 1920x1080, common FPS matching `$f
    (positive means video late). Record the mean offset per recording; drift is the 30-minute
    recording's offset minus the first's.
 
-Paste every raw output into [Raw results](#raw-results), fill the tables, and remove the quest's
-`Maintainer (PC):` wait.
+Paste every raw output into [Raw results](#raw-results) and fill the tables.
 
 ## Results
 

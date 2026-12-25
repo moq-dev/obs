@@ -12,6 +12,6 @@ Portability and FFmpeg removal lead. The current MoQ source decodes video with `
 
 Attempt GPU delivery immediately on macOS decode; other platforms keep the CPU path here. Prefer direct surface reuse, allow GPU conversion/blits, and automatically fall back to CPU delivery when import is unavailable or fails. Stats must show the actual decoder/encoder, delivery path, and fallback reason. Retaining a texture handle is insufficient unless pool ownership and synchronization also prevent reuse while work is in flight.
 
-Initial video decoding covers H.264, HEVC, and AV1 where `moq-video` has an available backend. Unsupported codecs produce an actionable error; do not retain an FFmpeg fallback. VP8/VP9 return through their own follow-up quest. Audio playback covers Opus, AAC-LC, and PCM.
+Initial video decoding covers H.264, HEVC, and AV1 where `moq-video` has an available backend. Unsupported codecs produce an actionable error; do not retain an FFmpeg fallback. Audio playback covers Opus, AAC-LC, and PCM.
 
 Publishing remains opt-in: `moq_h264`, `moq_hevc`, and `moq_opus` register directly as selectable OBS encoders in **Settings → Output (Advanced mode)**, keeping existing OBS encoders available and preserving OBS's A/V handling, simulcast ladders, and encoded MoQ output. Start with H.264, supported HEVC, and Opus; defer AV1/AAC encoding and PCM publishing UI. Keep bitrate separate from **Low latency**, **Balanced** (default), and **Quality** presets.

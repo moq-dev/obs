@@ -16,7 +16,3 @@ Public API: none. Wire: none.
 ## Waiting
 
 - Maintainer (action): Configure the `npm` GitHub Environment (restricted to `js-v*` tags) on `moq-dev/obs` and update `@moq/obs`'s Trusted Publisher settings on npmjs.com to `moq-dev/obs` / `release-js.yml` / `npm` (requires maintainer npm login and 2FA, so no agent can automate it). Verify by checking the npmjs.com Trusted Publishers panel and running a `workflow_dispatch` dry-run of `release-js.yml`.
-
-## Closes
-
-- [#61](https://github.com/moq-dev/obs/issues/61)
