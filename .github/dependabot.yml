@@ -12,6 +12,8 @@ updates:
     ignore:
       # Follows quest/nixpkgs so shared build caches stay aligned.
       - dependency-name: nixpkgs
+      # Bumped by quest land watch, which also runs quest init and quest check --fix.
+      - dependency-name: quest
 
   - package-ecosystem: github-actions
     directory: /
@@ -29,6 +31,9 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    groups:
+      cargo:
+        patterns: ["*"]
 
   - package-ecosystem: bun
     directory: /
