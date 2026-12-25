@@ -4,7 +4,7 @@
 
 `plugin/cmake/` and `plugin/CMakeLists.txt` drop all unused `obs-plugintemplate` installer, CPack, ccache, Xcode ObjC/Swift, in-tree OBS, CI-preset, and empty-locale boilerplate (~2,300 LoC removed), collapsing to minimal `buildspec` dependency fetching plus `CMakeLists.txt` while keeping macOS, Windows, and Linux plugin builds working and updating `plugin/buildspec.json` metadata to `moq.dev` / `dev.moq.obs-moq`.
 
-Non-goals: removing `plugin/cmake/common/FindFFmpeg.cmake` (owned by [moq-dev/obs#54](https://github.com/moq-dev/obs/pull/54)) or `plugin/sh/moq.sh` (owned by [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md)).
+Non-goals: removing `plugin/cmake/common/FindFFmpeg.cmake` (owned by [Replace OBS source FFmpeg video decoding with moq-video](/quest/m1/obs-moq-video/source.md)) or `plugin/sh/moq.sh` (owned by [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md)).
 
 ## Plan
 

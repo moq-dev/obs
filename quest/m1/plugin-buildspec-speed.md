@@ -23,7 +23,7 @@ Steps:
    - Add `--parallel` to `cmake --build --preset "$PRESET"` (`plugin/build.sh:137`) so Xcode and MSBuild use all available cores during release packaging.
 
 4. **Coordination note.**
-   - Open draft PR [moq-dev/obs#97](https://github.com/moq-dev/obs/pull/97) (`quest/m1/simplify/cmake-collapse.md`) plans to delete `plugin/cmake/common/ccache.cmake` and `plugin/cmake/macos/resources/ccache-launcher-{c,cxx}.in` and collapse `plugin/cmake/` down to minimal `buildspec` fetching + `CMakeLists.txt` while updating `plugin/buildspec.json` metadata. Do not edit `ccache-launcher-{c,cxx}.in` here, and apply the `buildspec` skip/Release-only/arm64 changes against whichever `buildspec` helper layout is on `main` when claimed.
+   - [Collapse vendored obs-plugintemplate CMake boilerplate and update buildspec metadata](/quest/m1/simplify/cmake-collapse.md) plans to delete `plugin/cmake/common/ccache.cmake` and `plugin/cmake/macos/resources/ccache-launcher-{c,cxx}.in` and collapse `plugin/cmake/` down to minimal `buildspec` fetching + `CMakeLists.txt` while updating `plugin/buildspec.json` metadata. Do not edit `ccache-launcher-{c,cxx}.in` here, and apply the `buildspec` skip/Release-only/arm64 changes against whichever `buildspec` helper layout is on `main` when claimed.
 
 5. **Validation.**
    - Run `just ci` (`plugin-check` and `gersemi --check`).

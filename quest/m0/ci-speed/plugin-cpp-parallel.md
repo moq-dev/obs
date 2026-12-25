@@ -33,7 +33,7 @@ Steps:
 
 2. **Add fast path + stamp cache in `plugin/sh/moq.sh` and avoid redundant invocations (`plugin/sh/includes.sh`).**
    - In `plugin/sh/moq.sh`: when `MOQ_CPP_PREFIX` points to a valid prefix (`$MOQ_CPP_PREFIX/lib/pkgconfig/moq-cpp.pc`) AND `${MOQ_LOCAL:-}` equals `${MOQ_LOCAL_PINNED:-}` AND `${MOQ_FFI_DIR:-}` equals `${MOQ_FFI_DIR_PINNED:-}`, print `$MOQ_CPP_PREFIX` and exit immediately (zero `flock`, zero `cmake`).
-   - Preserve the `MOQ_LOCAL` / `MOQ_FFI_DIR` local-checkout override contract (coordinating with [moq-dev/obs#96](https://github.com/moq-dev/obs/pull/96) / [#91](https://github.com/moq-dev/obs/issues/91)): whenever either variable differs from its pinned Nix store path, fall back to building from `$MOQ_LOCAL/cpp/moq` into `.tmp/moq-cpp/` under `flock`, adding a stamp file keying `MOQ_LOCAL` source state, `MOQ_FFI_DIR`, and `uniffi-bindgen-cpp --version` so repeated local invocations skip unchanged CMake runs.
+   - Preserve the `MOQ_LOCAL` / `MOQ_FFI_DIR` local-checkout override contract (coordinating with [Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3](/quest/m0/plugin-ffi-local-and-pin.md) / [#91](https://github.com/moq-dev/obs/issues/91)): whenever either variable differs from its pinned Nix store path, fall back to building from `$MOQ_LOCAL/cpp/moq` into `.tmp/moq-cpp/` under `flock`, adding a stamp file keying `MOQ_LOCAL` source state, `MOQ_FFI_DIR`, and `uniffi-bindgen-cpp --version` so repeated local invocations skip unchanged CMake runs.
    - Let `plugin/sh/includes.sh` reuse an already-resolved `MOQ_PREFIX` (when exported by `unit.sh`) so `unit.sh` never invokes `moq.sh` twice.
 
 3. **Reuse prebuilt `moq.o` and pipeline-parallelize all 13 unit tests (`plugin/sh/unit.sh`).**
@@ -56,11 +56,12 @@ Steps:
    - Run `just ci --all`, `just plugin test` (TSan), `nix develop .#obs --command just plugin ci`, and verify a `MOQ_LOCAL` override test confirming fallback builds from the local checkout instead of `MOQ_CPP_PREFIX` / `MOQ_CPP_UNIT_OBJ`.
    - Verify with a synthetic `flake.nix` `moq` rev / `moqFfiVersion` edit that `quest test --tier gate --base origin/main` still selects `plugin-compile` and `plugin-unit` via `[repo] shell` / `devShells.plugin` derivation tracking (keeping `"flake.nix"` in `paths` only if it does not).
    - Verify `nix eval .#devShells.aarch64-linux.plugin.drvPath` and `nix eval .#devShells.aarch64-linux.plugin-lint.drvPath` succeed so `aarch64-linux` stays green, and verify `nix path-info -Sh` shows `clang-format` dropped `clang-wrapper`/`clang-python` and `devShells.plugin` omits `clang-format`, `gersemi`, and `flock` on Linux.
-   - Coordination (non-blocking): [moq-dev/obs#96](https://github.com/moq-dev/obs/pull/96) also touches `flake.nix` and `plugin/sh/moq.sh`; [moq-dev/obs#54](https://github.com/moq-dev/obs/pull/54) also touches `flake.nix` and `plugin/sh/{compile,unit}.sh`; [moq-dev/obs#97](https://github.com/moq-dev/obs/pull/97) plans an `m1` test-stub consolidation in `plugin/sh/unit.sh` that should preserve parallel execution.
+   - Coordination (non-blocking): [Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3](/quest/m0/plugin-ffi-local-and-pin.md) also touches `flake.nix` and `plugin/sh/moq.sh`; [Replace OBS source FFmpeg video decoding with moq-video](/quest/m1/obs-moq-video/source.md) also touches `flake.nix` and `plugin/sh/{compile,unit}.sh`; [Deduplicate libobs unit-test stubs into one shared header](/quest/m1/simplify/plugin-test-stubs.md) consolidates pure-header tests in `plugin/sh/unit.sh` and should preserve parallel execution.
 
 Public API: none. Wire: none.
 
 ## Related
 
 - [Diff-scope queue builds, cache task/Nix shells, and drop Nix from release-js](/quest/m0/ci-speed/queue-and-nix-cache.md) - publishes per-language dev shells and enables remote task-cache reads
+- [Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3](/quest/m0/plugin-ffi-local-and-pin.md) - also edits `flake.nix` and `plugin/sh/moq.sh` (bumping `moq-ffi` past `0.22.3`)
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - will swap `moq-cpp-prefix` from rendering `moq` source to unpacking published `cpp-v*` archives while keeping prebuilt `moq.o` and `MOQ_LOCAL` fallback

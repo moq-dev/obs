@@ -22,7 +22,7 @@ Steps:
 - In `plugin/src/moq-dock.cpp` / `.h`:
   - Remove `advancedButton`, `advanced` `OBSDataAutoRelease`, `OpenAdvanced()`, `MoQHintLabel` dependency, and `advanced` JSON load/save (keeps `MoQHintLabel` out of `moq-advanced-dialog.h`; if `MoQDock` still exists before `thin-moq-dock.md` lands, inline plain `QLabel`s or a tiny local helper).
 - Update `plugin/test/moq-output-test.cpp` (drop the `MoQSettings::Configure` stub; test `insecure_tls`, `keylog`, invalid `protocol_version`, and verify legacy `advanced=false, tls_disable_verify=true` leaves `config.tls.insecure` false) and document the breaking settings removal and key rename in `plugin/MIGRATE.md`.
-- Note [moq-dev/moq#13831](https://github.com/moq-dev/moq/issues/13831) in PR `## Follow-ups` so `doc/bin/obs.md` updates once this merges.
+- File a follow-up issue on `moq-dev/moq` in PR `## Follow-ups` so `doc/bin/obs.md` updates once this merges (replacing closed [moq-dev/moq#13831](https://github.com/moq-dev/moq/issues/13831)).
 - Validate with `just ci` and `just plugin test` (TSan).
 
 Public API: breaking removal of 18 advanced `moq_service` / `dock.json` settings keys and the dock's Advanced dialog (documented in `plugin/MIGRATE.md`). Wire: none.

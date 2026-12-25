@@ -2,7 +2,7 @@
 
 ## Goal
 
-Consolidate the seven incompatible copies of `struct obs_data` and `extern "C"` `libobs` stubs across `plugin/test/*-test.cpp` into one shared `plugin/test/obs-stub.h` (~580 LoC removed net) and combine the pure-header micro-tests in `plugin/sh/unit.sh` into one compiled binary, without touching FFmpeg stubs owned by [moq-dev/obs#54](https://github.com/moq-dev/obs/pull/54).
+Consolidate the seven incompatible copies of `struct obs_data` and `extern "C"` `libobs` stubs across `plugin/test/*-test.cpp` into one shared `plugin/test/obs-stub.h` (~580 LoC removed net) and combine the pure-header micro-tests in `plugin/sh/unit.sh` into one compiled binary, without touching FFmpeg stubs owned by [Replace OBS source FFmpeg video decoding with moq-video](/quest/m1/obs-moq-video/source.md).
 
 ## Plan
 
