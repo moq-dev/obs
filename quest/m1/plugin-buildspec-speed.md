@@ -17,7 +17,7 @@ Steps:
 
 2. **Switch macOS `obs-deps` from `universal` to `arm64` (`plugin/cmake/macos/buildspec.cmake`, `plugin/buildspec.json`).**
    - Change `set(arch universal)` (`plugin/cmake/macos/buildspec.cmake:9`) to `set(arch arm64)`, matching `plugin/CMakePresets.json:38` (`CMAKE_OSX_ARCHITECTURES: "arm64"`) and `buildspec_common.cmake:59`.
-   - Update `prebuilt.hashes.macos` and `qt6.hashes.macos` in `plugin/buildspec.json` to the official `obsproject/obs-deps` `2026-07-15` `arm64` tarball SHA-256 hashes (`macos-deps-2026-07-15-arm64.tar.xz` 29 MB + `macos-deps-qt6-2026-07-15-arm64.tar.xz` 16 MB = 45 MB vs 83 MB for `universal`, cutting download and extraction by ~46%).
+   - Update `prebuilt.hashes.macos` and `qt6.hashes.macos` in `plugin/buildspec.json` to the official `obsproject/obs-deps` `arm64` tarball SHA-256 hashes matching whichever `obs-deps` version is currently pinned in `plugin/buildspec.json` (e.g. `2026-07-15` or `2026-10-23` if [Bump OBS Studio pin to 33.0.3 and obs-deps to 2026-10-23](/quest/m0/obs-33-pin-bump.md) has landed; cutting download and extraction by ~46%, e.g. 45 MB vs 83 MB on `2026-07-15`).
 
 3. **Parallelize CMake builds in `plugin/build.sh`.**
    - Add `--parallel` to `cmake --build --preset "$PRESET"` (`plugin/build.sh:137`) so Xcode and MSBuild use all available cores during release packaging.

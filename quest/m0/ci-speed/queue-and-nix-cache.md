@@ -27,14 +27,14 @@ Steps:
    - In `quest.toml` `[repo]`:
      - Set `task_cache = "public"` (anonymous reads from `kixel.quest` without granting OIDC write tokens to `Queue / Check`).
      - Set `ci = false` so local and CI passes share identical digests, and prefix `bun` test commands with `CI=true` inside the `run` scripts of `ts-test` (`CI=true bun run --cwd js test`) and `browser-source` (`CI=true bun run test`) — `quest` disallows naming `CI` in `environment` when `ci = false`, and setting `CI=true` in `run` keeps `bun test` strict against stray `test.only` and accidental snapshot writes on both local hosts and CI while sharing one cache digest.
-     - Expand `cache = ["devShells.default", "devShells.lint", "devShells.format", "devShells.rust", "devShells.js", "devShells.js-pack"]` (preserving `"devShells.plugin"` if `plugin-cpp-parallel.md` lands first).
+     - Expand `cache = ["devShells.default", "devShells.lint", "devShells.format", "devShells.rust", "devShells.js", "devShells.js-pack"]` (preserving `"devShells.plugin"` and `"devShells.plugin-lint"` if `plugin-cpp-parallel.md` lands first).
    - Assign narrow `dev_shell`s on tasks and setup steps:
      - `dev_shell = "lint"` on `quest-check` and `actionlint`.
      - `dev_shell = "format"` on `format`.
      - `dev_shell = "rust"` on `rust-clippy`, `rust-test`, and `rust-lint`.
      - `dev_shell = "js"` on `[setup.bun-install]`, `ts-biome`, `ts-tsc`, `ts-test`, and `browser-source`.
      - `dev_shell = "js-pack"` on `ts-pack`.
-     - Leave `plugin-*` on `default` unless `devShells.plugin` from `plugin-cpp-parallel.md` is already present.
+     - Leave `plugin-*` on `default` unless `devShells.plugin` / `devShells.plugin-lint` from `plugin-cpp-parallel.md` are already present (if present, keep `dev_shell = "plugin-lint"` on `plugin-check` and `dev_shell = "plugin"` on `plugin-compile` / `plugin-unit`).
    - Mark `phase = "fast"` on `format`, `quest-check`, `actionlint`, `ts-biome`, `ts-tsc`, `ts-test`, `rust-lint`, and `plugin-check` so `--fail-fast` aborts quickly on lint/type/unit failures.
    - Remove raw `"flake.nix"` from `ts-pack`'s `paths` (covered by `devShells.js-pack`'s derivation) and add `exclude = ["plugin/**/*.md"]` on `plugin-check`, `plugin-compile`, and `plugin-unit`.
 

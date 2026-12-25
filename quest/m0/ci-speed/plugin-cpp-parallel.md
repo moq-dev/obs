@@ -2,12 +2,15 @@
 
 ## Goal
 
-Cut `plugin-unit` from ~115s CI / ~98s local to ~15–20s and `plugin-compile` from ~14–24s to ~5s — removing `plugin-unit` as the 76–82% wall-time bottleneck in `just ci` and `Queue / Check` — by prebuilding `moq-cpp` and `moq.o` as Nix derivations exported by `devShells.plugin` (preserving `MOQ_LOCAL` / `MOQ_FFI_DIR` local-checkout overrides), pipelining all 13 unit tests in `plugin/sh/unit.sh` against static `libmoq_ffi.a`, raising `plugin/sh/compile.sh`'s `CHECK_JOBS` default to the host CPU count, and dropping `[setup.moq-cpp]` and raw `flake.nix`/`flake.lock` inputs from `quest.toml`.
+Cut `plugin-unit` from ~115s CI / ~98s local to ~15–20s and `plugin-compile` from ~14–24s to ~5s — removing `plugin-unit` as the 76–82% wall-time bottleneck in `just ci` and `Queue / Check` — by prebuilding `moq-cpp` and `moq.o` as Nix derivations exported by `devShells.plugin` (preserving `MOQ_LOCAL` / `MOQ_FFI_DIR` local-checkout overrides), isolating a slim `clang-format` wrapper and `gersemi` into `devShells.plugin-lint` (and gating `pkgs.flock` to Darwin), pipelining all 13 unit tests in `plugin/sh/unit.sh` against static `libmoq_ffi.a`, raising `plugin/sh/compile.sh`'s `CHECK_JOBS` default to the host CPU count, and dropping `[setup.moq-cpp]` and raw `flake.nix`/`flake.lock` inputs from `quest.toml`.
 
 ## Plan
 
 Decided 2026-12-24 (maintainer, `/quest-plan`):
 - ✅ Prebuild `moq-cpp` + `moq.o` as Nix derivations (with explicit `MOQ_LOCAL` local-checkout override fallback) + pipeline-parallelize `plugin/sh/unit.sh` keeping static `libmoq_ffi.a` + raise `plugin/sh/compile.sh`'s `CHECK_JOBS` default to host CPU count (rejected: dynamic `libmoq_ffi.so` linking in unit tests; `.tmp/`-only cache without Nix derivations).
+
+Decided 2026-12-25 (maintainer, dependency audit):
+- ✅ Replace `pkgs.clang-tools` (2.0 GiB) with a slim `clang-format`-only wrapper (~600 MiB smaller), isolate `clang-format` and `gersemi` (223.8 MiB) into a dedicated `devShells.plugin-lint` shell for `plugin-check` (~2.2 GiB lighter `devShells.plugin` for `plugin-compile`/`plugin-unit`), and gate `pkgs.flock` (36.5 MiB) to Darwin only (Linux already has `flock` via `util-linux`) (rejected: isolating full `clang-tools` without slimming; leaving formatters in `devShells.plugin`).
 
 Baseline measurements (`azure-x64`, 64 vCPUs):
 - `plugin-unit`: 109.8–118.6s in CI (median 114.6s); 98.1s local serial (`moq.o` compile 28.52s, 5 `moq`-linked tests 64.81s, 8 standalone tests 4.76s, `moq.sh` 2.56s cold / 0.67s warm invoked 4× per `just ci`). Prototyped pipelined parallel `unit.sh` + prebuilt `moq.o` with static `libmoq_ffi.a` and `-g -O0`: median 18.91s `[14.78s, 24.31s]` (6.1× vs CI).
@@ -15,15 +18,18 @@ Baseline measurements (`azure-x64`, 64 vCPUs):
 
 Steps:
 
-1. **Prebuild `moq-cpp` and `moq.o` derivations and export `devShells.plugin` (`flake.nix`).**
+1. **Prebuild `moq-cpp` and `moq.o` derivations and export `devShells.plugin` + `devShells.plugin-lint` (`flake.nix`).**
    - Add a `moq-cpp-prefix` Nix derivation that configures, builds, and installs `${moq}/cpp/moq` against `${moq-ffi-prebuilt}` using `cmake`, `uniffi-bindgen-cpp`, and `pkg-config` into `$out` (`include/`, `lib/`, `lib/pkgconfig/moq-cpp.pc`), so `nix.kixel.quest` caches the rendered C++ bindings once per `moq` + `moq-ffi` pin.
    - Add a `moq-cpp-unit-obj` Nix derivation that compiles `moq-cpp-prefix`'s `moq.cpp` (`pkg-config --variable=sources`) with the exact plain unit-test flags (`-std=c++17 -g -O0 -pthread -Werror`, `hardeningDisable = [ "fortify" ]`) against `obs-headers`, `simde`, and `${moq-cpp-prefix}/include` into `$out/moq.o`. Keep `-g` for clean stack traces and do not add a `.gch` precompiled header (measured 3.49s build for 0.55s gain).
-   - Add `devShells.plugin` providing the C++/OBS plugin toolchain (`obs-headers`, `simde`, `qt6.qtbase`, `ffmpeg-headless`, `cmake`, `flock`, `pkg-config`, `clang-tools`, `gersemi`, `uniffi-bindgen-cpp`, `ninja` on non-Darwin, `moq-cpp-prefix`, `moq-cpp-unit-obj`, `git`, and `util-linux` on Linux), `hardeningDisable = [ "fortify" ]`, and env exports:
+   - Replace `pkgs.clang-tools` (2.0 GiB — pulls `clang-wrapper`, `clang-python`, `clangd`, `clang-tidy` solely to run `clang-format`) with a thin `clang-format` derivation linking only `clang-format` from `pkgs.llvmPackages.clang-unwrapped` (dropping `clang-wrapper`/`clang-python`/`clangd`/`clang-tidy`, ~600 MiB saved).
+   - Gate `pkgs.flock` (36.5 MiB) behind `lib.optionals stdenv.hostPlatform.isDarwin [ flock ]` everywhere in `flake.nix` (`util-linux` already supplies `flock` on Linux and shadows `pkgs.flock`).
+   - Add `devShells.plugin` providing only the C++/OBS plugin compile and test toolchain (`obs-headers`, `simde`, `qt6.qtbase`, `ffmpeg-headless`, `cmake`, `pkg-config`, `uniffi-bindgen-cpp`, `ninja` on non-Darwin, `flock` on Darwin only, `moq-cpp-prefix`, `moq-cpp-unit-obj`, `git`, and `util-linux` on Linux — no `clang-format` or `gersemi`), `hardeningDisable = [ "fortify" ]`, and env exports:
      - `OBS_INCLUDE_DIR`, `OBS_LINKED_VERSION`
      - `MOQ_LOCAL = "${moq}"`, `MOQ_LOCAL_PINNED = "${moq}"`
      - `MOQ_FFI_DIR = "${moq-ffi-prebuilt}"`, `MOQ_FFI_DIR_PINNED = "${moq-ffi-prebuilt}"`
      - `MOQ_CPP_PREFIX = "${moq-cpp-prefix}"`, `MOQ_CPP_UNIT_OBJ = "${moq-cpp-unit-obj}/moq.o"`
-   - Keep `devShells.default` inheriting/sharing those same packages and env exports so interactive `nix develop` and `legacyPackages.obs` remain unchanged.
+   - Add `devShells.plugin-lint` (built with `pkgs.mkShell` so stdenv C/C++ compilers remain available for `plugin/sh/check.sh`'s CMake `project()` configure tests, including `plugin-ffi-local-and-pin.md`'s `MOQ_FFI_DIR` cache checks) carrying `cmake`, `jq`, `git`, `clang-format` (the slim derivation above), `gersemi`, and `OBS_LINKED_VERSION` for `[tests.plugin-check]` (keeping `plugin-compile` and `plugin-unit` closures ~2.2 GiB lighter).
+   - Keep `devShells.default` providing the combined developer tools (using the slim `clang-format` and Darwin-only `flock`) and `legacyPackages.obs` unchanged.
 
 2. **Add fast path + stamp cache in `plugin/sh/moq.sh` and avoid redundant invocations (`plugin/sh/includes.sh`).**
    - In `plugin/sh/moq.sh`: when `MOQ_CPP_PREFIX` points to a valid prefix (`$MOQ_CPP_PREFIX/lib/pkgconfig/moq-cpp.pc`) AND `${MOQ_LOCAL:-}` equals `${MOQ_LOCAL_PINNED:-}` AND `${MOQ_FFI_DIR:-}` equals `${MOQ_FFI_DIR_PINNED:-}`, print `$MOQ_CPP_PREFIX` and exit immediately (zero `flock`, zero `cmake`).
@@ -39,17 +45,17 @@ Steps:
 4. **Raise `CHECK_JOBS` default to host CPU count (`plugin/sh/compile.sh`).**
    - Replace `limit=${CHECK_JOBS:-3}` (`plugin/sh/compile.sh:24`) with host CPU detection (`nproc` / `sysctl -n hw.ncpu`, fallback `4`), keeping `CHECK_JOBS` override support and positive-integer validation.
 
-5. **Wire `devShells.plugin` and drop `[setup.moq-cpp]` (`quest.toml`).**
-   - Add `"devShells.plugin"` to `[repo] cache` so `nix-cache.yml` publishes `moq-cpp-prefix` and `moq-cpp-unit-obj` to `nix.kixel.quest`.
+5. **Wire `devShells.plugin` + `devShells.plugin-lint` and drop `[setup.moq-cpp]` (`quest.toml`).**
+   - Add `"devShells.plugin"` and `"devShells.plugin-lint"` to `[repo] cache` so `nix-cache.yml` publishes them (`moq-cpp-prefix`, `moq-cpp-unit-obj`, and the lint tools) to `nix.kixel.quest`.
    - Delete `[setup.moq-cpp]` and remove `after = ["moq-cpp"]` from `[tests.plugin-compile]` and `[tests.plugin-unit]`.
-   - Set `dev_shell = "plugin"` on `[tests.plugin-check]`, `[tests.plugin-compile]`, and `[tests.plugin-unit]`.
+   - Set `dev_shell = "plugin-lint"` on `[tests.plugin-check]` and `dev_shell = "plugin"` on `[tests.plugin-compile]` and `[tests.plugin-unit]`.
    - Drop `"flake.nix"` and `"flake.lock"` from `paths` on `plugin-compile` and `plugin-unit` (Quest already hashes `devShells.plugin`'s derivation); keep `"flake.nix"` on `plugin-check` because `plugin/sh/check.sh` reads `libobs-headers`'s version directly from `../flake.nix`.
    - Ensure `exclude = ["plugin/**/*.md"]` is set on `plugin-check`, `plugin-compile`, and `plugin-unit`.
 
 6. **Validation & coordination.**
    - Run `just ci --all`, `just plugin test` (TSan), `nix develop .#obs --command just plugin ci`, and verify a `MOQ_LOCAL` override test confirming fallback builds from the local checkout instead of `MOQ_CPP_PREFIX` / `MOQ_CPP_UNIT_OBJ`.
    - Verify with a synthetic `flake.nix` `moq` rev / `moqFfiVersion` edit that `quest test --tier gate --base origin/main` still selects `plugin-compile` and `plugin-unit` via `[repo] shell` / `devShells.plugin` derivation tracking (keeping `"flake.nix"` in `paths` only if it does not).
-   - Verify `nix eval .#devShells.aarch64-linux.plugin.drvPath` succeeds so `aarch64-linux` stays green.
+   - Verify `nix eval .#devShells.aarch64-linux.plugin.drvPath` and `nix eval .#devShells.aarch64-linux.plugin-lint.drvPath` succeed so `aarch64-linux` stays green, and verify `nix path-info -Sh` shows `clang-format` dropped `clang-wrapper`/`clang-python` and `devShells.plugin` omits `clang-format`, `gersemi`, and `flock` on Linux.
    - Coordination (non-blocking): [moq-dev/obs#96](https://github.com/moq-dev/obs/pull/96) also touches `flake.nix` and `plugin/sh/moq.sh`; [moq-dev/obs#54](https://github.com/moq-dev/obs/pull/54) also touches `flake.nix` and `plugin/sh/{compile,unit}.sh`; [moq-dev/obs#97](https://github.com/moq-dev/obs/pull/97) plans an `m1` test-stub consolidation in `plugin/sh/unit.sh` that should preserve parallel execution.
 
 Public API: none. Wire: none.
