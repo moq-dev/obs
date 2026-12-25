@@ -11,7 +11,7 @@ Migrated from `moq-dev/moq` (`quest/m3/obs-moq-video/linux-bundle.md`).
 - The only reason release builds skip Linux is FFmpeg: the source links nix/distro `libavcodec` for video, which is not portable. Once [Video source replacement](/quest/m1/obs-moq-video/source.md) removes FFmpeg linkage, a Linux build has no extra runtime dependency that OBS itself does not already carry.
 - Build on `ubuntu-24.04` (glibc 2.39, the floor OBS's own Linux packages target) against the `libobs` and Qt6 headers OBS's plugin template uses. Ship `obs-moq-*-x86_64-unknown-linux-gnu.tar.gz` with `bin/64bit/obs-moq.so` and `data/`, extractable into `~/.config/obs-studio/plugins/obs-moq/`.
 - Verify Flatpak OBS and support it only if the sandbox's runtime ABI matches, documenting `~/.var/app/com.obsproject.Studio/config/obs-studio/plugins/` or stating plainly that Flatpak is unsupported.
-- `plugin/build.sh --target x86_64-unknown-linux-gnu` produces the tarball, and the release workflow adds the Linux matrix row.
+- `plugin/build.sh --target x86_64-unknown-linux-gnu` produces the tarball (ensuring `plugin/build.sh` matches `x86_64-linux-*|x86_64-*-linux-*` explicitly so vendorless `cc -dumpmachine` triples like `x86_64-linux-gnu` work while non-x86_64 Linux targets are not silently aliased to `ubuntu-x86_64`), and the release workflow adds the Linux matrix row.
 - Verify by loading the tarball into the oldest supported OBS 32 release and current stable on Ubuntu 24.04 and Fedora, publishing and subscribing against a relay, and inspecting the `.so` with `ldd` for nothing beyond `libobs`, Qt6, glibc, and OS libraries.
 
 ## Closes
