@@ -6,19 +6,19 @@
 
 ## Plan
 
-Cut from [Back an internal OBS video encoder with moq-video](/quest/m1/obs-moq-video/adapter.md) (`Decided 2026-12-12 (maintainer, /quest-run)`), which ships the CPU `VIDEO_FORMAT_I420` path first. (OBS fixes encoder dimensions per instance via `obs_encoder_get_width`/`height`, so output resolution changes recreate the encoder and simulcast uses separate GPU-scaled encoder instances rather than in-place runtime resize.)
+Cut from [Back OBS video encoders with moq-video](/quest/m1/obs-moq-video/adapter.md) (`Decided 2026-12-12 (maintainer, /quest-run)`), which ships the CPU `VIDEO_FORMAT_I420` path first. (OBS fixes encoder dimensions per instance via `obs_encoder_get_width`/`height`, so output resolution changes recreate the encoder and simulcast uses separate GPU-scaled encoder instances rather than in-place runtime resize.)
 
 - Scope the first `encode_texture2` (`struct encoder_texture`) and `OBS_ENCODER_CAP_PASS_TEXTURE` path in `plugin/src/moq-video-encoder.cpp` to **Windows D3D11** (`ID3D11Texture2D` shared handle).
 - Gate **Linux** (where OBS 32.2.2's `libobs-opengl` already exposes split NV12/P010 textures) on bridging those OpenGL textures into `moq-ffi` surface encode input, and gate **macOS** (`libobs-metal` / `CVPixelBuffer`) on OBS-side `encode_texture2` support in `libobs-metal` in addition to `moq-ffi` surface encode input.
 - Detect and recover cleanly from graphics device loss/reset (tearing down and reopening the hardware encoder session or switching to the CPU I420 path with an explicit Stats reason, without stalling OBS's graphics thread).
-- Report the active delivery path (GPU vs CPU) and any fallback reason in the dock's Stats tab.
+- Report the active delivery path (GPU vs CPU) and any fallback reason in the dock's Stats output.
 - Validate on real GPU hardware (GPU texture submission, device-loss recovery, CPU fallback reporting, and scaled simulcast layers).
 
 Public API: none. Wire: none.
 
 ## Required
 
-- [Back an internal OBS video encoder with moq-video](/quest/m1/obs-moq-video/adapter.md) - establishes `moq_h264`/`moq_hevc` and the CPU I420 path
+- [Back OBS video encoders with moq-video](/quest/m1/obs-moq-video/adapter.md) - establishes `moq_h264`/`moq_hevc` and the CPU I420 path
 
 ## Waiting
 
