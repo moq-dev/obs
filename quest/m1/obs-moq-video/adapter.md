@@ -57,6 +57,7 @@ Public API: none. Wire: none.
 
 ## Related
 
+- [Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3](/quest/m0/plugin-ffi-local-and-pin.md) - bumps the initial 0.22.3 pin past the `lite-07` video group-span bug before `moq-dev/moq#11391`
 - [GPU texture input and device-loss recovery for the MoQ video encoder](/quest/m1/obs-moq-video/adapter-gpu.md) - follow-up for zero-copy `encode_texture2` and device-loss recovery
 - [The MoQ dock's Go Live publishes OBS simulcast layers](/quest/m1/obs-multitrack-dock.md) - shares `MoQDock::CreateVideoEncoder`
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - replaces the `flake.nix` `moq` + `moq-ffi` pin once `cpp-v*` archives publish

@@ -1,0 +1,37 @@
+# [S] Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3
+
+## Goal
+
+`just plugin setup "" <path>` and `MOQ_LOCAL` env-var builds link the FFI built from that local checkout (clearing stale CMake `MOQ_FFI_DIR` cache values in both directions, verifying the resolved `MOQ_FFI_DIR` in `plugin/sh/check.sh`, and verifying the linked FFI end-to-end via `plugin/sh/moq.sh` / `just plugin ci`), the default dev shell bumps `flake.nix`'s `moq` source and `moq-ffi` pins to a release containing the `lite-07` group-span fix (updating `plugin/test/moq-source-test.cpp` for 0.22.5+'s drop-refused-audio-packet behavior), and [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) specifies preserving the local override.
+
+## Plan
+
+1. **Fix `MOQ_LOCAL` vs `MOQ_FFI_DIR` selection and cache transitions (`flake.nix`, `plugin/justfile`, `plugin/CMakeLists.txt`, `plugin/sh/moq.sh`, `plugin/build.sh`).**
+   - `flake.nix` exports both `MOQ_LOCAL` (pinned Nix store `moq` source) and `MOQ_FFI_DIR` (prebuilt `moq-ffi` archive). Today, overriding `MOQ_LOCAL` via `just plugin setup "" <path>` (`plugin/justfile`) or exporting `MOQ_LOCAL=<path>` (`plugin/CMakeLists.txt`, `plugin/sh/moq.sh`, `plugin/build.sh`) leaves the shell's `MOQ_FFI_DIR` set or cached in `CMakeCache.txt`, so upstream `cpp/moq/cmake/moq-ffi.cmake` still links the prebuilt Nix store FFI instead of building from the local checkout.
+   - Pass `-DMOQ_FFI_DIR=` from `just plugin setup` when a local path is given, and distinguish the dev shell's pinned `MOQ_LOCAL` from a user-overridden `MOQ_LOCAL` (for example by exporting the pinned path alongside `MOQ_LOCAL` in `flake.nix` and clearing the inherited dev-shell `MOQ_FFI_DIR` in `CMakeLists.txt`, `plugin/sh/moq.sh`, and `plugin/build.sh` whenever `MOQ_LOCAL` differs from the pinned source and `MOQ_FFI_DIR` was not explicitly overridden).
+   - Ensure `plugin/CMakeLists.txt` updates or clears the cached `MOQ_FFI_DIR` in `CMakeCache.txt` in both directions when reconfiguring an existing build directory (prebuilt -> local checkout and local checkout -> prebuilt).
+
+2. **Add CMake configure checks in `plugin/sh/check.sh`.**
+   - Extend the existing CMake configure checks in `plugin/sh/check.sh` to assert the resolved `MOQ_FFI_DIR` cache value in `CMakeCache.txt` (settled before `find_package(libobs)` so it runs in the default `nix develop` shell without `obs-studio`) for both local-override and prebuilt modes, including cache-switch transitions on a reused build directory in both directions; verify actual FFI library selection end-to-end via `plugin/sh/moq.sh` / `just plugin ci`.
+
+3. **Bump `flake.nix`'s `moq` source and `moq-ffi` pins past 0.22.3 (`flake.nix`, `flake.lock`).**
+   - `moq-ffi` 0.22.3 (pinned with `moq` rev `31f8d02d`) had `finish_group` in `rs/moq-mux/src/container/legacy/mod.rs` emit a trailing legacy timestamp marker that broke `lite-07` video group spans; upstream removed it in `moq-dev/moq` commit `6a81615048` (shipped in `0.22.5` through `0.22.9`).
+   - Bump `flake.nix`'s `moq` source rev, `moqFfiVersion`, and all target hashes (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, matching upstream `cpp/moq/FFI_SHA256.json`) to a release carrying the fix (latest compatible `0.22.x`, e.g. `0.22.5`+ / `0.22.9`).
+
+4. **Update `plugin/test/moq-source-test.cpp` for 0.22.5+ audio-packet refusal behavior.**
+   - In `plugin/test/moq-source-test.cpp` (`failed audio candidate preserves playback` and `failed active audio keeps pending replacement`), the existing test comments already state that packets `moq-audio` refuses are dropped while a track failure drops/stops that track. On 0.22.3, `BAD_OPUS` happened to fail the track; in 0.22.5+, `moq-audio` drops refused packets as documented.
+   - Keep coverage that refused packets (`BAD_OPUS`) are dropped without breaking playback, and trigger a real track failure for the failure assertions in both tests.
+
+5. **Coordination note.**
+   - Open draft PR [#54](https://github.com/moq-dev/obs/pull/54) (`quest/m1/obs-moq-video/source`) also touches `flake.nix`, `plugin/CMakeLists.txt`, `plugin/justfile`, and `plugin/test/moq-source-test.cpp` (non-blocking; rebase/merge cleanly if it lands first).
+
+Public API: none. Wire: none.
+
+## Closes
+
+- [#91](https://github.com/moq-dev/obs/issues/91)
+
+## Related
+
+- [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - must preserve the `MOQ_LOCAL` local override when migrating to `cpp-v*` release archives
+- [Back an internal OBS video encoder with moq-video](/quest/m1/obs-moq-video/adapter.md) - will bump the pin further once `moq-dev/moq#11391` ships

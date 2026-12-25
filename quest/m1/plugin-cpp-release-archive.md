@@ -7,7 +7,7 @@
 ## Plan
 
 - Once `moq-dev/moq` publishes `cpp-v*` (`moq-cpp`) archives for all four targets, pin the `moq-cpp` release version and SHA-256 hashes in `moq-dev/obs`.
-- Drop the `moq` git source flake input and `uniffi-bindgen-cpp` render step from `flake.nix` and `plugin/sh/moq.sh`, consuming the published `moq-cpp` archive directly, and restore the `KBR` congestion control option in `plugin/src/moq-settings.cpp` once `moq-cpp` includes `CongestionControl::kbr()`.
+- Drop the `moq` git source flake input and the default-path `uniffi-bindgen-cpp` render step from `flake.nix` and `plugin/sh/moq.sh`, consuming the published `moq-cpp` archive by default, while keeping `uniffi-bindgen-cpp` available so the `MOQ_LOCAL` local-checkout override continues to work for local `moq` development. Restore the `KBR` congestion control option in `plugin/src/moq-settings.cpp` once `moq-cpp` includes `CongestionControl::kbr()`.
 - Add `.github/workflows/release.yml` (triggered on `v*` tags and `workflow_dispatch` dry-runs, never on `pull_request`) to build and attach signed/checksummed `obs-moq` archives for macOS and Windows, plus `moq-ingest` release binaries (`@moq/obs` npm publishing is decoupled into its own `release-js.yml` workflow).
 - Verify release dry-runs on macOS, Windows, and Linux and update `plugin/README.md` with install links.
 
@@ -19,4 +19,5 @@ Public API: none. Wire: none.
 
 ## Related
 
+- [Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3](/quest/m0/plugin-ffi-local-and-pin.md) - establishes the `MOQ_LOCAL` local-override and `MOQ_FFI_DIR` cache-clearing contract that this archive migration must preserve
 - [Ship a prebuilt Linux obs-moq bundle](/quest/m1/obs-moq-video/linux-bundle.md) - adds the Linux tarball once FFmpeg linkage is removed
