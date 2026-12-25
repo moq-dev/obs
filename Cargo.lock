@@ -1478,6 +1478,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-rtmp"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "872ab362a1eb2e218d244789c0e5dbd1d82674bdb98b0d3e7ebc0e9a3a5dbd85"
+dependencies = [
+ "byteorder",
+ "bytes",
+ "rand",
+ "rind",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kongest"
 version = "0.1.0"
 source = "git+https://github.com/moq-dev/moq?rev=31f8d02d86784d4bdad45eb88f029e9b3b1ab83d#31f8d02d86784d4bdad45eb88f029e9b3b1ab83d"
@@ -1699,7 +1712,7 @@ dependencies = [
  "bytes",
  "clap",
  "hang",
- "kodecs-rtmp",
+ "kodecs-rtmp 0.4.0",
  "moq-net",
  "moq-rtmp",
  "moq-tokio",
@@ -1806,7 +1819,7 @@ dependencies = [
  "futures",
  "hang",
  "kio",
- "kodecs-rtmp",
+ "kodecs-rtmp 0.2.3",
  "moq-mux",
  "moq-net",
  "rand",
@@ -3053,9 +3066,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",
@@ -3216,9 +3229,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "log",
  "pin-project-lite",
@@ -3280,9 +3293,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",
