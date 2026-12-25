@@ -25,6 +25,7 @@ Steps:
    - Set a bounded `OriginConfig::cache_capacity_bytes` (64 MiB default) when creating `next_origin` in `MoQOutput::Start()` so multi-track simulcast outages cannot grow RAM unboundedly over the 30 s default cache expiry.
    - Call `obs_output_set_last_error()` on every `Start()` failure path (`!obs_output_can_begin_data_capture`, `!obs_output_initialize_encoders`, `!found_encoder`, `!next_route`, `server.empty()`) so OBS and the dock surface exact errors such as invalid broadcast paths.
    - Rate-limit repeated `write_frame` error logs per track (log the first error immediately, then summarize periodically instead of flooding OBS logs at frame rate).
+   - Fail loud when `VideoInit` fails for the primary/only video encoder or `AudioInit` fails (unsupported codec or `MediaTrackProducer::{video,audio}` error): record an actionable message via `obs_output_set_last_error()` and dispatch output stop (`OBS_OUTPUT_ENCODE_ERROR` / `OBS_OUTPUT_ERROR`) onto `worker` (off the encoder thread, avoiding lock inversions) instead of storing a null `Track{}` and leaving OBS reporting a healthy live stream sending black video or silence.
    - Log rung disable/enable transitions in `Retarget()`, and ensure a higher simulcast rung is not permanently starved if a lower encoder initializes without `extra_data` (allow opening once the lower encoder has emitted its first packet or is already registered in `video_tracks`).
 
 3. **Harden `PacketTimestamp` (`plugin/src/moq-output.cpp`).**
@@ -37,7 +38,7 @@ Steps:
    - In `js/src/obs.ts` `Obs.configure()` (`destination.kind === "moq"` with `destination.token`): apply the same secure-scheme and no-`jwt` check already enforced in `addSource()`.
 
 5. **Validation.**
-   - Extend `plugin/test/moq-output-test.cpp` to assert `get_dropped_frames` (stays comparable to video frame totals when upper simulcast rungs disable or audio writes fail), `get_congestion`, `total_bytes_sent` staying flat while offline, `obs_output_set_last_error` on bad broadcast path / cleartext token / conflicting `?jwt=`, backward-DTS `discontinuity()`, and a B-frame sequence (`PTS 0, 3, 1, 2` with monotonic `DTS`) emitting zero spurious discontinuities.
+   - Extend `plugin/test/moq-output-test.cpp` to assert `get_dropped_frames` (stays comparable to video frame totals when upper simulcast rungs disable or audio writes fail), `get_congestion`, `total_bytes_sent` staying flat while offline, `obs_output_set_last_error` on bad broadcast path / cleartext token / conflicting `?jwt=` / unsupported codec init failure (signalling stop instead of staying live), backward-DTS `discontinuity()`, and a B-frame sequence (`PTS 0, 3, 1, 2` with monotonic `DTS`) emitting zero spurious discontinuities.
    - Extend `js/src/obs.test.ts` to assert `configure()` rejects cleartext URLs and `?jwt=` when `destination.token` is set.
    - Run `just ci` and `just plugin test` (ThreadSanitizer).
 
