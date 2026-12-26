@@ -31,7 +31,7 @@ uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
 hang = { git = "https://github.com/moq-dev/moq", rev = "31f8d02d86784d4bdad45eb88f029e9b3b1ab83d", features = ["async"] }
-kodecs-rtmp = "0.4.0"
+kodecs-rtmp = "0.2.3"
 serde_json = "1"
 tokio = { version = "1", features = ["test-util"] }
 

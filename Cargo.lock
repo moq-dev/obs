@@ -1478,19 +1478,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kodecs-rtmp"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "872ab362a1eb2e218d244789c0e5dbd1d82674bdb98b0d3e7ebc0e9a3a5dbd85"
-dependencies = [
- "byteorder",
- "bytes",
- "rand",
- "rind",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "kongest"
 version = "0.1.0"
 source = "git+https://github.com/moq-dev/moq?rev=31f8d02d86784d4bdad45eb88f029e9b3b1ab83d#31f8d02d86784d4bdad45eb88f029e9b3b1ab83d"
@@ -1712,7 +1699,7 @@ dependencies = [
  "bytes",
  "clap",
  "hang",
- "kodecs-rtmp 0.4.0",
+ "kodecs-rtmp",
  "moq-net",
  "moq-rtmp",
  "moq-tokio",
@@ -1819,7 +1806,7 @@ dependencies = [
  "futures",
  "hang",
  "kio",
- "kodecs-rtmp 0.2.3",
+ "kodecs-rtmp",
  "moq-mux",
  "moq-net",
  "rand",
