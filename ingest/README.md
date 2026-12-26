@@ -90,12 +90,15 @@ TARGET=x86_64-unknown-linux-gnu
 BASE=https://github.com/moq-dev/obs/releases/download/ingest-v${VERSION}
 curl -fLO "$BASE/moq-ingest-${VERSION}-${TARGET}.tar.gz"
 curl -fLO "$BASE/SHA256SUMS"
-grep "moq-ingest-${VERSION}-${TARGET}.tar.gz$" SHA256SUMS | sha256sum -c -
-sudo install -Dm755 "moq-ingest-${VERSION}-${TARGET}.tar.gz" /tmp/moq-ingest.archive
+if [[ "$TARGET" == *apple* ]]; then
+  grep "moq-ingest-${VERSION}-${TARGET}.tar.gz$" SHA256SUMS | shasum -a 256 -c -
+else
+  grep "moq-ingest-${VERSION}-${TARGET}.tar.gz$" SHA256SUMS | sha256sum -c -
+fi
 mkdir -p /tmp/moq-ingest
-tar -xzf /tmp/moq-ingest.archive -C /tmp/moq-ingest
-sudo install -Dm755 /tmp/moq-ingest/moq-ingest /usr/local/bin/moq-ingest
-rm -rf /tmp/moq-ingest /tmp/moq-ingest.archive
+tar -xzf "moq-ingest-${VERSION}-${TARGET}.tar.gz" -C /tmp/moq-ingest
+sudo install -m 755 /tmp/moq-ingest/moq-ingest /usr/local/bin/moq-ingest
+rm -rf /tmp/moq-ingest
 ```
 
 The archive contains one executable at its root. Keep `config.toml` outside the
