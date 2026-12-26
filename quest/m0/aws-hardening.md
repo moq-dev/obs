@@ -14,6 +14,8 @@ Ported from `moq-dev/moq-ingest#1` (`feat/aws-hardening`).
 - Set `deregistration_delay.connection_termination.enabled = "false"` and document the scale-out-then-Standby rollout in `ingest/README.md`.
 - Validate with `cfn-lint`, rendered UserData checks (`bash -n`, `shellcheck`), and a live AWS stack deployment test.
 
+Decided 2026-12-26 (maintainer, /quest-run): ✅ run the live test in the staging AWS account (rejected: a separate account; skipping; dropping the quest). Not started: the console sign-in needs the maintainer.
+
 Public API: none. Wire: none.
 
 Parked: parked/m0/aws-hardening @ e0ce8018b12416af3f72c87f78c35d7021058632 (https://github.com/moq-dev/obs/pull/53)
