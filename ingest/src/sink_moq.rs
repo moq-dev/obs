@@ -9,11 +9,11 @@
 use std::sync::Arc;
 use tokio::sync::{RwLock, mpsc, watch};
 
-use crate::cache::HeaderCache;
 use crate::config::FailoverConfig;
 use crate::metrics::Metrics;
 use crate::sink::{Dialer, Events, Worker};
 use crate::sink::{HealthUpdate, SinkInput, TargetStatus};
+use moq_rtmp::HeaderCache;
 
 /// Spawned isolated worker that converts RTMP -> MoQ locally and publishes over QUIC.
 #[allow(

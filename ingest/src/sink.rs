@@ -4,11 +4,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
-use moq_rtmp::{Client, Connect, Forward, Import, Importer, Message, MessageKind};
+use moq_rtmp::{Client, Connect, Forward, HeaderCache, Import, Importer, Message, MessageKind};
 use tokio::sync::{RwLock, mpsc, watch};
 use tokio::time::timeout;
 
-use crate::cache::{HeaderCache, is_sequence_header, is_video_keyframe};
 use crate::config::FailoverConfig;
 use crate::metrics::Metrics;
 use crate::target::{Backoff, Destination, TargetSpec, TargetState};
@@ -307,11 +306,9 @@ impl Worker {
 			if needs_prime {
 				let cache = self.headers.read().await;
 				let ready = if video_seen {
-					// Legacy FLV codecs 1..=6 have no sequence header.
-					is_video_keyframe(&msg)
-						&& (cache.has_video_header() || matches!(msg.data.first(), Some(0x11..=0x16)))
+					msg.is_video_keyframe() && cache.has_video_header()
 				} else {
-					msg.kind == MessageKind::Audio && !is_sequence_header(&msg)
+					msg.kind == MessageKind::Audio && !msg.is_sequence_header()
 				};
 				if !ready {
 					continue;
