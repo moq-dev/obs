@@ -31,16 +31,20 @@ jobs:
           # Full history so a tag publish can prove its commit is on main.
           fetch-depth: 0
           persist-credentials: false
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          extra_nix_config: |
-            accept-flake-config = true
-            max-jobs = auto
+          bun-version-file: package.json
+          no-cache: true
+      # The runner's Node 24.22.3 includes npm 11.19.1. Trusted publishing needs >= 11.5.1.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "^24.22.3"
+          package-manager-cache: false
       - name: Install dependencies
-        run: nix develop --command bun install --frozen-lockfile
+        run: bun install --frozen-lockfile
       - name: Dry run
         if: github.event_name != 'push'
-        run: nix develop --command js/release.sh dry-run
+        run: js/release.sh dry-run
       - name: Require the tag on main
         if: github.event_name == 'push'
         run: |
@@ -50,4 +54,4 @@ jobs:
         if: github.event_name == 'push'
         env:
           TAG: ${{ github.ref_name }}
-        run: nix develop --command js/release.sh publish "$TAG"
+        run: js/release.sh publish "$TAG"

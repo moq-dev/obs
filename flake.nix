@@ -158,6 +158,20 @@
             hardeningDisable = [ "fortify" ];
           };
 
+          devShells = {
+            js-pack = pkgs.mkShell {
+              inputsFrom = [ self.devShells.${system}.js ];
+              packages = [ pkgs.nodejs ];
+            };
+            format = pkgs.mkShell {
+              inputsFrom = with self.devShells.${system}; [
+                lint
+                js
+                rust
+              ];
+            };
+          };
+
           legacyPackages = {
             # `nix develop .#demo`: default shell plus the MoQ relay, CLI, and MediaMTX for ingest/demo.
             demo = self.devShells.${system}.default.overrideAttrs (old: {

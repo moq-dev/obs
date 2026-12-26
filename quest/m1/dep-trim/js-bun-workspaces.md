@@ -20,7 +20,3 @@ Non-goals: adding `browser-source/` to root `package.json` `workspaces` (`AGENTS
   - Run `just ci` (`ts-biome`, `ts-tsc`, `ts-test`, `ts-pack`, `browser-source`, `actionlint`).
 
 Public API: widens `@moq/obs` dependency ranges `@moq/clock` and `@moq/signals` from `^0.22.0` to `^0.22.1`. Wire: none.
-
-## Related
-
-- [Diff-scope queue builds, cache task/Nix shells, and drop Nix from release-js](/quest/m0/ci-speed/queue-and-nix-cache.md) - also edits root `package.json` (`packageManager`)

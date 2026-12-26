@@ -1,6 +1,7 @@
 {
 	"name": "moq-obs",
 	"private": true,
+	"packageManager": "bun@1.4.4",
 	"type": "module",
 	"workspaces": [
 		"js",

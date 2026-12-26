@@ -18,12 +18,25 @@ jobs:
     runs-on: [self-hosted, Linux, X64, public]
     timeout-minutes: 30
     env:
-      CARGO_INCREMENTAL: 0
+      MBX_SHARED_INCREMENTAL: "false"
     steps:
       # Actions expressions ignore case. Git ref names are case-sensitive.
       - run: test "$GITHUB_REF" = refs/heads/quest-queue/main/candidate
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+          clean: false
+      - name: Clean the checkout
+        run: |
+          # Keep Cargo and Bun caches, but discard stale builds and partial rustdoc output.
+          git clean -ffdx -e /target -e node_modules -e /browser-source/node_modules
+          rm -rf target/doc
+      - name: Resolve base
+        run: |
+          git rev-parse --quiet --verify refs/remotes/origin/main >/dev/null || git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          base=$(git merge-base refs/remotes/origin/main HEAD)
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid base commit: $base" >&2; exit 1; }
+          printf 'BASE=%s\n' "$base" >> "$GITHUB_ENV"
       - run: mbx setup --yes
-      - run: nix develop --command just ci --all
+      - run: exec quest test --tier gate --base "$BASE" --fail-fast

@@ -62,6 +62,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Diff-scope queue builds, cache task/Nix shells, and drop Nix from release-js](/quest/m0/ci-speed/queue-and-nix-cache.md) - publishes per-language dev shells and enables remote task-cache reads
 - [Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3](/quest/m0/plugin-ffi-local-and-pin.md) - also edits `flake.nix` and `plugin/sh/moq.sh` (bumping `moq-ffi` past `0.22.3`)
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - will swap `moq-cpp-prefix` from rendering `moq` source to unpacking published `cpp-v*` archives while keeping prebuilt `moq.o` and `MOQ_LOCAL` fallback

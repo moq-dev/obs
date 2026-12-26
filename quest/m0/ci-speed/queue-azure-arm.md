@@ -17,7 +17,3 @@ Steps:
 - Coverage note: after cutover, `Queue / Check` runs on `aarch64-linux`, while `nix-cache.yml` (`ubuntu-latest`) continues realizing `x86_64-linux` closures (including `moq-cpp-prefix` and `moq-cpp-unit-obj`) and upcoming `release.yml` dry-runs ([Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md)) will cover `x86_64-linux` end-to-end builds.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Diff-scope queue builds, cache task/Nix shells, and drop Nix from release-js](/quest/m0/ci-speed/queue-and-nix-cache.md) - adds `ubuntu-24.04-arm` to `nix-cache.yml` so `aarch64-linux` closures are cached on `nix.kixel.quest` before cutover

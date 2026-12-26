@@ -1,10 +1,15 @@
 [repo]
-cache = ["devShells.default"]
+cache = ["devShells.default", "devShells.lint", "devShells.format", "devShells.rust", "devShells.js", "devShells.js-pack"]
+task_cache = "public"
+# Share task keys across hosts. Bun tests explicitly enable CI safeguards below.
+ci = false
 shell = ["rust-toolchain.toml"]
 
 # Read-only formatter checks so concurrent gate tasks never read mutated files.
 [tests.format]
 tier = "gate"
+phase = "fast"
+dev_shell = "format"
 run = """
 listed() {
 	git ls-files -z --cached --others --exclude-standard -- "$@" | while IFS= read -r -d '' file; do
@@ -20,10 +25,14 @@ biome format .
 
 [tests.quest-check]
 tier = "gate"
+phase = "fast"
+dev_shell = "lint"
 run = "quest check"
 
 [tests.actionlint]
 tier = "gate"
+phase = "fast"
+dev_shell = "lint"
 paths = [".github/"]
 run = """
 actionlint
@@ -32,18 +41,22 @@ zizmor --offline .github
 
 [tests.rust-clippy]
 tier = "gate"
+dev_shell = "rust"
 workspace = "cargo"
 caches = ["mbx"]
 run = "cargo clippy --locked --all-targets $QUEST_CARGO_PACKAGES -- -D warnings"
 
 [tests.rust-test]
 tier = "gate"
+dev_shell = "rust"
 workspace = "cargo"
 caches = ["mbx"]
 run = "cargo nextest run --locked --no-tests=pass $QUEST_CARGO_PACKAGES"
 
 [tests.rust-lint]
 tier = "gate"
+phase = "fast"
+dev_shell = "rust"
 paths = ["Cargo.toml", "Cargo.lock", "ingest/Cargo.toml", "deny.toml", "ingest/**/*.rs"]
 run = """
 cargo shear --deny-warnings
@@ -53,15 +66,20 @@ cargo deny --locked --offline check licenses bans sources
 
 [tests.ts-biome]
 tier = "gate"
+phase = "fast"
+dev_shell = "js"
 paths = ["ingest/demo/", "js/**/*.ts", "js/**/*.json", "browser-source/", "package.json", "biome.jsonc", ".quest/biome-base.jsonc"]
 run = "biome check --error-on-warnings ."
 
 [setup.bun-install]
+dev_shell = "js"
 inputs = ["package.json", "js/package.json", "ingest/demo/package.json", "bun.lock"]
 run = "bun install --frozen-lockfile"
 
 [tests.ts-tsc]
 tier = "gate"
+phase = "fast"
+dev_shell = "js"
 paths = [
     "ingest/demo/",
     "js/**/*.ts",
@@ -85,40 +103,48 @@ run = "plugin/sh/moq.sh >/dev/null"
 
 [tests.ts-test]
 tier = "gate"
+phase = "fast"
+dev_shell = "js"
 paths = ["js/**/*.ts", "package.json", "js/package.json", "bun.lock"]
 after = ["bun-install"]
-run = "bun run --cwd js test"
+run = "CI=true bun run --cwd js test"
 
 [tests.browser-source]
 tier = "gate"
+dev_shell = "js"
 paths = ["browser-source/", "tsconfig.json", ".quest/tsconfig.json"]
 run = """
 cd browser-source
 bun install --frozen-lockfile
 bun run check
-bun run test
+CI=true bun run test
 bun run build
 """
 
 [tests.plugin-check]
 tier = "gate"
+phase = "fast"
+exclude = ["plugin/**/*.md"]
 paths = ["plugin/", "flake.nix", "js/src/obs.ts"]
 run = "plugin/sh/check.sh"
 
 [tests.plugin-compile]
 tier = "gate"
+exclude = ["plugin/**/*.md"]
 paths = ["plugin/", "flake.nix", "flake.lock"]
 after = ["moq-cpp"]
 run = "plugin/sh/compile.sh"
 
 [tests.plugin-unit]
 tier = "gate"
+exclude = ["plugin/**/*.md"]
 paths = ["plugin/", "flake.nix", "flake.lock"]
 after = ["moq-cpp"]
 run = "plugin/sh/unit.sh plain"
 
 [tests.ts-pack]
 tier = "gate"
-paths = ["js/", "package.json", "bun.lock", "tsconfig.json", ".quest/tsconfig.json", "flake.nix"]
+dev_shell = "js-pack"
+paths = ["js/", "package.json", "bun.lock", "tsconfig.json", ".quest/tsconfig.json", "LICENSE-MIT", "LICENSE-APACHE"]
 after = ["bun-install"]
 run = "js/release.sh dry-run"
