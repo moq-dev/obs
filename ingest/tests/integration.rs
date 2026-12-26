@@ -7,8 +7,10 @@ use axum::routing::post;
 use axum::{Json, Router as AxumRouter};
 use bytes::Bytes;
 use kodecs_rtmp::amf0::Amf0Value;
-use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use kodecs_rtmp::sessions::{ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
+use kodecs_rtmp::handshake::{Handshake, HandshakeInProgress, HandshakeStep, PeerType};
+use kodecs_rtmp::sessions::{
+	ClientSession, ClientSessionAny, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode,
+};
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_rtmp::{Message, MessageKind, Request, Server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -73,15 +75,16 @@ fn on_caption_bytes() -> Bytes {
 /// triggering mid-stream failover or break-glass.
 struct TestEncoder {
 	stream: TcpStream,
-	session: ClientSession,
+	session: ClientSessionAny,
 	start: tokio::time::Instant,
 }
 
 impl TestEncoder {
 	async fn connect_and_publish(addr: SocketAddr, app: &str, stream_key: &str) -> anyhow::Result<Self> {
 		let mut stream = TcpStream::connect(addr).await?;
-		let mut handshake = Handshake::new(PeerType::Client);
-		stream.write_all(&handshake.generate_outbound_p0_and_p1()).await?;
+		let (handshake, outbound) = Handshake::new(PeerType::Client).generate_outbound_p0_and_p1();
+		stream.write_all(&outbound).await?;
+		let mut handshake = HandshakeInProgress::WaitingForP0(handshake);
 
 		let mut buf = [0u8; 4096];
 		let remaining = loop {
@@ -91,12 +94,16 @@ impl TestEncoder {
 				.process_bytes(&buf[..n])
 				.map_err(|e| anyhow::anyhow!("{e:?}"))?
 			{
-				HandshakeProcessResult::InProgress { response_bytes } => {
+				HandshakeStep::InProgress {
+					handshake: next,
+					response_bytes,
+				} => {
 					if !response_bytes.is_empty() {
 						stream.write_all(&response_bytes).await?;
 					}
+					handshake = next;
 				}
-				HandshakeProcessResult::Completed {
+				HandshakeStep::Completed {
 					response_bytes,
 					remaining_bytes,
 				} => {
@@ -109,20 +116,24 @@ impl TestEncoder {
 		};
 
 		let start = tokio::time::Instant::now();
-		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let mut session = ClientSessionAny::from(ClientSession::new(ClientSessionConfig::new()));
 		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
 		if !remaining.is_empty() {
-			work.extend(
-				session
-					.handle_input(&remaining, start.elapsed())
-					.map_err(|e| anyhow::anyhow!("{e:?}"))?,
-			);
+			let (next, results) = session
+				.handle_input(&remaining, start.elapsed())
+				.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+			session = next;
+			work.extend(results);
 		}
+		let ClientSessionAny::Disconnected(mut disconnected) = session else {
+			anyhow::bail!("session left Disconnected during handshake");
+		};
 		work.push_back(
-			session
+			disconnected
 				.request_connection(app.to_string(), start.elapsed())
 				.map_err(|e| anyhow::anyhow!("{e:?}"))?,
 		);
+		session = ClientSessionAny::Disconnected(disconnected);
 
 		let mut connected = false;
 		let mut published = false;
@@ -135,11 +146,15 @@ impl TestEncoder {
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
 						if !connected {
 							connected = true;
+							let ClientSessionAny::Connected(mut connected_session) = session else {
+								anyhow::bail!("connection accepted outside Connected state");
+							};
 							work.push_back(
-								session
+								connected_session
 									.request_publishing(stream_key.to_string(), PublishMode::Live, start.elapsed())
 									.map_err(|e| anyhow::anyhow!("{e:?}"))?,
 							);
+							session = ClientSessionAny::Connected(connected_session);
 						}
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestAccepted) => {
@@ -165,11 +180,11 @@ impl TestEncoder {
 			}
 			let n = stream.read(&mut buf).await?;
 			anyhow::ensure!(n > 0, "server closed before publish accepted");
-			work.extend(
-				session
-					.handle_input(&buf[..n], start.elapsed())
-					.map_err(|e| anyhow::anyhow!("{e:?}"))?,
-			);
+			let (next, results) = session
+				.handle_input(&buf[..n], start.elapsed())
+				.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+			session = next;
+			work.extend(results);
 		}
 
 		Ok(Self { stream, session, start })
@@ -177,11 +192,14 @@ impl TestEncoder {
 
 	async fn send(&mut self, msg: &Message) -> anyhow::Result<()> {
 		let ts = RtmpTimestamp::new(msg.timestamp);
-		let res = match msg.kind {
-			MessageKind::Audio => self.session.publish_audio_data(msg.data.clone(), ts, false),
-			MessageKind::Video => self.session.publish_video_data(msg.data.clone(), ts, false),
-			MessageKind::Data => self.session.publish_data(msg.data.clone(), ts),
-			_ => unreachable!(),
+		let res = match &mut self.session {
+			ClientSessionAny::Publishing(session) => match msg.kind {
+				MessageKind::Audio => session.publish_audio_data(msg.data.clone(), ts, false),
+				MessageKind::Video => session.publish_video_data(msg.data.clone(), ts, false),
+				MessageKind::Data => session.publish_data(msg.data.clone(), ts),
+				_ => unreachable!(),
+			},
+			_ => anyhow::bail!("cannot send media before publishing is accepted"),
 		}
 		.map_err(|e| anyhow::anyhow!("{e:?}"))?;
 		if let ClientSessionResult::OutboundResponse(pkt) = res {
@@ -191,15 +209,14 @@ impl TestEncoder {
 	}
 
 	async fn unpublish(mut self) -> anyhow::Result<()> {
-		let results = self
-			.session
-			.stop_publishing(self.start.elapsed())
-			.map_err(|e| anyhow::anyhow!("{e:?}"))?;
-		for res in results {
-			if let ClientSessionResult::OutboundResponse(pkt) = res {
-				self.stream.write_all(&pkt.bytes).await?;
-			}
+		let (connected, packet) = match self.session {
+			ClientSessionAny::PublishRequested(session) => session.stop_publishing(self.start.elapsed()),
+			ClientSessionAny::Publishing(session) => session.stop_publishing(self.start.elapsed()),
+			_ => anyhow::bail!("cannot unpublish before publishing is accepted"),
 		}
+		.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+		self.session = ClientSessionAny::Connected(connected);
+		self.stream.write_all(&packet.bytes).await?;
 		self.stream.shutdown().await?;
 		Ok(())
 	}
