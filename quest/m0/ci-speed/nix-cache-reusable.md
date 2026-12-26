@@ -32,11 +32,6 @@ Coordination (non-blocking):
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- kixel-ai/dotfiles: deploy the `packages/cache` Worker from `kixel-ai/quest` `main` with [kixel-ai/quest#2582](https://github.com/kixel-ai/quest/pull/2582) (tracked in [kixel-ai/dotfiles#1580](https://github.com/kixel-ai/dotfiles/issues/1580)) so `nix.kixel.quest` accepts `nix-cache-publish.yml`'s `job_workflow_ref` instead of returning HTTP 403. Check with `gh api repos/kixel-ai/dotfiles/issues/1580 --jq .state`.
-- kixel-ai/quest: publish a release tag containing [kixel-ai/quest#2582](https://github.com/kixel-ai/quest/pull/2582) (newer than `v0.39.33`) so `.github/workflows/nix-cache.yml` can pin a release tag's full commit SHA. Check with `gh api repos/kixel-ai/quest/releases/latest --jq '{tag_name, target_commitish}'`.
-
 ## Closes
 
 - [#112](https://github.com/moq-dev/obs/issues/112)
