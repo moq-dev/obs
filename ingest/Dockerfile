@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Multi-stage Dockerfile for moq-ingest (supports linux/amd64 and linux/arm64).
 # Build from the repository root: `docker build -f ingest/Dockerfile .`
 FROM rust:1.98.1-bookworm AS builder
@@ -6,7 +7,15 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY ingest ./ingest
 
-RUN cargo build --release --locked -p moq-ingest
+# Copied sources can predate cached artifacts. Rebuild only the local package
+# and keep the target cache locked until its binary is copied out.
+RUN --mount=type=cache,target=/usr/local/cargo/registry/cache \
+	--mount=type=cache,target=/usr/local/cargo/registry/index \
+	--mount=type=cache,target=/usr/local/cargo/git/db \
+	--mount=type=cache,target=/src/target,id=moq-ingest-target,sharing=locked \
+	cargo clean --release --locked -p moq-ingest \
+	&& cargo build --release --locked -p moq-ingest \
+	&& cp /src/target/release/moq-ingest /usr/local/bin/moq-ingest
 
 FROM debian:bookworm-slim AS runtime
 
@@ -15,7 +24,7 @@ RUN apt-get update \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& useradd --system --no-create-home --uid 10001 moq
 
-COPY --from=builder /src/target/release/moq-ingest /usr/local/bin/moq-ingest
+COPY --from=builder /usr/local/bin/moq-ingest /usr/local/bin/moq-ingest
 
 USER moq
 EXPOSE 1935/tcp 8080/tcp

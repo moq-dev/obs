@@ -14,7 +14,7 @@
 			"baseUrl": "https://github.com/obsproject/obs-deps/releases/download",
 			"label": "Pre-Built obs-deps",
 			"hashes": {
-				"macos": "4ecb4c598dfa853168df6c2a0c4e0ffec8495a81fbd1ba051ef88ecd5e0f7e53",
+				"macos": "52805d9ccb2417aee124551a36d988d96129afafb6114a2e0512e6d0af546020",
 				"windows-x64": "6f90e9598fa10cff5ad23cdcfae49b87868c07bf896b02cd464582b4ce2f2ba9"
 			}
 		},
@@ -23,7 +23,7 @@
 			"baseUrl": "https://github.com/obsproject/obs-deps/releases/download",
 			"label": "Pre-Built Qt6",
 			"hashes": {
-				"macos": "d4b8058612a7067e44b2205fe7925ee24e9ec6b15ac8c29d3e6230c70030b102",
+				"macos": "184538177d854664c56e8524e1afb2b6156083579426f3193e90c6cf4d514583",
 				"windows-x64": "7c7f985711d80467bdc1795b6592275a27d5b0e5a2c7a61db1f2c1d08d6a5579"
 			},
 			"debugSymbols": {

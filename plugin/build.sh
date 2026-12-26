@@ -134,7 +134,7 @@ if [[ -n "$MOQ_RELEASE" ]]; then
     CONFIGURE_ARGS+=(-DMOQ_LOCAL= "-DMOQ_VERSION=$MOQ_RELEASE" "-DMOQ_TARGET=$TARGET")
 fi
 cmake --preset "$PRESET" ${CONFIGURE_ARGS[@]+"${CONFIGURE_ARGS[@]}"}
-cmake --build --preset "$PRESET"
+cmake --build --preset "$PRESET" --parallel
 
 NAME="obs-moq-${VERSION}-${TARGET}"
 STAGE="$OUTPUT_DIR/$NAME"
