@@ -17,6 +17,7 @@ use anyhow::Context;
 use moq_rtmp::{Request, Server, Tls};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::admin::AdminState;
 use crate::config::Config;
@@ -65,6 +66,13 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 		.init(Default::default())
 		.context("failed to initialize MoQ QUIC client")?;
 
+	let capacity = config.moq.cache_capacity_bytes;
+	let origin_pool = moq_net::cache::Pool::new(
+		moq_net::cache::Config::default()
+			.with_expiry(moq_net::cache::DEFAULT_EXPIRY)
+			.with_capacity((capacity != 0).then_some(capacity)),
+	);
+
 	let mut rtmp_server = Server::bind(config.rtmp.bind)
 		.await
 		.with_context(|| format!("failed to bind RTMP listener on {}", config.rtmp.bind))?;
@@ -83,14 +91,23 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 	}
 	let rtmp_addr = rtmp_server.local_addr()?;
 
-	let router = Router::new(config.routes.clone(), config.webhook.clone(), http);
 	let registry = StreamRegistry::new(config.rtmp.max_streams);
 	let metrics = Arc::new(Metrics::default());
+	let router = Router::configured(
+		config.routes,
+		config.webhook,
+		http,
+		config.rtmp.max_streams,
+		metrics.clone(),
+	);
 
 	let admin_listener = TcpListener::bind(config.admin.bind)
 		.await
 		.with_context(|| format!("failed to bind admin listener on {}", config.admin.bind))?;
 	let admin_addr = admin_listener.local_addr()?;
+	if !admin_addr.ip().is_loopback() && config.admin.token.is_none() {
+		tracing::warn!(%admin_addr, "admin API exposed outside loopback without a bearer token");
+	}
 	let admin_app = admin::router(AdminState {
 		router: router.clone(),
 		registry: registry.clone(),
@@ -98,6 +115,7 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 		token: config.admin.token.clone(),
 	});
 
+	let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 	let runtime = Runtime {
 		router: router.clone(),
 		registry: registry.clone(),
@@ -105,15 +123,16 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 		rtmp_tls,
 		failover: config.failover.clone(),
 		metrics: metrics.clone(),
+		shutdown_rx: shutdown_rx.clone(),
+		origin_pool,
 	};
-
-	let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 	let mut admin_shutdown = shutdown_rx.clone();
 
 	tracing::info!(%rtmp_addr, %admin_addr, "moq-ingest listening");
 
 	let join = tokio::spawn(async move {
-		let admin_task = tokio::spawn(async move {
+		let mut sessions = JoinSet::new();
+		sessions.spawn(async move {
 			let _ = axum::serve(admin_listener, admin_app)
 				.with_graceful_shutdown(async move {
 					let _ = admin_shutdown.changed().await;
@@ -123,18 +142,24 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 
 		loop {
 			tokio::select! {
+				biased;
 				_ = shutdown_rx.changed() => {
 					tracing::info!("shutting down moq-ingest");
 					break;
+				}
+				Some(result) = sessions.join_next(), if !sessions.is_empty() => {
+					if let Err(err) = result {
+						tracing::error!(%err, "server task failed");
+					}
 				}
 				request = rtmp_server.accept() => {
 					let rt = runtime.clone();
 					match request {
 						Request::Publish(publish) => {
-							tokio::spawn(handle_publish(publish, rt));
+							sessions.spawn(handle_publish(publish, rt));
 						}
 						Request::Play(play) => {
-							tokio::spawn(async move {
+							sessions.spawn(async move {
 								let _ = play.reject("moq-ingest accepts publishes only").await;
 							});
 						}
@@ -144,7 +169,29 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 			}
 		}
 
-		let _ = admin_task.await;
+		drop(rtmp_server);
+		// Docker defaults to ten seconds on Linux. Budget one default dial
+		// timeout (5s) for sessions and one webhook timeout (3s) for delivery,
+		// leaving the last two seconds for QUIC teardown and process exit.
+		let drain = async {
+			while let Some(result) = sessions.join_next().await {
+				if let Err(err) = result {
+					tracing::error!(%err, "server task failed during shutdown");
+				}
+			}
+		};
+		let session_limit = crate::config::FailoverConfig::default().dial_timeout();
+		if tokio::time::timeout(session_limit, drain).await.is_err() {
+			tracing::warn!("session drain deadline reached, cancelling remaining work");
+			sessions.shutdown().await;
+		}
+		let webhook_limit = crate::config::WebhookConfig::default().timeout();
+		if tokio::time::timeout(webhook_limit, runtime.router.flush())
+			.await
+			.is_err()
+		{
+			tracing::warn!("webhook drain deadline reached");
+		}
 		moq_client.close().await;
 	});
 

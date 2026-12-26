@@ -340,6 +340,7 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 	cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
 	cfg.moq = MoqConfig {
 		tls_disable_verify: true,
+		..Default::default()
 	};
 	cfg.routes = vec![StaticRoute {
 		app: Some("live".into()),
@@ -443,6 +444,7 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 	cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
 	cfg.moq = MoqConfig {
 		tls_disable_verify: true,
+		..Default::default()
 	};
 	cfg.failover = FailoverConfig {
 		dial_timeout_ms: 250,
@@ -600,6 +602,7 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 	cfg.admin.token = Some("admin-secret".into());
 	cfg.moq = MoqConfig {
 		tls_disable_verify: true,
+		..Default::default()
 	};
 	cfg.webhook = WebhookConfig {
 		route_url: Some(Url::parse(&format!("http://{webhook_addr}/route")).unwrap()),
@@ -927,6 +930,7 @@ async fn invalid_destinations_fail_without_reconnecting() {
 	assert!(ingest.registry.update_targets(&id, vec![rtmp, moq]).await);
 	wait_targets(&ingest, |ts| ts.iter().filter(|t| t.last_error.is_some()).count() == 2).await;
 	for target in ingest.registry.list().await[0].targets.iter().filter(|t| t.id != "old") {
+		assert_eq!(target.state, moq_ingest::target::TargetState::Failed);
 		assert_eq!(target.reconnects, 0, "{}", target.kind);
 	}
 	enc.unpublish().await.unwrap();
@@ -946,6 +950,7 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 	cfg.rtmp.max_streams = 1;
 	cfg.moq = MoqConfig {
 		tls_disable_verify: true,
+		..Default::default()
 	};
 	cfg.routes = vec![StaticRoute {
 		app: None,
@@ -1082,4 +1087,281 @@ async fn insecure_moq_still_verifies_webhook_and_rtmps_certificates() {
 	.unwrap();
 	encoder.unwrap().unpublish().await.unwrap();
 	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn queue_gap_after_queued_keyframe_waits_for_another_keyframe() {
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let failover = FailoverConfig {
+		target_queue_capacity: 2,
+		..Default::default()
+	};
+	let (ingest, mut enc, _) = rtmp_stream(server.local_addr().unwrap(), failover).await;
+	timeout(IO_WAIT, async {
+		let Request::Publish(publish) = server.accept().await else {
+			panic!()
+		};
+		// Withhold the publish acknowledgement until the queue holds a whole
+		// prefix and the first delta has demonstrably overflowed it.
+		for (ts, data) in [avc_seq_header(), avc_keyframe(1), avc_interframe(2)]
+			.into_iter()
+			.enumerate()
+		{
+			enc.send(&Message::new(MessageKind::Video, data, ts as u32))
+				.await
+				.unwrap();
+		}
+		wait_targets(&ingest, |ts| ts[0].messages_dropped == 1).await;
+		let mut remote = publish.open().await.unwrap();
+		for expected in [avc_seq_header(), avc_keyframe(1)] {
+			assert_eq!(remote.next().await.unwrap().unwrap().data, expected);
+		}
+		enc.send(&Message::new(MessageKind::Video, avc_interframe(3), 3))
+			.await
+			.unwrap();
+		enc.send(&Message::new(MessageKind::Video, avc_keyframe(4), 4))
+			.await
+			.unwrap();
+		for data in [avc_seq_header(), avc_keyframe(4)] {
+			assert_eq!(
+				remote.next().await.unwrap(),
+				Some(Message::new(MessageKind::Video, data, 4))
+			);
+		}
+	})
+	.await
+	.unwrap();
+	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplicate_id_takes_the_only_slot_and_receives_break_glass() {
+	let mut upstream = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let addr = upstream.local_addr().unwrap();
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let mut config = Config::default();
+	config.admin.bind = "127.0.0.1:0".parse().unwrap();
+	config.rtmp.bind = config.admin.bind;
+	config.rtmp.max_streams = 1;
+	config.webhook.route_url = Some(format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap());
+	let app = AxumRouter::new().route(
+		"/",
+		post(move || async move {
+			Json(RouteDecision {
+				allow: true,
+				stream_id: Some("cam".into()),
+				reason: None,
+				targets: vec![replacement(addr, "key")],
+			})
+		}),
+	);
+	let webhook = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	let ingest = moq_ingest::start(config).await.unwrap();
+	timeout(IO_WAIT, async {
+		let _old = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "a")
+			.await
+			.unwrap();
+		let Request::Publish(first) = upstream.accept().await else {
+			panic!()
+		};
+		let mut first = first.open().await.unwrap();
+		wait_targets(&ingest, |targets| {
+			targets[0].state == moq_ingest::target::TargetState::Connected
+		})
+		.await;
+		let mut next = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "b")
+			.await
+			.unwrap();
+		tokio::select! {
+			biased;
+			end = first.next() => assert!(end.unwrap().is_none()),
+			_ = upstream.accept() => panic!("replacement dialed before teardown"),
+		}
+		let Request::Publish(second) = upstream.accept().await else {
+			panic!()
+		};
+		let mut second = second.open().await.unwrap();
+		let header = Message::new(MessageKind::Audio, aac_seq_header(), 0);
+		next.send(&header).await.unwrap();
+		assert_eq!(second.next().await.unwrap(), Some(header));
+		let http = reqwest::Client::new();
+		let streams: serde_json::Value = http
+			.get(format!("http://{}/v1/streams", ingest.admin_addr))
+			.send()
+			.await
+			.unwrap()
+			.json()
+			.await
+			.unwrap();
+		assert_eq!(streams["streams"].as_array().unwrap().len(), 1);
+		assert_eq!(
+			streams["streams"][0]["peer"],
+			next.stream.local_addr().unwrap().to_string()
+		);
+		let result: serde_json::Value = http
+			.post(format!("http://{}/v1/break-glass", ingest.admin_addr))
+			.json(&serde_json::json!({"disabled_groups":["rtmp"]}))
+			.send()
+			.await
+			.unwrap()
+			.json()
+			.await
+			.unwrap();
+		assert_eq!(result["streams_notified"], 1);
+		assert!(second.next().await.unwrap().is_none());
+	})
+	.await
+	.unwrap();
+	ingest.shutdown().await;
+	webhook.abort();
+}
+
+#[tokio::test]
+async fn explicit_publish_denial_stops_retries_and_promotes_standby() {
+	use moq_ingest::target::TargetState;
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let addr = server.local_addr().unwrap();
+	let failover = FailoverConfig {
+		failover_after_ms: 0,
+		..Default::default()
+	};
+	let (ingest, _enc, id) = rtmp_stream(addr, failover).await;
+	let Request::Publish(primary) = timeout(IO_WAIT, server.accept()).await.unwrap() else {
+		panic!()
+	};
+	let (backup, _) = spawn_rtmp_receiver().await;
+	let mut standby = replacement(backup, "backup");
+	standby.role = TargetRole::Standby;
+	let mut old = replacement(addr, "live?token=old");
+	old.id = "old".into();
+	old.destination = Destination::Rtmp {
+		url: format!("rtmp://{addr}/app/live?token=old").parse().unwrap(),
+		stream_key: None,
+	};
+	let targets = vec![old, standby];
+	assert!(ingest.registry.update_targets(&id, targets.clone()).await);
+	wait_targets(&ingest, |ts| ts.iter().any(|t| t.state == TargetState::Standby)).await;
+	primary.reject("unauthorized").await.unwrap();
+	wait_targets(&ingest, |ts| {
+		ts.iter()
+			.any(|t| t.id == "old" && t.state == TargetState::Failed && t.reconnects == 0)
+			&& ts.iter().any(|t| t.id == "new" && t.state == TargetState::Connected)
+	})
+	.await;
+	assert!(ingest.registry.list().await[0].failover_active);
+	// Reapplying after an operator restores access must redial the failed leg.
+	assert!(ingest.registry.update_targets(&id, targets).await);
+	let Request::Publish(restored) = timeout(IO_WAIT, server.accept()).await.unwrap() else {
+		panic!()
+	};
+	let _restored = restored.open().await.unwrap();
+	wait_targets(&ingest, |ts| {
+		ts.iter().any(|t| t.id == "old" && t.state == TargetState::Connected)
+	})
+	.await;
+	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_flushes_concurrent_stream_ends_and_counts_delivery_errors() {
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let mut cfg = Config::default();
+	cfg.rtmp.bind = "127.0.0.1:0".parse().unwrap();
+	cfg.admin.bind = cfg.rtmp.bind;
+	cfg.webhook.route_url = Some(format!("http://{addr}/route").parse().unwrap());
+	cfg.webhook.event_url = Some(format!("http://{addr}/events").parse().unwrap());
+	let (tx, mut rx) = mpsc::unbounded_channel();
+	let app = AxumRouter::new()
+		.route(
+			"/route",
+			post(|Json(req): Json<RouteRequest>| async move {
+				Json(RouteDecision {
+					allow: true,
+					stream_id: Some(req.app),
+					reason: None,
+					targets: vec![],
+				})
+			}),
+		)
+		.route(
+			"/events",
+			post(move |Json(event): Json<serde_json::Value>| {
+				let tx = tx.clone();
+				async move {
+					if event["event"] == "stream.ended" {
+						tx.send(event).unwrap();
+						return axum::http::StatusCode::OK;
+					}
+					axum::http::StatusCode::SERVICE_UNAVAILABLE
+				}
+			}),
+		);
+	let webhook = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	let ingest = moq_ingest::start(cfg).await.unwrap();
+	let metrics = ingest.metrics.clone();
+	let registry = ingest.registry.clone();
+	let (_a, _b) = tokio::try_join!(
+		TestEncoder::connect_and_publish(ingest.rtmp_addr, "a", "key"),
+		TestEncoder::connect_and_publish(ingest.rtmp_addr, "b", "key")
+	)
+	.unwrap();
+	timeout(IO_WAIT, ingest.shutdown()).await.unwrap();
+	assert_eq!(registry.active_count().await, 0);
+	let mut events = [rx.try_recv().unwrap(), rx.try_recv().unwrap()];
+	events.sort_by_key(|e| e["stream_id"].to_string());
+	for (event, id) in events.iter().zip(["a", "b"]) {
+		assert_eq!(event["stream_id"], id);
+		assert_eq!(event["detail"], "shutdown");
+	}
+	assert!(
+		metrics
+			.render_prometheus()
+			.contains("moq_ingest_webhook_errors_total 2\n")
+	);
+	webhook.abort();
+}
+
+#[test]
+fn check_config_exits_without_binding_and_checks_standby() {
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let addr = listener.local_addr().unwrap();
+	let path = std::env::temp_dir().join(format!("ingest-{}.toml", uuid::Uuid::now_v7()));
+	for (url, error) in [
+		("rtmp://localhost/app/{stream_key}", None),
+		("rtmp://localhost/app", Some("RTMP target URL must specify")),
+		("bad url", Some("relative URL")),
+	] {
+		std::fs::write(
+			&path,
+			format!(
+				r#"
+[rtmp]
+bind="{addr}"
+[[routes]]
+stream_key="*"
+[[routes.targets]]
+id="backup"
+kind="rtmp"
+role="standby"
+url="{url}"
+"#
+			),
+		)
+		.unwrap();
+		let result = std::process::Command::new(env!("CARGO_BIN_EXE_moq-ingest"))
+			.args(["--check-config", "--config"])
+			.arg(&path)
+			.output()
+			.unwrap();
+		assert_eq!(result.status.success(), error.is_none(), "{result:?}");
+		if let Some(reason) = error {
+			let message = String::from_utf8_lossy(&result.stderr);
+			assert!(
+				message.contains("routes[0].targets[0]") && message.contains(reason),
+				"{message}"
+			);
+		}
+	}
+	std::fs::remove_file(path).unwrap();
 }

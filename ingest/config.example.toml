@@ -33,6 +33,8 @@ reconnect_max_ms = 15000
 target_queue_capacity = 512
 
 [moq]
+# Shared cache target across MoQ outputs (256 MiB). Set to 0 for unbounded caching.
+cache_capacity_bytes = 268435456
 # Leave false in production (only set true for local self-signed relay tests).
 tls_disable_verify = false
 

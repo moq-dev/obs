@@ -18,6 +18,7 @@ pub struct Metrics {
 	pub target_reconnects_total: AtomicU64,
 	pub failovers_total: AtomicU64,
 	pub break_glass_updates_total: AtomicU64,
+	pub webhook_errors_total: AtomicU64,
 }
 
 impl Metrics {
@@ -61,6 +62,9 @@ impl Metrics {
 				"# HELP moq_ingest_break_glass_updates_total Total global break-glass state changes.\n",
 				"# TYPE moq_ingest_break_glass_updates_total counter\n",
 				"moq_ingest_break_glass_updates_total {}\n",
+				"# HELP moq_ingest_webhook_errors_total Failed or dropped webhook events.\n",
+				"# TYPE moq_ingest_webhook_errors_total counter\n",
+				"moq_ingest_webhook_errors_total {}\n",
 			),
 			g(&self.streams_active),
 			g(&self.streams_accepted_total),
@@ -75,6 +79,7 @@ impl Metrics {
 			g(&self.target_reconnects_total),
 			g(&self.failovers_total),
 			g(&self.break_glass_updates_total),
+			g(&self.webhook_errors_total),
 		)
 	}
 }

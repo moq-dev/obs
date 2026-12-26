@@ -35,7 +35,7 @@ Steps:
 
 4. **Agent-first reference (`llms.txt`, `ingest/README.md`, `js/README.md`, `AGENTS.md`).**
    - Add root `llms.txt` indexing: component map, quickstart commands, exact `obs-websocket` plugin contract (`streamServiceType: "moq_service"`, `inputKind: "moq_source"`, settings keys `server`/`key`/`bearer_token`/`url`/`broadcast`), `@moq/obs` methods/errors, `moq-ingest` CLI flags / `MOQ_INGEST_*` env vars / Admin HTTP routes, and links to `docs/troubleshooting.md` and `plugin/MIGRATE.md`.
-   - In `ingest/README.md`, document exact JSON schemas for `GET /v1/streams` (`StreamView`/`TargetView`), `PUT /v1/streams/{id}/targets` (`{"targets": [...]}`), `TargetState` enum values, `--check-config` (once [Harden moq-ingest against duplicate stream_id spin, ungraceful shutdown, backpressure corruption, and auth retry storms](/quest/m0/ingest-stream-resilience.md) lands), and all Prometheus metric names from `ingest/src/metrics.rs`.
+   - In `ingest/README.md`, document exact JSON schemas for `GET /v1/streams` (`StreamView`/`TargetView`), `PUT /v1/streams/{id}/targets` (`{"targets": [...]}`), `TargetState` enum values, `--check-config`, and all Prometheus metric names from `ingest/src/metrics.rs`.
    - In `js/README.md`, add OBS **Tools → WebSocket Server Settings** setup instructions (enabling the server and copying the password from **Show Connect Info**).
 
 5. **Validation.**
@@ -49,5 +49,4 @@ Public API: none (docs only). Wire: none.
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - publishes the release archives these install docs point to
 - [Ship a prebuilt Linux obs-moq bundle](/quest/m1/obs-moq-video/linux-bundle.md) - adds the Linux tarball referenced by Linux install instructions
 - [Document AWS day-1/day-2 operations in ingest/README.md](/quest/m0/aws-ops-docs.md) - owns the AWS CloudFormation ops section of `ingest/README.md`
-- [Harden moq-ingest against duplicate stream_id spin, ungraceful shutdown, backpressure corruption, and auth retry storms](/quest/m0/ingest-stream-resilience.md) - adds `TargetState::Failed`, `moq_ingest_webhook_errors_total`, and `--check-config`
 - [Export declarative obs-moq and moq-ingest Nix flake packages](/quest/m1/nix-flake-packages.md) - adds declarative Nix/NixOS install paths

@@ -32,6 +32,10 @@ pub struct Config {
 impl Config {
 	/// Check the admin token and static route templates without opening sockets.
 	pub fn validate(&self) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			self.rtmp.max_streams <= tokio::sync::Semaphore::MAX_PERMITS,
+			"max_streams exceeds queue limit"
+		);
 		if self.admin.token.as_deref().is_some_and(|token| token.trim().is_empty()) {
 			anyhow::bail!("admin.token must not be empty or whitespace-only");
 		}
@@ -170,12 +174,22 @@ impl FailoverConfig {
 }
 
 /// MoQ client transport settings.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct MoqConfig {
+	/// Shared origin cache capacity in bytes. Zero leaves it unbounded.
+	pub cache_capacity_bytes: u64,
 	/// Disable TLS certificate verification for local development against self-signed relays.
-	#[serde(default)]
 	pub tls_disable_verify: bool,
+}
+
+impl Default for MoqConfig {
+	fn default() -> Self {
+		Self {
+			cache_capacity_bytes: 256 * 1024 * 1024,
+			tls_disable_verify: false,
+		}
+	}
 }
 
 /// Optional HTTP routing and lifecycle event webhooks.
@@ -261,24 +275,10 @@ impl StaticTarget {
 		let destination = crate::router::expand_static_target(self, "live", "test-key")?.destination;
 		match &destination {
 			Destination::Rtmp { .. } => {
-				let (url, _) = destination.resolve_rtmp()?;
-				anyhow::ensure!(url.has_host(), "RTMP target URL must include a host");
+				destination.resolve_rtmp()?;
 			}
-			Destination::Moq { url, broadcast } => {
-				// Match the transports supported by moq_tokio::Client.
-				match url.scheme() {
-					#[cfg(unix)]
-					"unix" => anyhow::ensure!(!url.path().is_empty(), "missing MoQ socket path"),
-					"tcp" | "tls" => anyhow::ensure!(
-						url.has_host() && url.port().is_some(),
-						"MoQ TCP target requires a host and port"
-					),
-					"http" | "https" | "moqt" | "moql" | "ws" | "wss" => {
-						anyhow::ensure!(url.has_host(), "MoQ target URL must include a host")
-					}
-					_ => anyhow::bail!("unsupported MoQ target URL scheme"),
-				}
-				moq_net::Path::new(broadcast).context("invalid MoQ broadcast path")?;
+			Destination::Moq { .. } => {
+				destination.resolve_moq()?;
 			}
 		}
 		Ok(())

@@ -42,6 +42,9 @@ pub async fn run(
 		failover,
 		metrics,
 	}
-	.run(Dialer::Moq(Box::new(moq_client)), hot_attach)
+	.run(
+		Dialer::Moq(Box::new(moq_client), moq_net::origin::Config::default().pool),
+		hot_attach,
+	)
 	.await;
 }

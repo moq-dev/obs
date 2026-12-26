@@ -30,6 +30,10 @@ struct Cli {
 	/// Output JSON structured logs (recommended for CloudWatch / log aggregators).
 	#[usage(long, env = "MOQ_INGEST_LOG_JSON", require_equals, default_missing = "true")]
 	log_json: Option<bool>,
+
+	/// Parse and validate configuration, then exit without binding listeners.
+	#[usage(long)]
+	check_config: bool,
 }
 
 #[tokio::main]
@@ -74,6 +78,12 @@ async fn main() -> anyhow::Result<()> {
 	}
 	if let Some(token) = cli.admin_token {
 		config.admin.token = Some(token);
+	}
+
+	if cli.check_config {
+		config.validate()?;
+		println!("configuration is valid");
+		return Ok(());
 	}
 
 	let server = moq_ingest::start(config).await?;

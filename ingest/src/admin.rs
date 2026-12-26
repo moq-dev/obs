@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router as AxumRouter};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 
 use crate::metrics::Metrics;
 use crate::router::{BreakGlassState, Router};
@@ -73,7 +74,7 @@ fn check_auth(headers: &HeaderMap, expected: Option<&str>) -> Result<(), Respons
 		.get(header::AUTHORIZATION)
 		.and_then(|v| v.to_str().ok())
 		.and_then(|v| v.strip_prefix("Bearer "));
-	if provided == Some(expected) {
+	if provided.is_some_and(|value| bool::from(value.as_bytes().ct_eq(expected.as_bytes()))) {
 		Ok(())
 	} else {
 		Err((

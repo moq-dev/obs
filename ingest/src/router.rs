@@ -3,13 +3,16 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio::task::JoinSet;
 use url::Url;
 
 use crate::config::{StaticRoute, StaticTarget, WebhookConfig};
+use crate::metrics::Metrics;
 use crate::target::{Destination, TargetRole, TargetSpec};
 
 /// Payload posted to the customer's routing webhook on incoming RTMP publish.
@@ -86,18 +89,85 @@ pub struct WebhookEvent {
 	pub detail: Option<String>,
 }
 
+struct EventQueue {
+	tx: mpsc::Sender<WebhookEvent>,
+	workers: JoinSet<()>,
+}
+
+impl EventQueue {
+	fn new(http: reqwest::Client, url: Url, config: &WebhookConfig, max_streams: usize, metrics: Arc<Metrics>) -> Self {
+		// Allow a simultaneous lifecycle event from every admitted stream, with
+		// room for bursts on small nodes. Only active deliveries hold HTTP resources.
+		let (tx, rx) = mpsc::channel::<WebhookEvent>(max_streams.max(4096));
+		let rx = Arc::new(Mutex::new(rx));
+		let mut workers = JoinSet::new();
+		for _ in 0..64 {
+			let (rx, metrics) = (rx.clone(), metrics.clone());
+			let (http, url, config) = (http.clone(), url.clone(), config.clone());
+			workers.spawn(async move {
+				loop {
+					// Release the lock before delivery so a slow response cannot stall other workers.
+					let event = {
+						let mut receiver = rx.lock().await;
+						receiver.recv().await
+					};
+					let Some(event) = event else { break };
+					let mut request = http.post(url.clone()).timeout(config.timeout());
+					if let Some(token) = &config.bearer_token {
+						request = request.bearer_auth(token);
+					}
+					if let Err(err) = request
+						.json(&event)
+						.send()
+						.await
+						.and_then(reqwest::Response::error_for_status)
+					{
+						metrics.webhook_errors_total.fetch_add(1, Ordering::Relaxed);
+						tracing::warn!(err = %err.without_url(), event = %event.event, "event webhook delivery failed");
+					}
+				}
+			});
+		}
+		Self { tx, workers }
+	}
+}
+
 /// Resolves incoming RTMP publishes to target sets and holds global break-glass state.
 pub struct Router {
 	static_routes: Vec<StaticRoute>,
 	webhook: WebhookConfig,
 	http: reqwest::Client,
 	break_glass: RwLock<BreakGlassState>,
+	events: std::sync::Mutex<Option<EventQueue>>,
+	metrics: Arc<Metrics>,
 }
 
 impl Router {
 	/// Build a router with static routes, optional webhook config, and a shared HTTP client.
 	pub fn new(static_routes: Vec<StaticRoute>, webhook: WebhookConfig, http: reqwest::Client) -> Arc<Self> {
+		Self::configured(
+			static_routes,
+			webhook,
+			http,
+			crate::config::RtmpConfig::default().max_streams,
+			Arc::default(),
+		)
+	}
+
+	pub(crate) fn configured(
+		static_routes: Vec<StaticRoute>,
+		webhook: WebhookConfig,
+		http: reqwest::Client,
+		max_streams: usize,
+		metrics: Arc<Metrics>,
+	) -> Arc<Self> {
+		let events = webhook
+			.event_url
+			.clone()
+			.map(|url| EventQueue::new(http.clone(), url, &webhook, max_streams, metrics.clone()));
 		Arc::new(Self {
+			events: std::sync::Mutex::new(events),
+			metrics,
 			static_routes,
 			webhook,
 			http,
@@ -225,23 +295,23 @@ impl Router {
 		})
 	}
 
-	/// Fire-and-forget async lifecycle event notification when `webhook.event_url` is set.
+	/// Enqueue without blocking a publisher on the HTTP service.
 	pub fn emit_event(&self, event: WebhookEvent) {
-		let Some(url) = self.webhook.event_url.clone() else {
-			return;
-		};
-		let http = self.http.clone();
-		let token = self.webhook.bearer_token.clone();
-		let timeout = self.webhook.timeout();
-		tokio::spawn(async move {
-			let mut builder = http.post(url).timeout(timeout).json(&event);
-			if let Some(token) = token {
-				builder = builder.bearer_auth(token);
-			}
-			if let Err(err) = builder.send().await.and_then(reqwest::Response::error_for_status) {
-				tracing::warn!(%err, event = %event.event, "event webhook delivery failed");
-			}
-		});
+		let events = self.events.lock().unwrap();
+		if let Some(queue) = events.as_ref()
+			&& let Err(err) = queue.tx.try_send(event)
+		{
+			self.metrics.webhook_errors_total.fetch_add(1, Ordering::Relaxed);
+			tracing::warn!(%err, "dropping lifecycle event");
+		}
+	}
+
+	pub(crate) async fn flush(&self) {
+		let queue = self.events.lock().unwrap().take();
+		if let Some(EventQueue { tx, workers }) = queue {
+			drop(tx);
+			workers.join_all().await;
+		}
 	}
 }
 

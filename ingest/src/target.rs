@@ -109,6 +109,26 @@ impl Destination {
 		}
 	}
 
+	pub(crate) fn resolve_moq(&self) -> anyhow::Result<moq_net::Path> {
+		let Self::Moq { url, broadcast } = self else {
+			anyhow::bail!("destination is not moq");
+		};
+		// Match the transports supported by moq_tokio::Client.
+		match url.scheme() {
+			#[cfg(unix)]
+			"unix" => anyhow::ensure!(!url.path().is_empty(), "missing MoQ socket path"),
+			"tcp" | "tls" => anyhow::ensure!(
+				url.has_host() && url.port().is_some(),
+				"MoQ TCP target requires a host and port"
+			),
+			"http" | "https" | "moqt" | "moql" | "ws" | "wss" => {
+				anyhow::ensure!(url.has_host(), "MoQ target URL must include a host")
+			}
+			_ => anyhow::bail!("unsupported MoQ target URL scheme"),
+		}
+		moq_net::Path::new(broadcast).map_err(|_| anyhow::anyhow!("invalid MoQ broadcast path"))
+	}
+
 	/// Resolve an RTMP destination into `(dial_url_without_key, stream_key)`.
 	pub fn resolve_rtmp(&self) -> anyhow::Result<(Url, String)> {
 		let Self::Rtmp { url, stream_key } = self else {
@@ -119,6 +139,7 @@ impl Destination {
 			"RTMP target URL must use rtmp:// or rtmps:// (got {})",
 			url.scheme()
 		);
+		anyhow::ensure!(url.has_host(), "RTMP target URL must include a host");
 		if let Some(key) = stream_key.as_deref().filter(|k| !k.is_empty()) {
 			let mut dial = url.clone();
 			dial.set_query(None);
@@ -203,11 +224,14 @@ pub enum TargetState {
 	Reconnecting,
 	/// Disabled by break-glass override.
 	Disabled,
+	/// A permanent configuration or authorization failure. The worker will not retry.
+	Failed,
 }
 
 impl fmt::Display for TargetState {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		match self {
+			Self::Failed => f.write_str("failed"),
 			Self::Standby => f.write_str("standby"),
 			Self::Connecting => f.write_str("connecting"),
 			Self::Connected => f.write_str("connected"),

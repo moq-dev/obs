@@ -15,8 +15,14 @@ use crate::target::{Backoff, Destination, TargetSpec, TargetState};
 
 /// Messages delivered from a stream supervisor to a target worker.
 pub enum SinkInput {
-	Message(Arc<Message>),
-	Shutdown { unpublished: bool },
+	Message {
+		message: Arc<Message>,
+		discontinuity: bool,
+		video_seen: bool,
+	},
+	Shutdown {
+		unpublished: bool,
+	},
 }
 
 /// Shared live telemetry for one target leg (read by Admin API and failover watchdog).
@@ -81,7 +87,7 @@ pub(crate) struct Worker {
 
 pub(crate) enum Dialer {
 	Rtmp(Arc<rustls::ClientConfig>),
-	Moq(Box<moq_tokio::Client>),
+	Moq(Box<moq_tokio::Client>, moq_net::cache::Pool),
 }
 
 enum Output {
@@ -96,7 +102,7 @@ struct Moq {
 
 enum Prepared {
 	Rtmp(Connect, String),
-	Moq(Box<moq_tokio::Client>, url::Url, moq_net::Path),
+	Moq(Box<moq_tokio::Client>, moq_net::cache::Pool, url::Url, moq_net::Path),
 }
 
 impl Dialer {
@@ -104,7 +110,6 @@ impl Dialer {
 		match (self, destination) {
 			(Self::Rtmp(tls), Destination::Rtmp { .. }) => {
 				let (url, key) = destination.resolve_rtmp()?;
-				anyhow::ensure!(url.has_host(), "RTMP target URL must include a host");
 				let secure = url.scheme() == "rtmps";
 				let mut connect = Connect::new(url);
 				if secure {
@@ -112,9 +117,9 @@ impl Dialer {
 				}
 				Ok(Prepared::Rtmp(connect, key))
 			}
-			(Self::Moq(client), Destination::Moq { url, broadcast }) => {
-				let path = moq_net::Path::new(broadcast).context("invalid MoQ broadcast path")?;
-				Ok(Prepared::Moq(client, url.clone(), path))
+			(Self::Moq(client, pool), Destination::Moq { url, .. }) => {
+				let path = destination.resolve_moq()?;
+				Ok(Prepared::Moq(client, pool, url.clone(), path))
 			}
 			_ => anyhow::bail!("sink protocol does not match destination"),
 		}
@@ -128,8 +133,10 @@ impl Prepared {
 				let client = Client::connect(connect.clone()).await?;
 				Ok(Output::Rtmp(Box::new(client.forward(key).await?)))
 			}
-			Self::Moq(client, url, path) => {
-				let origin = moq_tokio::origin::spawn();
+			Self::Moq(client, pool, url, path) => {
+				let mut config = moq_net::origin::Config::default();
+				config.pool = pool.clone();
+				let origin = moq_tokio::origin::spawn_config(config);
 				let importer = Import::new(&origin, path.clone()).open()?;
 				let conn = client
 					.as_ref()
@@ -217,7 +224,8 @@ impl Worker {
 			Err(err) => {
 				tracing::error!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %err, "invalid target");
 				// Keep the existing failure notification for standby promotion.
-				self.health(TargetState::Reconnecting, Some(format!("{err:#}"))).await;
+				self.rx.close();
+				self.health(TargetState::Failed, Some(format!("{err:#}"))).await;
 				return;
 			}
 		};
@@ -257,6 +265,12 @@ impl Worker {
 				}
 				Err(err) => err,
 			};
+			if is_permanent(&err) {
+				tracing::warn!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, "target authorization failed");
+				self.rx.close();
+				self.health(TargetState::Failed, Some(err.to_string())).await;
+				return;
+			}
 			tracing::warn!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, %err, "target failed; reconnecting");
 			self.status.reconnects.fetch_add(1, Ordering::Relaxed);
 			self.metrics.target_reconnects_total.fetch_add(1, Ordering::Relaxed);
@@ -272,7 +286,7 @@ impl Worker {
 	async fn pump(&mut self, output: &mut Output, mut needs_prime: bool) -> anyhow::Result<bool> {
 		let limit = self.failover.write_timeout();
 		loop {
-			let msg = tokio::select! {
+			let (msg, video_seen) = tokio::select! {
 				biased;
 				res = output.read() => {
 					res?;
@@ -282,15 +296,20 @@ impl Worker {
 					continue;
 				}
 				item = self.rx.recv() => match item {
-					Some(SinkInput::Message(msg)) => msg,
+					Some(SinkInput::Message { message, discontinuity, video_seen }) => {
+						needs_prime |= discontinuity;
+						(message, video_seen)
+					},
 					Some(SinkInput::Shutdown { unpublished }) => return Ok(unpublished),
 					None => return Ok(false),
 				}
 			};
 			if needs_prime {
 				let cache = self.headers.read().await;
-				let ready = if cache.has_video_header() {
+				let ready = if video_seen {
+					// Legacy FLV codecs 1..=6 have no sequence header.
 					is_video_keyframe(&msg)
+						&& (cache.has_video_header() || matches!(msg.data.first(), Some(0x11..=0x16)))
 				} else {
 					msg.kind == MessageKind::Audio && !is_sequence_header(&msg)
 				};
@@ -331,3 +350,42 @@ impl Worker {
 		}
 	}
 }
+
+fn is_permanent(err: &anyhow::Error) -> bool {
+	if let Some(err) = err.downcast_ref::<moq_tokio::Error>() {
+		return err.is_auth() || matches!(err.status(), Some(401 | 403));
+	}
+	let Some(moq_rtmp::Error::Session(reason)) = err.downcast_ref::<moq_rtmp::Error>() else {
+		return false;
+	};
+	// moq-rtmp exposes AMF statuses as Session text. Denied and Rejected
+	// also cover overload, so require explicit auth evidence for those codes.
+	let mut fields = reason.splitn(3, ": ");
+	let (_, Some(code), detail) = (fields.next(), fields.next(), fields.next()) else {
+		return false;
+	};
+	match code.rsplit_once('.') {
+		Some((
+			"NetConnection.Connect" | "NetStream.Publish",
+			"Unauthorized" | "Forbidden" | "AuthFailed" | "AuthRejected",
+		)) => true,
+		Some(("NetConnection.Connect" | "NetStream.Publish", "Denied" | "Rejected")) => {
+			let detail = detail.unwrap_or_default().to_ascii_lowercase();
+			[
+				"unauthorized",
+				"forbidden",
+				"authentication failed",
+				"auth rejected",
+				"invalid token",
+				"invalid stream key",
+				"authfailed",
+			]
+			.iter()
+			.any(|auth| detail.contains(auth))
+		}
+		_ => false,
+	}
+}
+
+#[cfg(test)]
+mod test;

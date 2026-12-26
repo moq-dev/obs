@@ -3,12 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use moq_rtmp::{Publish, Stream as RtmpStream};
 use serde::Serialize;
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -25,8 +25,8 @@ pub enum StreamCommand {
 	UpdateTargets(Vec<TargetSpec>),
 	/// Re-evaluate active/standby/disabled targets against the latest global break-glass state.
 	ApplyBreakGlass(BreakGlassState),
-	/// Forcibly disconnect this stream.
-	Terminate,
+	/// Disconnect this stream, optionally aborting target teardown for a replacement takeover.
+	Terminate { abort: bool },
 }
 
 /// Snapshot of a single target returned by `GET /v1/streams`.
@@ -62,6 +62,7 @@ pub struct StreamView {
 }
 
 struct RegisteredStream {
+	token: u64,
 	app: String,
 	peer: SocketAddr,
 	started_at_unix: u64,
@@ -70,12 +71,14 @@ struct RegisteredStream {
 	statuses: Arc<RwLock<Vec<Arc<TargetStatus>>>>,
 	failover_active: Arc<RwLock<bool>>,
 	cmd_tx: mpsc::UnboundedSender<StreamCommand>,
+	done: oneshot::Receiver<()>,
 }
 
 /// Thread-safe registry of every active RTMP ingest stream on this node.
 pub struct StreamRegistry {
 	streams: RwLock<HashMap<String, RegisteredStream>>,
 	max_streams: usize,
+	next_token: AtomicU64,
 }
 
 struct StreamSnapshotRef {
@@ -94,6 +97,7 @@ impl StreamRegistry {
 		Arc::new(Self {
 			streams: RwLock::new(HashMap::new()),
 			max_streams,
+			next_token: AtomicU64::new(1),
 		})
 	}
 
@@ -199,20 +203,28 @@ impl StreamRegistry {
 		let Some(entry) = map.get(stream_id) else {
 			return false;
 		};
-		entry.cmd_tx.send(StreamCommand::Terminate).is_ok()
+		entry.cmd_tx.send(StreamCommand::Terminate { abort: false }).is_ok()
 	}
 
-	async fn register(&self, id: String, entry: RegisteredStream) -> bool {
+	async fn register(&self, id: String, mut entry: RegisteredStream) -> Option<(u64, Option<oneshot::Receiver<()>>)> {
 		let mut map = self.streams.write().await;
-		if map.len() >= self.max_streams {
-			return false;
+		if map.len() >= self.max_streams && !map.contains_key(&id) {
+			return None;
 		}
-		map.insert(id, entry);
-		true
+		entry.token = self.next_token.fetch_add(1, Ordering::Relaxed);
+		let token = entry.token;
+		let old = map.insert(id, entry);
+		if let Some(old) = &old {
+			let _ = old.cmd_tx.send(StreamCommand::Terminate { abort: true });
+		}
+		Some((token, old.map(|old| old.done)))
 	}
 
-	async fn unregister(&self, id: &str) {
-		self.streams.write().await.remove(id);
+	async fn unregister(&self, id: &str, token: u64) {
+		let mut map = self.streams.write().await;
+		if map.get(id).is_some_and(|entry| entry.token == token) {
+			map.remove(id);
+		}
 	}
 }
 
@@ -225,6 +237,8 @@ pub struct Runtime {
 	pub rtmp_tls: Arc<rustls::ClientConfig>,
 	pub failover: FailoverConfig,
 	pub metrics: Arc<Metrics>,
+	pub shutdown_rx: watch::Receiver<bool>,
+	pub origin_pool: moq_net::cache::Pool,
 }
 
 struct RunningTarget {
@@ -232,14 +246,42 @@ struct RunningTarget {
 	tx: mpsc::Sender<SinkInput>,
 	shutdown_tx: watch::Sender<Option<bool>>,
 	handle: JoinHandle<()>,
+	dropped_since_last_send: bool,
+}
+
+// Cancellation of a session (including its drain) must not detach a live publisher.
+impl Drop for RunningTarget {
+	fn drop(&mut self) {
+		self.handle.abort();
+	}
 }
 
 impl RunningTarget {
-	async fn stop(self) {
+	fn enqueue(&mut self, message: &Arc<moq_rtmp::Message>, video_seen: bool, metrics: &Metrics) {
+		let input = SinkInput::Message {
+			message: message.clone(),
+			discontinuity: self.dropped_since_last_send,
+			video_seen,
+		};
+		match self.tx.try_send(input) {
+			Ok(()) => self.dropped_since_last_send = false,
+			Err(mpsc::error::TrySendError::Closed(_)) => {}
+			Err(mpsc::error::TrySendError::Full(_)) => {
+				self.dropped_since_last_send = true;
+				let drops = self.status.messages_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+				metrics.messages_dropped_total.fetch_add(1, Ordering::Relaxed);
+				if drops.is_power_of_two() {
+					tracing::warn!(target_id = %self.status.spec.id, drops, "target queue full, dropping media");
+				}
+			}
+		}
+	}
+
+	async fn stop(mut self) {
 		// Retiring a publisher must also interrupt a stalled write or a full queue.
 		// Joining drops the transport before its slot can be dialed again.
 		self.handle.abort();
-		let _ = self.handle.await;
+		let _ = (&mut self.handle).await;
 	}
 }
 
@@ -283,7 +325,12 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	let stream_key = publish.stream_key().to_string();
 	let tc_url = publish.tc_url().map(ToOwned::to_owned);
 
-	let decision = match rt.router.resolve(&app, &stream_key, tc_url.as_deref(), peer).await {
+	let mut shutdown_rx = rt.shutdown_rx.clone();
+	let route = tokio::select! {
+		_ = shutdown_rx.changed() => return,
+		result = rt.router.resolve(&app, &stream_key, tc_url.as_deref(), peer) => result,
+	};
+	let decision = match route {
 		Ok(decision) => decision,
 		Err(err) => {
 			tracing::warn!(%peer, %app, %err, "routing error; rejecting publish");
@@ -308,11 +355,13 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	let failover_active = Arc::new(RwLock::new(false));
 	let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
-	let registered = rt
+	let (done_tx, done) = oneshot::channel();
+	let predecessor = rt
 		.registry
 		.register(
 			stream_id.clone(),
 			RegisteredStream {
+				token: 0,
 				app: app.clone(),
 				peer,
 				started_at_unix: unix_now(),
@@ -321,13 +370,27 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 				statuses: statuses.clone(),
 				failover_active: failover_active.clone(),
 				cmd_tx,
+				done,
 			},
 		)
 		.await;
-	if !registered {
+	let Some((token, predecessor)) = predecessor else {
 		tracing::warn!(%peer, %app, "max_streams capacity reached; rejecting publish");
 		rt.metrics.streams_rejected_total.fetch_add(1, Ordering::Relaxed);
 		let _ = publish.reject("server at capacity").await;
+		return;
+	};
+	// Keep the registration visible to admin commands, without holding the registry
+	// lock while the previous publisher releases its upstream key.
+	if let Some(done) = predecessor
+		&& tokio::time::timeout(std::time::Duration::from_secs(2), done)
+			.await
+			.is_err()
+	{
+		tracing::warn!(%stream_id, "previous publisher still draining at takeover deadline");
+	}
+	if cmd_rx.is_closed() || *rt.shutdown_rx.borrow() {
+		rt.registry.unregister(&stream_id, token).await;
 		return;
 	}
 
@@ -335,7 +398,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 		Ok(p) => p,
 		Err(err) => {
 			tracing::warn!(%stream_id, %peer, %app, %err, "failed to open RTMP publish");
-			rt.registry.unregister(&stream_id).await;
+			rt.registry.unregister(&stream_id, token).await;
 			return;
 		}
 	};
@@ -359,6 +422,8 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	let mut dormant: HashMap<String, DormantTarget> = HashMap::new();
 	let mut auto_promoted = false;
 	let mut unhealthy_since: Option<Instant> = None;
+	let mut cmd_closed = false;
+	let mut video_seen = false;
 
 	reconcile_targets(
 		&stream_id,
@@ -378,16 +443,21 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 
 	let mut failover_deadline: Option<tokio::time::Instant> = None;
 	let mut unpublished = false;
+	let mut terminated = false;
 	let ended_reason;
 
 	loop {
 		tokio::select! {
 			biased;
+			_ = shutdown_rx.changed() => {
+				ended_reason = "shutdown".into();
+				break;
+			}
 			_ = deadline(cutover.deadline) => {
 				tracing::warn!(%stream_id, pending = ?cutover.pending, "cutover timed out");
 				cutover.retire(&statuses).await;
 			}
-			cmd = cmd_rx.recv() => {
+			cmd = cmd_rx.recv(), if !cmd_closed => {
 				match cmd {
 					Some(StreamCommand::UpdateTargets(next_targets)) => {
 						tracing::info!(%stream_id, count = next_targets.len(), "updating stream targets live");
@@ -431,12 +501,13 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 						)
 						.await;
 					}
-					Some(StreamCommand::Terminate) => {
-						tracing::info!(%stream_id, "stream terminated via admin API");
+					Some(StreamCommand::Terminate { abort }) => {
+						tracing::info!(%stream_id, abort, "stream terminated");
+						terminated = abort;
 						ended_reason = "terminated".into();
 						break;
 					}
-					None => {}
+					None => cmd_closed = true,
 				}
 			}
 			Some((status, event)) = health_rx.recv() => {
@@ -460,7 +531,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 						group: Some(update.group.clone()),
 						detail: None,
 					});
-				} else if update.state == TargetState::Reconnecting {
+				} else if matches!(update.state, TargetState::Reconnecting | TargetState::Failed) {
 					rt.router.emit_event(WebhookEvent {
 						event: "target.failed".into(),
 						timestamp: unix_now(),
@@ -518,13 +589,11 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 						let len = msg.data.len() as u64;
 						rt.metrics.messages_ingested_total.fetch_add(1, Ordering::Relaxed);
 						rt.metrics.bytes_ingested_total.fetch_add(len, Ordering::Relaxed);
+						video_seen |= msg.kind == moq_rtmp::MessageKind::Video;
 						headers.write().await.observe(&msg);
 						let shared = Arc::new(msg);
-						for target in running.values().chain(&cutover.draining) {
-							if target.tx.try_send(SinkInput::Message(shared.clone())).is_err() {
-								target.status.messages_dropped.fetch_add(1, Ordering::Relaxed);
-								rt.metrics.messages_dropped_total.fetch_add(1, Ordering::Relaxed);
-							}
+						for target in running.values_mut().chain(cutover.draining.iter_mut()) {
+							target.enqueue(&shared, video_seen, &rt.metrics);
 						}
 					}
 					Ok(None) => {
@@ -546,7 +615,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	// broadcast up for late subscribers (`moq_mux::Linger::DEFAULT`, 30 s), and a reconnecting
 	// encoder must not be refused (or have its registry entry removed) while that runs.
 	drop(published);
-	rt.registry.unregister(&stream_id).await;
+	rt.registry.unregister(&stream_id, token).await;
 	rt.metrics.streams_active.fetch_sub(1, Ordering::Relaxed);
 	rt.router.emit_event(WebhookEvent {
 		event: "stream.ended".into(),
@@ -560,16 +629,31 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 
 	// Drain every target concurrently so one slow sink never idles its siblings.
 	let mut drains = tokio::task::JoinSet::new();
-	for target in running.into_values().chain(cutover.draining) {
+	for mut target in running.into_values().chain(cutover.draining) {
+		let mut shutdown = shutdown_rx.clone();
 		drains.spawn(async move {
+			if terminated {
+				// A replaced publisher must release its key even if a write is stalled.
+				target.stop().await;
+				return;
+			}
 			// Dialing and backing-off workers cannot drain a full queue. Connected
 			// workers still consume the queued shutdown after the last media.
 			let _ = target.shutdown_tx.send(Some(unpublished));
 			let _ = target.tx.send(SinkInput::Shutdown { unpublished }).await;
-			let _ = target.handle.await;
+			if unpublished && matches!(target.status.spec.destination, Destination::Moq { .. }) {
+				// Only MoQ lingers after unpublish. Let RTMP flush its tail.
+				tokio::select! {
+					_ = shutdown.changed() => target.stop().await,
+					_ = &mut target.handle => {}
+				}
+			} else {
+				let _ = (&mut target.handle).await;
+			}
 		});
 	}
 	drains.join_all().await;
+	let _ = done_tx.send(());
 	tracing::debug!(%stream_id, "RTMP ingest targets drained");
 }
 
@@ -652,9 +736,9 @@ async fn reconcile_targets(
 
 	// A repeated update keeps the original deadline and any outstanding replacements.
 	let removed = running.extract_if(|id, cur| {
-		desired_active
-			.get(id)
-			.is_none_or(|next| next.destination != cur.status.spec.destination)
+		desired_active.get(id).is_none_or(|next| {
+			next.destination != cur.status.spec.destination || (!auto_promoted && cur.tx.is_closed())
+		})
 	});
 	let mut outgoing = Vec::new();
 	for (id, target) in removed {
@@ -703,7 +787,7 @@ async fn reconcile_targets(
 		let (shutdown_tx, shutdown_rx) = watch::channel(None);
 		let dialer = match status.spec.destination {
 			Destination::Rtmp { .. } => Dialer::Rtmp(rt.rtmp_tls.clone()),
-			Destination::Moq { .. } => Dialer::Moq(Box::new(rt.moq_client.clone())),
+			Destination::Moq { .. } => Dialer::Moq(Box::new(rt.moq_client.clone()), rt.origin_pool.clone()),
 		};
 		let worker = Worker {
 			stream_id: stream_id.to_string(),
@@ -723,6 +807,7 @@ async fn reconcile_targets(
 				tx,
 				shutdown_tx,
 				handle,
+				dropped_since_last_send: false,
 			},
 		);
 	}
