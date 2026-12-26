@@ -10,9 +10,17 @@ fn auth_failures_are_permanent_but_bad_name_is_retryable() {
 		("NetStream.Publish.Denied", "routing service unavailable", false),
 		("NetStream.Publish.Unauthorized", "", true),
 		("NetStream.Publish.BadName", "unauthorized", false),
+		(
+			"NetStream.Publish.BadName",
+			"NetConnection.Connect.Forbidden: busy",
+			false,
+		),
 	] {
-		let err = moq_rtmp::Error::Session(format!("rtmp publish rejected by remote: {code}: {detail}"));
-		assert_eq!(is_permanent(&err.into()), terminal, "{code}: {detail}");
+		for prefix in ["rtmp publish rejected by remote", "rtmp: the server ended the stream"] {
+			let reason = format!("{prefix}: {code}: {detail}");
+			let err = moq_rtmp::Error::Session(reason.clone());
+			assert_eq!(is_permanent(&err.into()), terminal, "{reason}");
+		}
 	}
 }
 

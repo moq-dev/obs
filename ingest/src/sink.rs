@@ -360,7 +360,10 @@ fn is_permanent(err: &anyhow::Error) -> bool {
 	};
 	// moq-rtmp exposes AMF statuses as Session text. Denied and Rejected
 	// also cover overload, so require explicit auth evidence for those codes.
-	let mut fields = reason.splitn(3, ": ");
+	// After acceptance, moq-rtmp wraps the server-ended status in "rtmp: ".
+	// Parse only the status field, never a code quoted in its description.
+	let status = reason.strip_prefix("rtmp: ").unwrap_or(reason);
+	let mut fields = status.splitn(3, ": ");
 	let (_, Some(code), detail) = (fields.next(), fields.next(), fields.next()) else {
 		return false;
 	};
