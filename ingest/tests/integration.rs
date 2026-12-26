@@ -343,7 +343,7 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 	};
 	cfg.routes = vec![StaticRoute {
 		app: Some("live".into()),
-		stream_key: Some("*".into()),
+		stream_key: "*".into(),
 		targets: vec![
 			StaticTarget {
 				id: "moq-primary".into(),
@@ -455,7 +455,7 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 	};
 	cfg.routes = vec![StaticRoute {
 		app: Some("live".into()),
-		stream_key: Some("*".into()),
+		stream_key: "*".into(),
 		targets: vec![
 			StaticTarget {
 				id: "moq-primary".into(),
@@ -762,7 +762,7 @@ async fn rtmp_stream(addr: SocketAddr, failover: FailoverConfig) -> (moq_ingest:
 	cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
 	cfg.routes = vec![StaticRoute {
 		app: None,
-		stream_key: None,
+		stream_key: "*".into(),
 		targets: vec![StaticTarget {
 			id: "old".into(),
 			group: "rtmp".into(),
@@ -949,7 +949,7 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 	};
 	cfg.routes = vec![StaticRoute {
 		app: None,
-		stream_key: None,
+		stream_key: "*".into(),
 		targets: vec![
 			StaticTarget {
 				id: "moq".into(),
@@ -1019,5 +1019,67 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 	let (_track, mut video) = first_group(&next, false).await;
 	assert_frame(&mut video, 66, &avc_keyframe(2)[5..]).await;
 	enc.unpublish().await.unwrap();
+	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn insecure_moq_still_verifies_webhook_and_rtmps_certificates() {
+	let webhook = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let rtmps = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let config: Config = toml::from_str(&format!(
+		r#"
+		[rtmp]
+		bind = "127.0.0.1:0"
+		[admin]
+		bind = "127.0.0.1:0"
+		[moq]
+		tls_disable_verify = true
+		[webhook]
+		route_url = "https://localhost:{}/route"
+		fallback_to_static = true
+		[[routes]]
+		stream_key = "cam"
+		[[routes.targets]]
+		id = "backup"
+		kind = "rtmp"
+		url = "rtmps://localhost:{}/live/key"
+		"#,
+		webhook.local_addr().unwrap().port(),
+		rtmps.local_addr().unwrap().port(),
+	))
+	.unwrap();
+	let ingest = moq_ingest::start(config).await.unwrap();
+
+	// The failed webhook triggers static fallback, so one publish exercises both clients.
+	let mut tls = moq_tokio::tls::Listen::default();
+	tls.generate = vec!["localhost".into()];
+	let server = tls.server_config(vec![]).unwrap();
+	let reject = async |listener: TcpListener| {
+		let (socket, _) = listener.accept().await.unwrap();
+		let mut socket = socket.into_std().unwrap();
+		socket.set_nonblocking(false).unwrap();
+		let mut connection = rustls::ServerConnection::new(server.clone()).unwrap();
+		let err = tokio::task::spawn_blocking(move || connection.complete_io(&mut socket))
+			.await
+			.unwrap()
+			.unwrap_err();
+		assert!(
+			matches!(
+				err.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+				Some(rustls::Error::AlertReceived(rustls::AlertDescription::UnknownCA))
+			),
+			"{err:?}"
+		);
+	};
+	let (encoder, (), ()) = timeout(IO_WAIT, async {
+		tokio::join!(
+			TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "cam"),
+			reject(webhook),
+			reject(rtmps)
+		)
+	})
+	.await
+	.unwrap();
+	encoder.unwrap().unpublish().await.unwrap();
 	ingest.shutdown().await;
 }

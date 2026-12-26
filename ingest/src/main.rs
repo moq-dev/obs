@@ -47,7 +47,21 @@ async fn main() -> anyhow::Result<()> {
 		Some(path) => {
 			let raw = std::fs::read_to_string(path)
 				.with_context(|| format!("failed to read config file {}", path.display()))?;
-			toml::from_str(&raw).with_context(|| format!("failed to parse config file {}", path.display()))?
+			toml::from_str(&raw).map_err(|error: toml::de::Error| {
+				// TOML's default diagnostic quotes the source line, which may contain a stream key.
+				let location = error.span().map_or_else(String::new, |span| {
+					let line = raw.as_bytes()[..span.start]
+						.iter()
+						.filter(|&&byte| byte == b'\n')
+						.count() + 1;
+					format!(" at line {line}")
+				});
+				anyhow::anyhow!(
+					"failed to parse config file {}{location}: {}",
+					path.display(),
+					error.message()
+				)
+			})?
 		}
 		None => Config::default(),
 	};

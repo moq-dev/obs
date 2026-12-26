@@ -12,7 +12,11 @@ fn ingest_dir() -> PathBuf {
 
 fn load(path: &std::path::Path) -> Config {
 	let text = std::fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
-	toml::from_str(&text).unwrap_or_else(|err| panic!("parse {}: {err}", path.display()))
+	let config: Config = toml::from_str(&text).unwrap_or_else(|err| panic!("parse {}: {err}", path.display()));
+	config
+		.validate()
+		.unwrap_or_else(|err| panic!("validate {}: {err:#}", path.display()));
+	config
 }
 
 fn router(config: &Config) -> std::sync::Arc<Router> {
@@ -62,7 +66,7 @@ async fn provider_examples_route_one_channel_to_moq_and_the_provider() {
 			panic!("{name}: expected exactly one static route");
 		};
 		let app = route.app.as_deref().unwrap();
-		let key = route.stream_key.as_deref().unwrap();
+		let key = route.stream_key.as_str();
 		assert_ne!(
 			key, "*",
 			"{name}: a fixed provider key must not sit behind a wildcard route"
@@ -117,7 +121,7 @@ async fn default_example_config_routes_one_channel() {
 		panic!("config.example.toml: expected exactly one static route");
 	};
 	let app = route.app.as_deref().unwrap();
-	let key = route.stream_key.as_deref().unwrap();
+	let key = route.stream_key.as_str();
 	assert_ne!(key, "*", "the default route must not accept any key");
 
 	let rejected = router.resolve(app, "some-other-key", None, peer).await.unwrap();

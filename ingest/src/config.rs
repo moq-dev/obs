@@ -4,13 +4,15 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::target::TargetRole;
+use crate::target::{Destination, TargetRole};
 
 /// Root configuration loaded from TOML (with CLI/env overrides).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
 	#[serde(default)]
 	pub rtmp: RtmpConfig,
@@ -27,8 +29,31 @@ pub struct Config {
 	pub routes: Vec<StaticRoute>,
 }
 
+impl Config {
+	/// Check the admin token and static route templates without opening sockets.
+	pub fn validate(&self) -> anyhow::Result<()> {
+		if self.admin.token.as_deref().is_some_and(|token| token.trim().is_empty()) {
+			anyhow::bail!("admin.token must not be empty or whitespace-only");
+		}
+		for (index, route) in self.routes.iter().enumerate() {
+			anyhow::ensure!(
+				!route.stream_key.trim().is_empty(),
+				"routes[{index}].stream_key must not be empty"
+			);
+			anyhow::ensure!(!route.targets.is_empty(), "routes[{index}].targets must not be empty");
+			for (target_index, target) in route.targets.iter().enumerate() {
+				target
+					.validate()
+					.with_context(|| format!("invalid routes[{index}].targets[{target_index}]"))?;
+			}
+		}
+		Ok(())
+	}
+}
+
 /// Incoming RTMP(S) listener settings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RtmpConfig {
 	/// TCP bind address for incoming RTMP/RTMPS encoders.
 	#[serde(default = "default_rtmp_bind")]
@@ -54,6 +79,7 @@ impl Default for RtmpConfig {
 
 /// TLS certificate configuration for direct RTMPS termination.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsConfig {
 	pub cert: PathBuf,
 	pub key: PathBuf,
@@ -64,6 +90,7 @@ pub struct TlsConfig {
 
 /// HTTP Admin / Break-Glass API and health check server settings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminConfig {
 	/// HTTP bind address (bind to loopback or private VPC interface).
 	#[serde(default = "default_admin_bind")]
@@ -84,6 +111,7 @@ impl Default for AdminConfig {
 
 /// Failover, timeout, and queue-isolation timings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailoverConfig {
 	/// Timeout for dialing and handshaking an outbound MoQ or RTMP target.
 	#[serde(default = "default_dial_timeout_ms")]
@@ -143,6 +171,7 @@ impl FailoverConfig {
 
 /// MoQ client transport settings.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoqConfig {
 	/// Disable TLS certificate verification for local development against self-signed relays.
 	#[serde(default)]
@@ -151,6 +180,7 @@ pub struct MoqConfig {
 
 /// Optional HTTP routing and lifecycle event webhooks.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
 	/// Called on incoming RTMP publish (`POST`) to authenticate and return target destinations.
 	#[serde(default)]
@@ -190,13 +220,13 @@ impl WebhookConfig {
 
 /// One static route matching an RTMP app / stream key to one or more output targets.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticRoute {
 	/// Optional RTMP app filter (`None` or `"*"` matches any app).
 	#[serde(default)]
 	pub app: Option<String>,
-	/// Optional RTMP stream key filter (`None` or `"*"` matches any stream key).
-	#[serde(default)]
-	pub stream_key: Option<String>,
+	/// RTMP stream key filter (`"*"` matches any stream key).
+	pub stream_key: String,
 	/// Targets to publish to; supports `{app}` and `{stream_key}` interpolation.
 	/// Use `{stream_key}` only in RTMP(S) provider URLs: MoQ `broadcast` names are public and logged.
 	pub targets: Vec<StaticTarget>,
@@ -204,6 +234,7 @@ pub struct StaticRoute {
 
 /// Target template in a [`StaticRoute`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticTarget {
 	pub id: String,
 	#[serde(default = "default_group")]
@@ -222,6 +253,36 @@ pub struct StaticTarget {
 	/// Explicit stream key template for `kind = "rtmp"`.
 	#[serde(default)]
 	pub stream_key: Option<String>,
+}
+
+impl StaticTarget {
+	fn validate(&self) -> anyhow::Result<()> {
+		// Exercise the same interpolation and destination checks as a live publish.
+		let destination = crate::router::expand_static_target(self, "live", "test-key")?.destination;
+		match &destination {
+			Destination::Rtmp { .. } => {
+				let (url, _) = destination.resolve_rtmp()?;
+				anyhow::ensure!(url.has_host(), "RTMP target URL must include a host");
+			}
+			Destination::Moq { url, broadcast } => {
+				// Match the transports supported by moq_tokio::Client.
+				match url.scheme() {
+					#[cfg(unix)]
+					"unix" => anyhow::ensure!(!url.path().is_empty(), "missing MoQ socket path"),
+					"tcp" | "tls" => anyhow::ensure!(
+						url.has_host() && url.port().is_some(),
+						"MoQ TCP target requires a host and port"
+					),
+					"http" | "https" | "moqt" | "moql" | "ws" | "wss" => {
+						anyhow::ensure!(url.has_host(), "MoQ target URL must include a host")
+					}
+					_ => anyhow::bail!("unsupported MoQ target URL scheme"),
+				}
+				moq_net::Path::new(broadcast).context("invalid MoQ broadcast path")?;
+			}
+		}
+		Ok(())
+	}
 }
 
 fn default_rtmp_bind() -> SocketAddr {
@@ -263,3 +324,6 @@ fn default_group() -> String {
 fn default_true() -> bool {
 	true
 }
+
+#[cfg(test)]
+mod test;

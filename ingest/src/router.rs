@@ -203,7 +203,7 @@ impl Router {
 			if !matches_pattern(route.app.as_deref(), app) {
 				continue;
 			}
-			if !matches_pattern(route.stream_key.as_deref(), stream_key) {
+			if route.stream_key != "*" && route.stream_key != stream_key {
 				continue;
 			}
 			let mut targets = Vec::with_capacity(route.targets.len());
@@ -252,7 +252,7 @@ fn matches_pattern(pattern: Option<&str>, value: &str) -> bool {
 	}
 }
 
-fn expand_static_target(tmpl: &StaticTarget, app: &str, stream_key: &str) -> anyhow::Result<TargetSpec> {
+pub(crate) fn expand_static_target(tmpl: &StaticTarget, app: &str, stream_key: &str) -> anyhow::Result<TargetSpec> {
 	let interpolate = |s: &str| s.replace("{app}", app).replace("{stream_key}", stream_key);
 	let url = Url::parse(&interpolate(&tmpl.url))?;
 	let destination = match tmpl.kind.as_str() {

@@ -45,15 +45,22 @@ impl RunningServer {
 
 /// Bind listeners and start both the RTMP(S) ingest server and the HTTP Admin / Break-Glass API.
 pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
-	// Build TLS configs using moq-tokio's shared rustls provider so all HTTPS/RTMPS/QUIC
-	// dials share one crypto backend.
-	let mut moq_connect = moq_tokio::connect::Config::default();
-	moq_connect.tls.insecure = config.moq.tls_disable_verify.then_some(true);
-	let rtmp_tls = Arc::new(moq_connect.tls.build().context("failed to build outbound TLS config")?);
+	config.validate()?;
+	if config.webhook.route_url.is_none() && config.routes.is_empty() {
+		tracing::warn!(
+			"no static routes or routing webhook configured; all incoming publishes will be rejected with \"no matching route\""
+		);
+	}
+
+	// Keep RTMPS and HTTPS on the default trust roots even with a self-signed MoQ relay.
+	let tls = moq_tokio::connect::Config::default().tls;
+	let rtmp_tls = Arc::new(tls.build().context("failed to build outbound TLS config")?);
 	let http = reqwest::Client::builder()
 		.use_preconfigured_tls((*rtmp_tls).clone())
 		.build()
 		.context("failed to build webhook HTTP client")?;
+	let mut moq_connect = moq_tokio::connect::Config::default();
+	moq_connect.tls.insecure = config.moq.tls_disable_verify.then_some(true);
 	let moq_client = moq_connect
 		.init(Default::default())
 		.context("failed to initialize MoQ QUIC client")?;
