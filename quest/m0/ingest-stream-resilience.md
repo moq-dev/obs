@@ -4,7 +4,7 @@
 
 Fix live reliability, backpressure, shutdown, and auth-resilience hazards in `moq-ingest`: eliminate the infinite busy-loop spin and registry clobbering when a duplicate `stream_id` connects, gracefully drain active RTMP/MoQ sessions on `SIGTERM`, cap shared MoQ origin cache memory across streams, recover cleanly from target queue drops without forwarding corrupt mid-GOP fragments, stop retry storms on permanent auth/config errors, and harden admin authentication and CLI config validation.
 
-Non-goals: deleting `ingest/src/cache.rs` (owned by [Replace ingest/src/cache.rs with upstream moq-rtmp HeaderCache](/quest/m1/simplify/ingest-cache-upstream.md)), deleting dead `sink_moq`/`sink_rtmp`/`required` code (owned by [Delete dead ingest sink wrappers, unimplemented required flag, and hand-rolled TestEncoder](/quest/m1/simplify/dead-code-and-test-encoder.md)), or migrating `clap` to `usage-rs` (owned by [Bump ingest moq pin past 31f8d02d, replace clap with usage-rs, and trim Cargo features](/quest/m0/ingest-deps-and-moq-pin.md)).
+Non-goals: deleting `ingest/src/cache.rs` (owned by [Replace ingest/src/cache.rs with upstream moq-rtmp HeaderCache](/quest/m1/simplify/ingest-cache-upstream.md)), deleting dead `sink_moq`/`sink_rtmp`/`required` code (owned by [Delete dead ingest sink wrappers, unimplemented required flag, and hand-rolled TestEncoder](/quest/m1/simplify/dead-code-and-test-encoder.md)), or migrating `clap` to `usage-rs` (owned by Bump ingest moq pin past 31f8d02d, replace clap with usage-rs, and trim Cargo features).
 
 ## Plan
 
@@ -34,7 +34,7 @@ Steps:
 5. **Harden admin authentication and add `--check-config` (`ingest/src/admin.rs`, `ingest/src/lib.rs`, `ingest/src/main.rs`).**
    - Replace `provided == Some(expected)` in `check_auth` with a constant-time byte comparison.
    - Emit a `tracing::warn!` on startup when `admin.bind` is non-loopback and `admin.token` is `None`.
-   - Add `--check-config` to `Cli` in `ingest/src/main.rs` (parsing `config.toml` and validating all static route URLs/targets, exiting `0` on valid config or non-zero with error details without binding sockets). Coordinate with `usage-rs` if [Bump ingest moq pin past 31f8d02d, replace clap with usage-rs, and trim Cargo features](/quest/m0/ingest-deps-and-moq-pin.md) has landed.
+   - Add `--check-config` to `Cli` in `ingest/src/main.rs` (parsing `config.toml` and validating all static route URLs/targets, exiting `0` on valid config or non-zero with error details without binding sockets). Coordinate with `usage-rs` if Bump ingest moq pin past 31f8d02d, replace clap with usage-rs, and trim Cargo features has landed.
 
 6. **Validation.**
    - Add integration/unit tests in `ingest/tests/integration.rs` and `ingest/src/` covering: duplicate `stream_id` takeover (predecessor stops its targets before replacement dials without spinning, replacement stays visible in `/v1/streams` and receives `/v1/break-glass`), `SIGTERM` graceful drain flushing `stream.ended` webhooks across concurrent streams, permanent auth failure stopping retries in `TargetState::Failed` while transient RTMP `BadName` remains retryable, queue-full drop with a pre-drop keyframe already queued still re-priming strictly after the gap, and `--check-config` pass/fail exit codes.
@@ -44,7 +44,6 @@ Public API: adds `"failed"` variant to `TargetState` JSON in `GET /v1/streams`, 
 
 ## Related
 
-- [Bump ingest moq pin past 31f8d02d, replace clap with usage-rs, and trim Cargo features](/quest/m0/ingest-deps-and-moq-pin.md) - also edits `ingest/src/main.rs`
 - [Replace ingest/src/cache.rs with upstream moq-rtmp HeaderCache](/quest/m1/simplify/ingest-cache-upstream.md) - replaces `ingest/src/cache.rs`
 - [Delete dead ingest sink wrappers, unimplemented required flag, and hand-rolled TestEncoder](/quest/m1/simplify/dead-code-and-test-encoder.md) - removes unused `TargetSpec.required` and dead sink modules
 - [Drop curl from ingest/Dockerfile, add --healthcheck, and pin CloudFormation source fallback](/quest/m1/dep-trim/ingest-docker-and-aws-deps.md) - adds `--healthcheck` to `ingest/src/main.rs`

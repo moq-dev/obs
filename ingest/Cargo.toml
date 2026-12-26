@@ -2,7 +2,7 @@
 name = "moq-ingest"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96"
 publish = false
 description = "Self-hosted RTMP(S) ingest router and splitter for Media over QUIC (MoQ) and RTMP(S) failover"
 license = "MIT OR Apache-2.0"
@@ -12,25 +12,25 @@ categories = ["multimedia", "network-programming"]
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
-bytes = "1"
-clap = { version = "4", features = ["derive", "env"] }
-moq-net = { git = "https://github.com/moq-dev/moq", rev = "31f8d02d86784d4bdad45eb88f029e9b3b1ab83d", features = ["async"] }
-moq-rtmp = { git = "https://github.com/moq-dev/moq", rev = "31f8d02d86784d4bdad45eb88f029e9b3b1ab83d" }
-moq-tokio = { git = "https://github.com/moq-dev/moq", rev = "31f8d02d86784d4bdad45eb88f029e9b3b1ab83d" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+moq-net.workspace = true
+moq-rtmp.workspace = true
+moq-tokio.workspace = true
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-toml = "1.1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+toml = { version = "1.1", default-features = false, features = ["parse", "serde"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = { version = "2", features = ["serde"] }
+usage-rs = "7"
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
-hang = { git = "https://github.com/moq-dev/moq", rev = "31f8d02d86784d4bdad45eb88f029e9b3b1ab83d", features = ["async"] }
+bytes = "1"
+hang.workspace = true
 kodecs-rtmp = "0.2.3"
 serde_json = "1"
 tokio = { version = "1", features = ["test-util"] }

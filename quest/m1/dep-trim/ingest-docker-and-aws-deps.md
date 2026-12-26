@@ -35,4 +35,3 @@ Public API: adds `--healthcheck` CLI flag to `moq-ingest` (`publish = false`) an
 
 - [Add BuildKit Cargo cache mounts and .dockerignore for ingest/Dockerfile](/quest/m1/ingest-docker-cache.md) - also edits `ingest/Dockerfile`
 - [Harden AWS CloudFormation template with SSM config, TLS-only ingest, and scoped IAM](/quest/m0/aws-hardening.md) - also edits `ingest/deploy/aws/cloudformation.yaml`
-- [Bump ingest moq pin past 31f8d02d, replace clap with usage-rs, and trim Cargo features](/quest/m0/ingest-deps-and-moq-pin.md) - migrates `ingest/src/main.rs` CLI parsing to `usage-rs`

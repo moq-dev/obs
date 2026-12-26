@@ -35,6 +35,5 @@ Public API: none. Wire: none.
 ## Related
 
 - [Prebuild moq-cpp/moq.o in Nix and parallelize plugin C++ checks and tests](/quest/m0/ci-speed/plugin-cpp-parallel.md) - also edits `flake.nix` and `plugin/sh/moq.sh` (preserving the `MOQ_LOCAL` override contract)
-- [Bump ingest moq pin past 31f8d02d, replace clap with usage-rs, and trim Cargo features](/quest/m0/ingest-deps-and-moq-pin.md) - bumps the companion `ingest/Cargo.toml` `moq-*` pin past the same `lite-07` bug
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - must preserve the `MOQ_LOCAL` local override when migrating to `cpp-v*` release archives
 - [Back an internal OBS video encoder with moq-video](/quest/m1/obs-moq-video/adapter.md) - will bump the pin further once `moq-dev/moq#11391` ships

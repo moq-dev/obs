@@ -4,7 +4,7 @@
 
 Enable zero-downtime certificate rotation and graceful load-balancer draining on self-hosted `moq-ingest` nodes without disconnecting live broadcasters: reload `[rtmp.tls]` cert/key on `SIGHUP`, expose bearer-authenticated `POST /v1/drain` and `DELETE /v1/drain`, and expose a dedicated `GET /readyz` readiness endpoint returning HTTP `503 Service Unavailable` when draining or at `max_streams` capacity while keeping `GET /healthz` as liveness (`200 OK`) so AWS ASG/NLB and Docker liveness checks never terminate live nodes.
 
-Non-goals: `SIGTERM` shutdown draining (owned by [Harden moq-ingest against duplicate stream_id spin, ungraceful shutdown, backpressure corruption, and auth retry storms](/quest/m0/ingest-stream-resilience.md)) or filesystem watching via `notify` (kept disabled by [Bump ingest moq pin past 31f8d02d, replace clap with usage-rs, and trim Cargo features](/quest/m0/ingest-deps-and-moq-pin.md)).
+Non-goals: `SIGTERM` shutdown draining (owned by [Harden moq-ingest against duplicate stream_id spin, ungraceful shutdown, backpressure corruption, and auth retry storms](/quest/m0/ingest-stream-resilience.md)) or filesystem watching via `notify` (kept disabled by Bump ingest moq pin past 31f8d02d, replace clap with usage-rs, and trim Cargo features).
 
 ## Plan
 
@@ -39,5 +39,4 @@ Public API: adds `POST /v1/drain`, `DELETE /v1/drain`, `GET /readyz` (returning 
 ## Related
 
 - [Harden moq-ingest against duplicate stream_id spin, ungraceful shutdown, backpressure corruption, and auth retry storms](/quest/m0/ingest-stream-resilience.md) - also edits `ingest/src/lib.rs`, `ingest/src/admin.rs`, and `ingest/src/main.rs`
-- [Bump ingest moq pin past 31f8d02d, replace clap with usage-rs, and trim Cargo features](/quest/m0/ingest-deps-and-moq-pin.md) - keeps `moq-tokio` `watch` disabled
 - [Ship moq-ingest releases, GHCR image, Docker Compose, systemd unit, and CloudFormation fixes](/quest/m1/ingest-release-and-deploy.md) - pairs with `ExecReload` in `moq-ingest.service`
