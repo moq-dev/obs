@@ -33,12 +33,12 @@
 	},
 	"platformConfig": {
 		"macos": {
-			"bundleId": "dev.montevideotech.obs-moq"
+			"bundleId": "dev.moq.obs-moq"
 		}
 	},
 	"name": "obs-moq",
 	"displayName": "MOQ for OBS",
-	"author": "Montevideo Tech",
-	"website": "https://montevideotech.dev",
-	"email": "emil@qualabs.com"
+	"author": "moq.dev",
+	"website": "https://moq.dev",
+	"email": "hello@moq.dev"
 }

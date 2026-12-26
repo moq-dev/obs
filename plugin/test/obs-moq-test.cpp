@@ -19,18 +19,6 @@ extern "C" {
 
 void blog(int, const char *, ...) {}
 
-lookup_t *obs_module_load_locale(obs_module_t *, const char *, const char *)
-{
-	return nullptr;
-}
-
-void text_lookup_destroy(lookup_t *) {}
-
-bool text_lookup_getstr(lookup_t *, const char *, const char **)
-{
-	return false;
-}
-
 } // extern "C"
 
 void register_moq_audio_encoder() {}

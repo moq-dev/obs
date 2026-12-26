@@ -32,7 +32,6 @@ stdenv.mkDerivation {
   dontWrapQtApps = true;
 
   cmakeFlags = [
-    "-DBUILD_PLUGIN=ON"
     "-DENABLE_FRONTEND_API=ON"
     "-DENABLE_QT=ON"
     "-DMOQ_LOCAL=${moq}"

@@ -159,7 +159,6 @@ else
     }
     mkdir -p "$STAGE/obs-moq/bin/64bit"
     cp "$LIB" "$STAGE/obs-moq/bin/64bit/"
-    cp -R "$SCRIPT_DIR/data" "$STAGE/obs-moq/"
 fi
 
 cp "$SCRIPT_DIR/LICENSE" "$STAGE/"

@@ -13,7 +13,6 @@
 				"ENABLE_FRONTEND_API": true,
 				"ENABLE_QT": true,
 				"CMAKE_EXPORT_COMPILE_COMMANDS": true,
-				"BUILD_PLUGIN": true,
 				"MOQ_ARCHIVE": "tar.gz"
 			}
 		},
@@ -42,17 +41,6 @@
 			}
 		},
 		{
-			"name": "macos-ci",
-			"inherits": ["macos"],
-			"displayName": "macOS Apple Silicon CI build",
-			"description": "Build for macOS 12.0+ on Apple Silicon for CI",
-			"generator": "Xcode",
-			"cacheVariables": {
-				"CMAKE_COMPILE_WARNING_AS_ERROR": true,
-				"ENABLE_CCACHE": true
-			}
-		},
-		{
 			"name": "windows-x64",
 			"displayName": "Windows x64",
 			"description": "Build for Windows x64",
@@ -72,15 +60,6 @@
 			"cacheVariables": {
 				"MOQ_TARGET": "x86_64-pc-windows-msvc",
 				"MOQ_ARCHIVE": "zip"
-			}
-		},
-		{
-			"name": "windows-ci-x64",
-			"inherits": ["windows-x64"],
-			"displayName": "Windows x64 CI build",
-			"description": "Build for Windows x64 on CI",
-			"cacheVariables": {
-				"CMAKE_COMPILE_WARNING_AS_ERROR": true
 			}
 		},
 		{
@@ -104,17 +83,6 @@
 				"CMAKE_INSTALL_LIBDIR": "lib/CMAKE_SYSTEM_PROCESSOR-linux-gnu",
 				"MOQ_TARGET": "x86_64-unknown-linux-gnu"
 			}
-		},
-		{
-			"name": "ubuntu-ci-x86_64",
-			"inherits": ["ubuntu-x86_64"],
-			"displayName": "Ubuntu x86_64 CI build",
-			"description": "Build for Ubuntu x86_64 on CI",
-			"cacheVariables": {
-				"CMAKE_BUILD_TYPE": "RelWithDebInfo",
-				"CMAKE_COMPILE_WARNING_AS_ERROR": true,
-				"ENABLE_CCACHE": true
-			}
 		}
 	],
 	"buildPresets": [
@@ -126,13 +94,6 @@
 			"configuration": "RelWithDebInfo"
 		},
 		{
-			"name": "macos-ci",
-			"configurePreset": "macos-ci",
-			"displayName": "macOS Apple Silicon CI",
-			"description": "macOS CI build for Apple Silicon",
-			"configuration": "RelWithDebInfo"
-		},
-		{
 			"name": "windows-x64",
 			"configurePreset": "windows-x64",
 			"displayName": "Windows x64",
@@ -140,24 +101,10 @@
 			"configuration": "RelWithDebInfo"
 		},
 		{
-			"name": "windows-ci-x64",
-			"configurePreset": "windows-ci-x64",
-			"displayName": "Windows x64 CI",
-			"description": "Windows CI build for x64 (RelWithDebInfo configuration)",
-			"configuration": "RelWithDebInfo"
-		},
-		{
 			"name": "ubuntu-x86_64",
 			"configurePreset": "ubuntu-x86_64",
 			"displayName": "Ubuntu x86_64",
 			"description": "Ubuntu build for x86_64",
-			"configuration": "RelWithDebInfo"
-		},
-		{
-			"name": "ubuntu-ci-x86_64",
-			"configurePreset": "ubuntu-ci-x86_64",
-			"displayName": "Ubuntu x86_64 CI",
-			"description": "Ubuntu CI build for x86_64",
 			"configuration": "RelWithDebInfo"
 		}
 	]

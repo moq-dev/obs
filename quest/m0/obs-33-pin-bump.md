@@ -25,7 +25,7 @@ Steps:
 2. **Check OBS 33 API compatibility, macOS deployment target, and macOS `AGL.framework` stub (`plugin/CMakeLists.txt`, `plugin/CMakePresets.json`, `plugin/src/`).**
    - Compile and link `obs-moq` against OBS 33.0.3 (`nix develop .#obs --command just plugin ci` on Linux, native Xcode on macOS, native MSVC on Windows), fixing any deprecated/changed `libobs`, `obs-frontend-api`, or Qt6 symbols.
    - Raise `CMAKE_OSX_DEPLOYMENT_TARGET` in `plugin/CMakePresets.json` from `"12.0"` to `"13.0"` (and update the preset description) to match `obs-deps 2026-10-23` Qt6's macOS 13.0+ floor and eliminate deployment-target linker warnings.
-   - Test removing the macOS `AGL.framework` linker stub (`plugin/CMakeLists.txt:117-146`) against `obs-deps 2026-10-23` Qt6 on a current macOS SDK; delete it if Qt6 links cleanly without it, or keep it with an updated comment if `WrapOpenGL` still references `AGL`.
+   - Test removing the macOS `AGL.framework` linker stub in `plugin/CMakeLists.txt` against `obs-deps 2026-10-23` Qt6 on a current macOS SDK; delete it if Qt6 links cleanly without it, or keep it with an updated comment if `WrapOpenGL` still references `AGL`.
 
 3. **Validation.**
    - Run `just ci --all`, `just plugin test` (TSan), and `nix develop .#obs --command just plugin ci` on Linux.
@@ -37,7 +37,3 @@ Public API: updates `@moq/obs`'s `PLUGIN_OBS` diagnostic string from `32.2.2` to
 
 - macos - verifies `obs-deps 2026-10-23`, OBS 33.0.3 Xcode build, and whether the `AGL.framework` stub is still needed
 - windows - verifies `obs-deps 2026-10-23` and OBS 33.0.3 MSVC build
-
-## Related
-
-- [Collapse vendored obs-plugintemplate CMake boilerplate and update buildspec metadata](/quest/m1/simplify/cmake-collapse.md) - also edits `plugin/buildspec.json` metadata and `plugin/CMakeLists.txt`

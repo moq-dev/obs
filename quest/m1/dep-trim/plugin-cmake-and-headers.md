@@ -21,4 +21,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Replace OBS source FFmpeg video decoding with moq-video](/quest/m1/obs-moq-video/source.md) - removes remaining FFmpeg linkage (`avcodec`, `avutil`, `swscale`)
-- [Collapse vendored obs-plugintemplate CMake boilerplate and update buildspec metadata](/quest/m1/simplify/cmake-collapse.md) - also simplifies `plugin/CMakeLists.txt`
