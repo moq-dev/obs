@@ -430,6 +430,46 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 	ingest.shutdown().await;
 }
 
+/// FFmpeg starts at timestamp 0, which keys the first MoQ group at 0. moq-net then removes an
+/// empty range that rangemap before 1.10 aborted on.
+#[tokio::test]
+async fn first_keyframe_at_timestamp_zero_reaches_moq() {
+	let (url, consumer, _stop) = spawn_moq_receiver().await;
+	let mut cfg = Config::default();
+	cfg.rtmp.bind = "127.0.0.1:0".parse().unwrap();
+	cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+	cfg.moq.tls_disable_verify = true;
+	cfg.routes = vec![StaticRoute {
+		app: None,
+		stream_key: "zero".into(),
+		targets: vec![StaticTarget {
+			id: "moq".into(),
+			group: "moq".into(),
+			role: TargetRole::Active,
+			required: false,
+			kind: "moq".into(),
+			url: url.to_string(),
+			broadcast: "zero.hang".into(),
+			stream_key: None,
+		}],
+	}];
+	let ingest = moq_ingest::start(cfg).await.unwrap();
+	let mut enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "zero")
+		.await
+		.unwrap();
+	for msg in [
+		Message::new(MessageKind::Video, avc_seq_header(), 0),
+		Message::new(MessageKind::Video, avc_keyframe(1), 0),
+	] {
+		enc.send(&msg).await.unwrap();
+	}
+
+	let (_track, mut video) = media(&consumer, "zero.hang", false).await;
+	assert_frame(&mut video, 0, &avc_keyframe(1)[5..]).await;
+	enc.unpublish().await.unwrap();
+	ingest.shutdown().await;
+}
+
 #[tokio::test]
 async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 	let (rtmp_dst_addr, mut rtmp_rx) = spawn_rtmp_receiver().await;
