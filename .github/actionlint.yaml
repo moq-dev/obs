@@ -2,3 +2,4 @@ self-hosted-runner:
   labels:
     - quest-queue
     - public
+    - public-linux-arm64
