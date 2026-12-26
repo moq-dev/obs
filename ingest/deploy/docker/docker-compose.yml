@@ -11,6 +11,14 @@ services:
     ports:
       - "${MOQ_INGEST_RTMP_PORT:-1935}:1935"
       - "${MOQ_INGEST_ADMIN_PORT:-8080}:8080"
+      # Direct RTMPS on :443 also needs the matching [rtmp.tls] config.
+      # - "443:443"
+    # Uncomment for direct RTMPS on :443 as the non-root `moq` user.
+    # cap_add:
+    #   - NET_BIND_SERVICE
+    # sysctls:
+    #   net.ipv4.ip_unprivileged_port_start: "0"
     volumes:
       - "${MOQ_INGEST_CONFIG:-./config.toml}:/etc/moq-ingest/config.toml:ro"
+      # - ./certs:/etc/moq-ingest/certs:ro
     restart: unless-stopped

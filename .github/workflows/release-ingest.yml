@@ -46,7 +46,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
     permissions:
       contents: read
     steps:
@@ -101,12 +101,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
         run: gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --latest=false dist/*
 
   image-dry-run:
     if: github.event_name == 'workflow_dispatch' && github.repository_owner == 'moq-dev'
     needs: verify
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -116,12 +125,22 @@ jobs:
           persist-credentials: false
       - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
       - name: Build image without pushing
-        run: docker buildx build --platform linux/amd64,linux/arm64 --tag ghcr.io/moq-dev/moq-ingest:dry-run --output type=oci,dest=/tmp/moq-ingest.tar -f ingest/Dockerfile .
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: docker buildx build --platform "linux/$ARCH" --tag ghcr.io/moq-dev/moq-ingest:dry-run --output type=oci,dest=/tmp/moq-ingest-"$ARCH".tar -f ingest/Dockerfile .
 
   image-publish:
     if: github.event_name == 'push' && github.repository_owner == 'moq-dev'
     needs: verify
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -136,16 +155,60 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Build and push image
+      - name: Build and push image by digest
         env:
-          TAG: ${{ github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
+        with:
+          context: .
+          file: ingest/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/moq-dev/moq-ingest,push-by-digest=true,name-canonical=true,push=true
+      - name: Export image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ingest-image-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  image-merge:
+    if: github.event_name == 'push' && github.repository_owner == 'moq-dev'
+    needs: [verify, image-publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: /tmp/digests
+          pattern: ingest-image-digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish multi-platform image
+        env:
+          VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          version="${TAG#ingest-v}"
-          [[ -n "$version" && "$version" != "$TAG" ]]
-          docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            --tag "ghcr.io/moq-dev/moq-ingest:$version" \
-            --tag ghcr.io/moq-dev/moq-ingest:latest \
-            --push \
-            -f ingest/Dockerfile .
+          version="${VERSION#ingest-v}"
+          [[ -n "$version" && "$version" != "$VERSION" ]]
+          sources=()
+          for digest in /tmp/digests/*; do
+            sources+=("ghcr.io/moq-dev/moq-ingest@sha256:$(basename "$digest")")
+          done
+          docker buildx imagetools create \
+            -t "ghcr.io/moq-dev/moq-ingest:$version" \
+            -t ghcr.io/moq-dev/moq-ingest:latest \
+            "${sources[@]}"

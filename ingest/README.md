@@ -98,6 +98,12 @@ MOQ_INGEST_ADMIN_TOKEN="$(openssl rand -hex 32)" \
   docker compose -f docker-compose.yml up -d
 ```
 
+For direct RTMPS termination in Compose, set `[rtmp].bind` to `0.0.0.0:443`,
+configure `[rtmp.tls]` with paths under `/etc/moq-ingest/certs`, then uncomment
+the `443:443` port, certificate mount, and either `NET_BIND_SERVICE` or the
+`net.ipv4.ip_unprivileged_port_start=0` sysctl in the Compose file. The container
+already runs as the unprivileged `moq` user.
+
 Set `MOQ_INGEST_CONFIG`, `MOQ_INGEST_RTMP_PORT`, and `MOQ_INGEST_ADMIN_PORT` to
 override the mounted file or host ports. The container listens on RTMP `1935`
 and the admin API `8080` by default. Put a TLS terminator in front of it for

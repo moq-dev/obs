@@ -518,13 +518,14 @@ Resources:
               if [[ "$BINARY_URL" == *.tar.gz ]]; then
                 archive_dir=$(mktemp -d /tmp/moq-ingest.XXXXXX)
                 tar -xzf /tmp/moq-ingest.download --no-same-owner -C "$archive_dir"
-                mapfile -t binary_paths < <(find "$archive_dir" -type f -name moq-ingest -print)
-                if (( ${#binary_paths[@]} != 1 )); then
+                binary_count=$(find "$archive_dir" -type f -name moq-ingest -print | wc -l)
+                if [[ "$binary_count" != 1 ]]; then
                   echo "expected exactly one moq-ingest executable in $BINARY_URL" >&2
                   rm -rf "$archive_dir"
                   exit 1
                 fi
-                install -m 0755 "${binary_paths[0]}" /usr/local/bin/moq-ingest
+                binary_path=$(find "$archive_dir" -type f -name moq-ingest -print -quit)
+                install -m 0755 "$binary_path" /usr/local/bin/moq-ingest
                 rm -rf "$archive_dir"
               else
                 install -m 0755 /tmp/moq-ingest.download /usr/local/bin/moq-ingest
