@@ -5,7 +5,18 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$here/.."
 mode=${1:-plain}
+flags=(-std=c++17 -g -O0 -pthread -Werror)
+case "$mode" in
+    plain) ;;
+    tsan) flags+=(-fsanitize=thread) ;;
+    *)
+        echo "expected plain or tsan" >&2
+        exit 2
+        ;;
+esac
 
+source "$here/jobs.sh"
+init_jobs UNIT_JOBS
 cxx="${CXX:-c++}"
 if ! command -v "$cxx" >/dev/null; then
     echo "no C++ compiler at '$cxx'" >&2
@@ -17,37 +28,57 @@ if ! pkg-config --exists libavcodec libavutil libswscale; then
     exit 1
 fi
 
-includes_raw=$("$here/includes.sh")
+moq_prefix=$("$here/moq.sh")
+includes_raw=$(MOQ_PREFIX="$moq_prefix" "$here/includes.sh")
 includes=()
 while IFS= read -r flag; do includes+=("$flag"); done <<<"$includes_raw"
-
 ffmpeg=$(pkg-config --cflags libavcodec libavutil libswscale)
-
-moq_prefix=$("$here/moq.sh")
 moq_pc="$moq_prefix/lib/pkgconfig/moq-cpp.pc"
-moq_sources=$(pkg-config --variable=sources "$moq_pc")
 moq_libs=$(pkg-config --libs "$moq_pc")
 
-flags=(-std=c++17 -g -O0 -pthread -Werror)
-if [ "$mode" = "tsan" ]; then
-    flags+=(-fsanitize=thread)
+run_test() {
+    local name=$1
+    shift
+    "$cxx" "${flags[@]}" "${includes[@]}" -o "$out/$name-test" "test/$name-test.cpp" "$@"
+    TSAN_OPTIONS="halt_on_error=1 suppressions=$PWD/test/tsan.supp" "$out/$name-test"
+}
+
+standalone=(moq-quality-defaults moq-dock-stop moq-error moq-encoder-latency moq-encoder-rate moq-dial moq-spark moq-token-refusal)
+linked=(moq-audio-encoder moq-output moq-settings moq-source obs-moq)
+
+# Only moq.sh's pinned fast path returns the store prefix. Check compiler
+# identity too: the shell sets CXX to g++ or clang++, aliases of c++.
+if [[ $mode == plain && $moq_prefix == "${MOQ_CPP_PREFIX:-}" && -f "${MOQ_CPP_UNIT_OBJ:-}" &&
+    -n "${MOQ_CPP_CXX:-}" && $(command -v "$cxx") -ef "$MOQ_CPP_CXX" ]]; then
+    obj=$MOQ_CPP_UNIT_OBJ
+    ready=true
+else
+    obj="$out/moq.o"
+    ready=false
+    moq_sources=$(pkg-config --variable=sources "$moq_pc")
+    start_job moq.o "$cxx" "${flags[@]}" "${includes[@]}" -c "$moq_sources" -o "$obj"
 fi
 
-out=$(mktemp -d)
-trap 'rm -rf "$out"' EXIT
-
-"$cxx" "${flags[@]}" "${includes[@]}" -c "$moq_sources" -o "$out/moq.o"
-
-for name in moq-audio-encoder moq-output moq-settings moq-source obs-moq; do
-    sources=("test/$name-test.cpp")
-    if [ "$name" != moq-source ]; then sources+=("src/$name.cpp"); fi
-    # shellcheck disable=SC2086
-    "$cxx" "${flags[@]}" "${includes[@]}" $ffmpeg \
-        -o "$out/$name-test" "${sources[@]}" "$out/moq.o" $moq_libs
-    TSAN_OPTIONS="halt_on_error=1 suppressions=$PWD/test/tsan.supp" "$out/$name-test"
+# Start the expensive linked tests as soon as their object is available.
+i=0
+j=0
+while true; do
+    while ((${#running[@]} < limit)); do
+        if $ready && ((i < ${#linked[@]})); then
+            name=${linked[i++]}
+            sources=()
+            if [[ $name != moq-source ]]; then sources+=("src/$name.cpp"); fi
+            # shellcheck disable=SC2086
+            start_job "$name" run_test "$name" $ffmpeg "${sources[@]}" "$obj" $moq_libs
+        elif ((j < ${#standalone[@]})); then
+            name=${standalone[j++]}
+            start_job "$name" run_test "$name"
+        else
+            break
+        fi
+    done
+    ((${#running[@]})) || break
+    wait_job
+    if [[ $finished == moq.o ]]; then ready=true; fi
 done
-for name in moq-quality-defaults moq-dock-stop moq-error moq-encoder-latency moq-encoder-rate moq-dial moq-spark moq-token-refusal; do
-    "$cxx" "${flags[@]}" "${includes[@]}" \
-        -o "$out/$name-test" "test/$name-test.cpp"
-    TSAN_OPTIONS="halt_on_error=1 suppressions=$PWD/test/tsan.supp" "$out/$name-test"
-done
+exit "$status"

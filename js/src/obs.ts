@@ -563,7 +563,7 @@ export class Obs {
 		throw new Error(
 			older
 				? `the MoQ plugin is not loaded: it needs OBS ${major}.${minor} or newer, and this is OBS ${this.version.obs}`
-				: "the MoQ plugin is not loaded: install it from https://github.com/moq-dev/obs/releases",
+				: "the MoQ plugin is not loaded: install it as https://github.com/moq-dev/obs/blob/main/plugin/README.md#install describes",
 		);
 	}
 

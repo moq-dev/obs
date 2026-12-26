@@ -1,7 +1,8 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use tracing_subscriber::EnvFilter;
 
 use moq_ingest::config::Config;
@@ -31,13 +32,41 @@ struct Cli {
 	#[usage(long, env = "MOQ_INGEST_LOG_JSON", require_equals, default_missing = "true")]
 	log_json: Option<bool>,
 
+	/// Check the admin health endpoint and exit.
+	#[usage(long)]
+	healthcheck: bool,
+
 	/// Parse and validate configuration, then exit without binding listeners.
 	#[usage(long)]
 	check_config: bool,
 }
 
+async fn healthcheck(mut addr: SocketAddr) -> anyhow::Result<()> {
+	match &mut addr {
+		SocketAddr::V4(v4) if v4.ip().is_unspecified() => v4.set_ip(Ipv4Addr::LOCALHOST),
+		SocketAddr::V6(v6) if v6.ip().is_unspecified() => v6.set_ip(Ipv6Addr::LOCALHOST),
+		_ => {}
+	}
+	let client = reqwest::Client::builder()
+		.timeout(Duration::from_secs(2))
+		.no_proxy()
+		.redirect(reqwest::redirect::Policy::none())
+		.build()
+		.context("failed to build healthcheck HTTP client")?;
+	let response = client
+		.get(format!("http://{addr}/healthz"))
+		.send()
+		.await
+		.with_context(|| format!("healthcheck request to {addr} failed"))?;
+	if response.status() != reqwest::StatusCode::OK {
+		bail!("healthcheck request to {addr} returned {}", response.status());
+	}
+	Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+	moq_tokio::crypto::install_default();
 	let cli = Cli::parse();
 
 	let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,moq_ingest=info"));
@@ -78,6 +107,10 @@ async fn main() -> anyhow::Result<()> {
 	}
 	if let Some(token) = cli.admin_token {
 		config.admin.token = Some(token);
+	}
+
+	if cli.healthcheck {
+		return healthcheck(config.admin.bind).await;
 	}
 
 	if cli.check_config {

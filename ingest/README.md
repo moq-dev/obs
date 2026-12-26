@@ -52,6 +52,12 @@ cp ingest/config.example.toml ingest/config.toml
 cargo run --release -p moq-ingest -- --config ingest/config.toml
 ```
 
+Check a config without starting any listeners. It prints `configuration is valid` and exits 0, or prints the problem and exits 1:
+
+```bash
+cargo run --release -p moq-ingest -- --config ingest/config.toml --check-config
+```
+
 Stream from OBS or FFmpeg to `rtmp://127.0.0.1:1935/live/<stream-key>`, using the route's `stream_key`. The example config serves one channel; for many broadcasters, set `[webhook].route_url` so each key gets its own broadcast name:
 
 ```bash
@@ -59,6 +65,51 @@ ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency
   -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -c:a aac \
   -f flv "rtmp://127.0.0.1:1935/live/$INGEST_KEY"
 ```
+
+Then confirm that media arrives, not only that the encoder connected:
+
+1. `curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/v1/streams` lists the stream. Every active target should read `"state":"connected"`, with `messages_forwarded` rising.
+2. Watch the MoQ broadcast from the relay with the [`moq` CLI](https://doc.moq.dev/bin/cli), using the target's `url` and `broadcast`:
+
+   ```bash
+   moq --connect "$MOQ_URL" --broadcast live/channel.hang fetch catalog.json
+   ```
+
+If something fails, see [Troubleshooting](../docs/troubleshooting.md#moq-ingest-problems).
+
+### Nix
+
+On Linux or macOS, run `moq-ingest` directly with your [configuration](config.example.toml).
+
+```bash
+nix run github:moq-dev/obs#moq-ingest -- --config ./config.toml
+```
+
+For a declarative NixOS install, add `inputs.obs.url = "github:moq-dev/obs";`
+to your flake and include this module in your NixOS `modules` list where
+`inputs` is in scope.
+
+```nix
+({ pkgs, ... }: {
+  nixpkgs.overlays = [ inputs.obs.overlays.default ];
+  environment.systemPackages = [ pkgs.moq-ingest ];
+})
+```
+
+## Command Line
+
+Flags override the config file. [`config.example.toml`](config.example.toml) lists the config keys, and an unknown key is an error.
+
+| Flag | Environment variable | Purpose |
+| --- | --- | --- |
+| `-c`, `--config <FILE>` | `MOQ_INGEST_CONFIG` | TOML config file |
+| `--rtmp-bind <ADDR>` | `MOQ_INGEST_RTMP_BIND` | RTMP(S) listener (default `0.0.0.0:1935`) |
+| `--admin-bind <ADDR>` | `MOQ_INGEST_ADMIN_BIND` | Admin API listener (default `127.0.0.1:8080`) |
+| `--admin-token <TOKEN>` | `MOQ_INGEST_ADMIN_TOKEN` | Bearer token for `/v1/*` and `/metrics` |
+| `--log-json[=true\|false]` | `MOQ_INGEST_LOG_JSON` | Log as JSON |
+| `--check-config` | | Validate the config and exit |
+| `--healthcheck` | | Request `/healthz` from the server at the configured admin address, then exit 0 if it answers `200` within 2 s |
+| | `RUST_LOG` | Log filter (default `info`) |
 
 ## Routing Webhook Contract
 
@@ -101,6 +152,18 @@ Set `[webhook].route_url` to authenticate stream keys and pick per-broadcaster d
 
 Return `{"allow": false, "reason": "invalid key"}` (or HTTP `401`/`403`) to reject the publish.
 
+Each target takes these fields, here and in `PUT /v1/streams/{id}/targets`:
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `id` | yes | Name of this target, unique within the stream |
+| `kind` | yes | `moq` or `rtmp` |
+| `url` | yes | Destination URL |
+| `group` | no | Name that break-glass disables or promotes (default: the `kind`) |
+| `role` | no | `active` (default) or `standby` |
+| `broadcast` | no | MoQ only: broadcast name under `url` |
+| `stream_key` | no | RTMP only: key to publish with. `url` must then end at the app |
+
 ## Provider RTMP(S) Tee Examples
 
 Each example tees one channel to MoQ and a provider's RTMPS ingest, and is parsed and routed by `cargo test`:
@@ -125,7 +188,7 @@ All `/v1/*` and `/metrics` endpoints require `Authorization: Bearer <admin.token
 | --- | --- |
 | `GET /healthz` | Liveness: `200` while the process runs, even when draining or full (`status`, `active_streams`, `break_glass_active`, `draining`) |
 | `GET /readyz` | Readiness: `200` (`ok`), or `503` when `draining` or `full` (`status`, `active_streams`, `max_streams`, `draining`) |
-| `GET /metrics` | Prometheus metrics (active streams, bytes/messages per kind, drops, reconnects, failovers) |
+| `GET /metrics` | Prometheus metrics ([every metric](#metrics)) |
 | `GET /v1/streams` | List active streams and per-target health/counters |
 | `PUT /v1/streams/{id}/targets` | Hot-replace targets on one live stream without disconnecting the encoder |
 | `DELETE /v1/streams/{id}` | Disconnect one live stream |
@@ -156,6 +219,131 @@ curl -X POST http://127.0.0.1:8080/v1/break-glass \
 curl -X DELETE http://127.0.0.1:8080/v1/break-glass \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
+
+### Response formats
+
+`GET /healthz`:
+
+```json
+{"status": "ok", "active_streams": 1, "break_glass_active": false, "draining": false}
+```
+
+`GET /readyz`, where `status` is `ok`, `draining`, or `full`:
+
+```json
+{"status": "ok", "active_streams": 1, "max_streams": 10000, "draining": false}
+```
+
+`POST` and `DELETE /v1/drain`:
+
+```json
+{"draining": true, "active_streams": 1}
+```
+
+`GET /v1/streams`:
+
+```json
+{
+  "streams": [
+    {
+      "id": "channel-42",
+      "app": "live",
+      "peer": "203.0.113.10:54321",
+      "started_at": 1766700000,
+      "uptime_secs": 42,
+      "has_video_header": true,
+      "has_audio_header": true,
+      "has_metadata": true,
+      "failover_active": false,
+      "targets": [
+        {
+          "id": "moq-primary",
+          "group": "moq",
+          "kind": "moq",
+          "role": "active",
+          "state": "reconnecting",
+          "endpoint": "https://cdn.example.com/my-project [broadcast=live/channel-42.hang]",
+          "last_error": "target dial timed out",
+          "messages_forwarded": 1260,
+          "bytes_forwarded": 7340032,
+          "messages_dropped": 0,
+          "reconnects": 1
+        }
+      ]
+    }
+  ]
+}
+```
+
+`started_at` is Unix time in seconds. `last_error` is left out when there is none. `failover_active` is true only after an automatic failover, not after a break-glass promotion.
+
+| `state` | Meaning |
+| --- | --- |
+| `standby` | Waiting to be promoted, not connected |
+| `connecting` | Dialing or handshaking |
+| `connected` | Forwarding media |
+| `reconnecting` | The connection failed; waiting to retry |
+| `disabled` | Turned off by break-glass |
+| `failed` | A configuration or authorization error that will not be retried |
+
+`PUT /v1/streams/{id}/targets` replaces all of the stream's targets, with the [target fields](#routing-webhook-contract) above:
+
+```json
+{
+  "targets": [
+    {"id": "moq-primary", "kind": "moq", "url": "https://cdn.example.com/my-project", "broadcast": "live/channel-42.hang"}
+  ]
+}
+```
+
+It answers `202` with an empty body, and so does `DELETE /v1/streams/{id}`.
+
+`POST` and `DELETE /v1/break-glass` return the new state and how many streams it reached. `GET` returns only the inner `state` object:
+
+```json
+{
+  "state": {
+    "disabled_groups": ["moq"],
+    "promoted_groups": ["rtmp"],
+    "reason": "upstream incident",
+    "updated_at": 1766700000
+  },
+  "streams_notified": 1
+}
+```
+
+| Error | Cause |
+| --- | --- |
+| `401` `{"error": "missing or invalid bearer token"}` | A missing or wrong admin token |
+| `404` ``{"error": "stream `x` not found"}`` | No live stream has that ID |
+| `422`, plain text naming the field | The JSON body does not match the format |
+
+### Metrics
+
+| Metric | Type | Counts |
+| --- | --- | --- |
+| `moq_ingest_streams_active` | gauge | RTMP streams now live |
+| `moq_ingest_streams_accepted_total` | counter | Publishes accepted |
+| `moq_ingest_streams_rejected_total` | counter | Publishes rejected |
+| `moq_ingest_messages_ingested_total` | counter | RTMP messages received |
+| `moq_ingest_bytes_ingested_total` | counter | RTMP payload bytes received |
+| `moq_ingest_messages_forwarded_total{kind="moq"\|"rtmp"}` | counter | Messages forwarded |
+| `moq_ingest_bytes_forwarded_total{kind="moq"\|"rtmp"}` | counter | Payload bytes forwarded |
+| `moq_ingest_messages_dropped_total` | counter | Messages dropped because a target's queue was full |
+| `moq_ingest_target_reconnects_total` | counter | Target reconnect attempts |
+| `moq_ingest_failovers_total` | counter | Automatic failovers to a standby |
+| `moq_ingest_break_glass_updates_total` | counter | Break-glass changes |
+| `moq_ingest_webhook_errors_total` | counter | Event webhooks that failed or were dropped |
+
+### Event webhooks
+
+Set `[webhook].event_url` to receive a `POST` for each event:
+
+```json
+{"event": "target.failed", "timestamp": 1766700000, "stream_id": "channel-42", "target_id": "moq-primary", "group": "moq", "detail": "target dial timed out"}
+```
+
+`event` is one of `stream.started`, `stream.ended`, `target.connected`, `target.failed`, `failover.activated`, `break_glass.applied`, or `break_glass.cleared`. Fields that do not apply are left out. For `stream.ended`, `detail` is `unpublished`, `disconnected`, `shutdown`, `terminated`, or the error message.
 
 ## Drain a Node
 

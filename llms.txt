@@ -1,0 +1,64 @@
+# moq-dev/obs
+
+> Connects OBS Studio and RTMP encoders to Media over QUIC (MoQ) relays: an OBS plugin, a browser SDK that configures OBS, and a self-hosted RTMP ingest server.
+
+Facts to get right:
+
+- A relay URL and a broadcast name join into one path: `https://relay/anon` + `me.hang` is the same broadcast as `https://relay/anon/me.hang` with no name. Publisher and viewer must match exactly. End names in `.hang`; nothing adds it.
+- `https://cdn.moq.dev/anon` is a public test relay. Pick a unique name and send nothing private.
+- OBS reporting "live" does not prove that viewers receive media. Always run a playback check.
+- Give a token once, in the token field or as `?jwt=`, and only with an encrypted relay URL. Never send one over `http://`, `ws://`, or `tcp://`, and do not count on OBS to refuse.
+- This repository has not published a plugin build. Build it from source, as the plugin README describes.
+
+## Components
+
+- [Plugin `obs-moq`](plugin/README.md): MoQ output, MoQ Source, and dock for OBS Studio. Install, build, and use it
+- [Browser SDK `@moq/obs`](js/README.md): set up a user's OBS from a web page over obs-websocket 5
+- [Ingest server `moq-ingest`](ingest/README.md): route RTMP(S) to MoQ and RTMP(S), with failover. Has every flag, JSON format, and metric
+- [Example ingest config](ingest/config.example.toml): every config section, with comments
+
+## Docs
+
+- [Quickstarts](README.md#quickstarts): stock OBS over RTMP or WHIP, with playback checks and a local relay
+- [Troubleshooting](docs/troubleshooting.md): fixes indexed by symptom and exact error message
+- [Migration notes](plugin/MIGRATE.md): breaking changes in the plugin's settings
+- [Contributing](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md): how to change this repository
+
+## Quickstart commands
+
+Install the `moq` CLI with `curl -fsSL https://moq.sh | sh` (macOS on Apple silicon, Linux) or `winget install moq-dev.moq` (Windows). Run it outside this repository's `nix develop` shell, whose `MOQ_*` variables it rejects.
+
+```sh
+# Bridge: point OBS (Service: Custom) at rtmp://127.0.0.1:1935/live with any stream key
+moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang import rtmp --listen 127.0.0.1:1935
+
+# Or send a test stream to the bridge without OBS
+ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 -c:v libx264 -preset ultrafast -tune zerolatency -g 60 -pix_fmt yuv420p -c:a aac -f flv rtmp://127.0.0.1:1935/live/test
+
+# Playback check: exits 0 after decoding 60 frames. It waits forever if nothing is live, so set a timeout
+moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts | ffmpeg -v error -i - -frames:v 60 -f null -
+```
+
+## Plugin over obs-websocket
+
+- Stream service: `SetStreamServiceSettings` with `streamServiceType: "moq_service"` and `streamServiceSettings` keys `server` (relay URL), `key` (broadcast name), `bearer_token`. Then `StartStream`. Always send all three, with `""` for an empty one: OBS keeps the old value of any key left out, which could send one relay's token to another.
+- Source: `CreateInput` with `inputKind: "moq_source"` and `inputSettings` keys `url`, `broadcast`, `bearer_token` (optional), `quic_keylog`.
+- Advanced service keys apply only when `advanced` is `true`. Keys: `version`, `bind`, `connect_timeout_ms`, `failover_delay_ms`, `tls_disable_verify`, `tls_fingerprint`, `tls_root`, `tls_host_name`, `backoff_initial_ms`, `backoff_max_ms`, `backoff_timeout_ms`, `quic_congestion_control`, `quic_max_streams`, `quic_idle_timeout`, `quic_idle_timeout_ms`, `quic_keep_alive_ms`, `quic_gso`, `quic_mtu_discovery`, `quic_qlog`, `quic_keylog`, `websocket_enabled`, `websocket_delay_ms`. Their meanings and defaults are in [moq-settings.cpp](plugin/src/moq-settings.cpp).
+- Codecs: H.264, HEVC, AV1; AAC, Opus. The output needs both video and audio.
+
+## `@moq/obs` API
+
+- `connect({ password, port = 4455, signal })` returns an `Obs`.
+- `Obs` methods: `configure`, `start`, `stop`, `addSource`, `close`. State: `version`, `plugin`, `stream` (`stopped`, `starting`, `live`, `reconnecting`, `stopping`), `stats`, `closed`.
+- `configure({ profile, destination, video, audio })` writes to a dedicated OBS profile (`MoQ` by default) and refuses while any output runs. Bitrates are in bits per second. `destination` is `{ kind: "moq", url, broadcast, token, renditions }` or `{ kind: "rtmp", server, key }`.
+- `ConnectError.reason`: `denied`, `unreachable`, `refused`, `blocked`, `unsupported`. `RequestError` has `request` and `code` (601: the name is taken).
+- `start()` can resolve before the relay accepts the stream. Watch `stream` for `stopped`.
+
+## `moq-ingest`
+
+- Flags: `-c/--config`, `--rtmp-bind`, `--admin-bind`, `--admin-token`, `--log-json`, `--check-config` (validate and exit), `--healthcheck` (probe a running server's `/healthz` and exit). Environment: `MOQ_INGEST_CONFIG`, `MOQ_INGEST_RTMP_BIND`, `MOQ_INGEST_ADMIN_BIND`, `MOQ_INGEST_ADMIN_TOKEN`, `MOQ_INGEST_LOG_JSON`, `RUST_LOG`.
+- Listeners: RTMP(S) on `0.0.0.0:1935`, admin API on `127.0.0.1:8080`.
+- Admin routes: `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /v1/streams`, `PUT /v1/streams/{id}/targets`, `DELETE /v1/streams/{id}`, `GET`, `POST`, `DELETE /v1/break-glass`, and `POST`, `DELETE /v1/drain`. All but `/healthz` and `/readyz` need `Authorization: Bearer <token>` when a token is set.
+- `/readyz` answers `503` while `draining` or `full`; `/healthz` stays `200`. A draining node still accepts publishes that reach it.
+- `SIGHUP` reloads the `[rtmp.tls]` certificate and key without dropping live streams. It never stops the process.
+- Target `state`: `standby`, `connecting`, `connected`, `reconnecting`, `disabled`, `failed`.

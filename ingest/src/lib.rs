@@ -1,7 +1,6 @@
 //! Self-hosted RTMP(S) ingest router and splitter for Media over QUIC (MoQ) and RTMP(S) failover.
 
 pub mod admin;
-pub mod cache;
 pub mod config;
 pub mod metrics;
 pub mod router;

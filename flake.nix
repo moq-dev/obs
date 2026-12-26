@@ -31,8 +31,25 @@
       quest,
       moq,
     }:
-    quest.lib.mkFlake {
+    {
+      overlays.default =
+        final: prev:
+        let
+          inherit (prev.stdenv) hostPlatform;
+        in
+        prev.lib.optionalAttrs (hostPlatform.isLinux || hostPlatform.isDarwin) {
+          moq-ingest = final.callPackage ./nix/moq-ingest.nix { };
+        }
+        // prev.lib.optionalAttrs hostPlatform.isLinux {
+          obs-moq = final.callPackage ./nix/obs-moq.nix {
+            inherit moq;
+            inherit (import ./nix/moq-deps.nix final) moq-ffi-prebuilt bindgen;
+          };
+        };
+    }
+    // quest.lib.mkFlake {
       inherit self nixpkgs;
+      overlays = [ self.overlays.default ];
       # Keep rust-toolchain.toml's components only.
       rust.extensions = [ ];
       perSystem =
@@ -59,46 +76,7 @@
             '';
           };
 
-          uniffi-bindgen-cpp = pkgs.rustPlatform.buildRustPackage rec {
-            pname = "uniffi-bindgen-cpp";
-            version = "0.11.0-kixelated.8+v0.32.2";
-
-            src = pkgs.fetchFromGitHub {
-              owner = "kixelated";
-              repo = "uniffi-bindgen-cpp";
-              rev = "v${version}";
-              hash = "sha256-ziqwP54PsSOmOzZXax6WZDtrnEtwzyMhTHD1g7aPraM=";
-            };
-
-            cargoHash = "sha256-jWMxmzxU815OhdDnoVfIdOkOC+HijX/gs6BOdDIDTyY=";
-            buildAndTestSubdir = "bindgen";
-            doCheck = false;
-          };
-
-          moqFfiVersion = "0.22.11";
-          moqFfiSpecs = {
-            x86_64-linux = {
-              target = "x86_64-unknown-linux-gnu";
-              sha256 = "f304d98d4f190570700287be9d1dfa364168d08fa7d71832d35c1c2db4f27e9d";
-            };
-            aarch64-linux = {
-              target = "aarch64-unknown-linux-gnu";
-              sha256 = "c6bd36497eb0587d27a8ce8c368e0c30427120bac38eaec29a39b6a16edb652b";
-            };
-            aarch64-darwin = {
-              target = "aarch64-apple-darwin";
-              sha256 = "ed8383f9f2e55bb7ceb4b11fd202dabf3e6e8e4888127da32c9fd896a4d34455";
-            };
-          };
-          moqFfiSpec = moqFfiSpecs.${system};
-          moqFfiArchive = pkgs.fetchurl {
-            url = "https://github.com/moq-dev/moq/releases/download/moq-ffi-v${moqFfiVersion}/moq-ffi-default-${moqFfiVersion}-${moqFfiSpec.target}.tar.gz";
-            inherit (moqFfiSpec) sha256;
-          };
-          moq-ffi-prebuilt = pkgs.runCommand "moq-ffi-default-${moqFfiVersion}-${moqFfiSpec.target}" { } ''
-            mkdir -p "$out"
-            tar -xzf "${moqFfiArchive}" -C "$out"
-          '';
+          inherit (import ./nix/moq-deps.nix pkgs) moqFfiSpec moq-ffi-prebuilt bindgen;
 
           demoTool =
             pname: version: bin: hashes:
@@ -125,9 +103,48 @@
           };
 
           obs-linked-version = pkgs.obs-studio.version;
-        in
-        {
-          shell = {
+
+          # Render and install the C++ bindings once per pinned moq and moq-ffi inputs.
+          moq-cpp-prefix = pkgs.stdenv.mkDerivation {
+            name = "moq-cpp-prefix";
+            src = moq;
+            sourceRoot = "source/cpp/moq";
+            nativeBuildInputs = [
+              pkgs.cmake
+              pkgs.pkg-config
+              bindgen
+            ];
+            cmakeFlags = [
+              "-DMOQ_FFI_DIR=${moq-ffi-prebuilt}"
+              "-DCMAKE_INSTALL_LIBDIR=lib"
+              "-DCMAKE_INSTALL_INCLUDEDIR=include"
+              "-DCMAKE_INSTALL_DATADIR=share"
+            ];
+            dontStrip = true;
+          };
+
+          moq-cpp-unit-obj =
+            pkgs.runCommandCC "moq-cpp-unit-obj"
+              {
+                nativeBuildInputs = [ pkgs.pkg-config ];
+                hardeningDisable = [ "fortify" ];
+                dontStrip = true;
+              }
+              ''
+                mkdir -p "$out"
+                export PKG_CONFIG_PATH="${moq-cpp-prefix}/lib/pkgconfig"
+                source=$(pkg-config --variable=sources moq-cpp)
+                "$CXX" -std=c++17 -g -O0 -pthread -Werror \
+                  -I${obs-headers}/include/obs -I${pkgs.simde}/include -I${moq-cpp-prefix}/include \
+                  -c "$source" -o "$out/moq.o"
+              '';
+
+          clang-format = pkgs.runCommand "clang-format" { } ''
+            mkdir -p "$out/bin"
+            ln -s ${pkgs.llvmPackages.clang-unwrapped}/bin/clang-format "$out/bin/"
+          '';
+
+          pluginShell = {
             packages =
               with pkgs;
               [
@@ -136,28 +153,59 @@
                 qt6.qtbase
                 ffmpeg-headless
                 cmake
-                flock
                 pkg-config
-                clang-tools
-                gersemi
-                uniffi-bindgen-cpp
-                nodejs
+                bindgen
+                git
               ]
-              ++ lib.optionals (!stdenv.hostPlatform.isDarwin) [
+              ++ lib.optionals stdenv.hostPlatform.isDarwin [ flock ]
+              ++ lib.optionals stdenv.hostPlatform.isLinux [
                 ninja
+                util-linux
               ];
 
             env = {
               OBS_INCLUDE_DIR = "${obs-headers}/include/obs";
               OBS_LINKED_VERSION = obs-linked-version;
               MOQ_LOCAL = "${moq}";
-              MOQ_FFI_DIR = "${moq-ffi-prebuilt}";
               MOQ_LOCAL_PINNED = "${moq}";
+              MOQ_FFI_DIR = "${moq-ffi-prebuilt}";
               MOQ_FFI_DIR_PINNED = "${moq-ffi-prebuilt}";
+              # Keep the prefix off the global include and library paths for local overrides.
+              MOQ_CPP_PREFIX = "${moq-cpp-prefix}";
+              MOQ_CPP_UNIT_OBJ = "${moq-cpp-unit-obj}/moq.o";
+              MOQ_CPP_CXX = "${pkgs.stdenv.cc}/bin/c++";
             };
 
             # plugin/sh/unit.sh compiles with -O0 -Werror, which conflicts with Nix's default _FORTIFY_SOURCE.
             hardeningDisable = [ "fortify" ];
+          };
+        in
+        {
+          shell = pluginShell // {
+            packages = pluginShell.packages ++ [
+              clang-format
+              pkgs.gersemi
+              pkgs.nodejs
+            ];
+          };
+
+          packages = {
+            inherit (pkgs) moq-ingest;
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit (pkgs) obs-moq;
+          };
+
+          devShells.plugin = pkgs.mkShell pluginShell;
+          devShells.plugin-lint = pkgs.mkShell {
+            packages = with pkgs; [
+              cmake
+              jq
+              git
+              clang-format
+              gersemi
+            ];
+            OBS_LINKED_VERSION = obs-linked-version;
           };
 
           devShells = {

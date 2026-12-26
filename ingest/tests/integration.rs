@@ -1,13 +1,16 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::routing::post;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
 use axum::{Json, Router as AxumRouter};
 use bytes::Bytes;
 use kodecs_rtmp::amf0::Amf0Value;
-use kodecs_rtmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use kodecs_rtmp::handshake::{Handshake, HandshakeInProgress, HandshakeStep, PeerType};
+use kodecs_rtmp::sessions::client::{ClientSessionAny, Publishing};
 use kodecs_rtmp::sessions::{ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
 use kodecs_rtmp::time::RtmpTimestamp;
 use moq_rtmp::{Message, MessageKind, Request, Server};
@@ -73,15 +76,16 @@ fn on_caption_bytes() -> Bytes {
 /// triggering mid-stream failover or break-glass.
 struct TestEncoder {
 	stream: TcpStream,
-	session: ClientSession,
+	session: ClientSession<Publishing>,
 	start: tokio::time::Instant,
 }
 
 impl TestEncoder {
 	async fn connect_and_publish(addr: SocketAddr, app: &str, stream_key: &str) -> anyhow::Result<Self> {
 		let mut stream = TcpStream::connect(addr).await?;
-		let mut handshake = Handshake::new(PeerType::Client);
-		stream.write_all(&handshake.generate_outbound_p0_and_p1()).await?;
+		let (handshake, outbound) = Handshake::new(PeerType::Client).generate_outbound_p0_and_p1();
+		let mut handshake = HandshakeInProgress::WaitingForP0(handshake);
+		stream.write_all(&outbound).await?;
 
 		let mut buf = [0u8; 4096];
 		let remaining = loop {
@@ -91,12 +95,16 @@ impl TestEncoder {
 				.process_bytes(&buf[..n])
 				.map_err(|e| anyhow::anyhow!("{e:?}"))?
 			{
-				HandshakeProcessResult::InProgress { response_bytes } => {
+				HandshakeStep::InProgress {
+					handshake: next,
+					response_bytes,
+				} => {
+					handshake = next;
 					if !response_bytes.is_empty() {
 						stream.write_all(&response_bytes).await?;
 					}
 				}
-				HandshakeProcessResult::Completed {
+				HandshakeStep::Completed {
 					response_bytes,
 					remaining_bytes,
 				} => {
@@ -110,23 +118,21 @@ impl TestEncoder {
 
 		let start = tokio::time::Instant::now();
 		let mut session = ClientSession::new(ClientSessionConfig::new());
-		let mut work: VecDeque<ClientSessionResult> = VecDeque::new();
+		let request = session
+			.request_connection(app.to_string(), start.elapsed())
+			.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+		let mut session: ClientSessionAny = session.into();
+		let mut work = VecDeque::from([request]);
 		if !remaining.is_empty() {
-			work.extend(
-				session
-					.handle_input(&remaining, start.elapsed())
-					.map_err(|e| anyhow::anyhow!("{e:?}"))?,
-			);
+			let (next, results) = session
+				.handle_input(&remaining, start.elapsed())
+				.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+			session = next;
+			work.extend(results);
 		}
-		work.push_back(
-			session
-				.request_connection(app.to_string(), start.elapsed())
-				.map_err(|e| anyhow::anyhow!("{e:?}"))?,
-		);
 
 		let mut connected = false;
-		let mut published = false;
-		while !published {
+		loop {
 			while let Some(res) = work.pop_front() {
 				match res {
 					ClientSessionResult::OutboundResponse(pkt) => {
@@ -135,16 +141,24 @@ impl TestEncoder {
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
 						if !connected {
 							connected = true;
-							work.push_back(
-								session
-									.request_publishing(stream_key.to_string(), PublishMode::Live, start.elapsed())
-									.map_err(|e| anyhow::anyhow!("{e:?}"))?,
-							);
+							let request = match &mut session {
+								ClientSessionAny::Connected(session) => session.request_publishing(
+									stream_key.to_string(),
+									PublishMode::Live,
+									start.elapsed(),
+								),
+								_ => anyhow::bail!("connection accepted while the client session was not connected"),
+							}
+							.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+							work.push_back(request);
 						}
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestAccepted) => {
-						published = true;
-						break;
+						let session = match session {
+							ClientSessionAny::Publishing(session) => session,
+							_ => anyhow::bail!("publish accepted while the client session was not publishing"),
+						};
+						return Ok(Self { stream, session, start });
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestRejected {
 						code,
@@ -160,19 +174,14 @@ impl TestEncoder {
 					_ => {}
 				}
 			}
-			if published {
-				break;
-			}
 			let n = stream.read(&mut buf).await?;
 			anyhow::ensure!(n > 0, "server closed before publish accepted");
-			work.extend(
-				session
-					.handle_input(&buf[..n], start.elapsed())
-					.map_err(|e| anyhow::anyhow!("{e:?}"))?,
-			);
+			let (next, results) = session
+				.handle_input(&buf[..n], start.elapsed())
+				.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+			session = next;
+			work.extend(results);
 		}
-
-		Ok(Self { stream, session, start })
 	}
 
 	async fn send(&mut self, msg: &Message) -> anyhow::Result<()> {
@@ -191,15 +200,11 @@ impl TestEncoder {
 	}
 
 	async fn unpublish(mut self) -> anyhow::Result<()> {
-		let results = self
+		let (_session, response) = self
 			.session
 			.stop_publishing(self.start.elapsed())
 			.map_err(|e| anyhow::anyhow!("{e:?}"))?;
-		for res in results {
-			if let ClientSessionResult::OutboundResponse(pkt) = res {
-				self.stream.write_all(&pkt.bytes).await?;
-			}
-		}
+		self.stream.write_all(&response.bytes).await?;
 		self.stream.shutdown().await?;
 		Ok(())
 	}
@@ -426,6 +431,46 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 		.unwrap();
 	assert_eq!(msg, extra);
 
+	enc.unpublish().await.unwrap();
+	ingest.shutdown().await;
+}
+
+/// FFmpeg starts at timestamp 0, which keys the first MoQ group at 0. moq-net then removes an
+/// empty range that rangemap before 1.10 aborted on.
+#[tokio::test]
+async fn first_keyframe_at_timestamp_zero_reaches_moq() {
+	let (url, consumer, _stop) = spawn_moq_receiver().await;
+	let mut cfg = Config::default();
+	cfg.rtmp.bind = "127.0.0.1:0".parse().unwrap();
+	cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+	cfg.moq.tls_disable_verify = true;
+	cfg.routes = vec![StaticRoute {
+		app: None,
+		stream_key: "zero".into(),
+		targets: vec![StaticTarget {
+			id: "moq".into(),
+			group: "moq".into(),
+			role: TargetRole::Active,
+			required: false,
+			kind: "moq".into(),
+			url: url.to_string(),
+			broadcast: "zero.hang".into(),
+			stream_key: None,
+		}],
+	}];
+	let ingest = moq_ingest::start(cfg).await.unwrap();
+	let mut enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "zero")
+		.await
+		.unwrap();
+	for msg in [
+		Message::new(MessageKind::Video, avc_seq_header(), 0),
+		Message::new(MessageKind::Video, avc_keyframe(1), 0),
+	] {
+		enc.send(&msg).await.unwrap();
+	}
+
+	let (_track, mut video) = media(&consumer, "zero.hang", false).await;
+	assert_frame(&mut video, 0, &avc_keyframe(1)[5..]).await;
 	enc.unpublish().await.unwrap();
 	ingest.shutdown().await;
 }
@@ -1087,6 +1132,51 @@ async fn insecure_moq_still_verifies_webhook_and_rtmps_certificates() {
 	.unwrap();
 	encoder.unwrap().unpublish().await.unwrap();
 	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn healthcheck_cli_reports_healthy_and_unhealthy_admin_endpoints() {
+	let probe = async |bind: String| {
+		tokio::task::spawn_blocking(move || {
+			let mut cmd = Command::new(env!("CARGO_BIN_EXE_moq-ingest"));
+			cmd.env_clear();
+			// The HTTP client initializes TLS even on loopback. Sandboxes supply the CA bundle here.
+			if let Some(certs) = std::env::var_os("SSL_CERT_FILE") {
+				cmd.env("SSL_CERT_FILE", certs);
+			}
+			cmd.args(["--healthcheck", "--admin-bind", &bind]).output().unwrap()
+		})
+		.await
+		.unwrap()
+	};
+
+	let mut cfg = Config::default();
+	cfg.rtmp.bind = "127.0.0.1:0".parse().unwrap();
+	cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+	let ingest = moq_ingest::start(cfg).await.unwrap();
+	let healthy = probe(format!("0.0.0.0:{}", ingest.admin_addr.port())).await;
+	assert!(healthy.status.success(), "{healthy:?}");
+	ingest.shutdown().await;
+
+	for status in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::FOUND] {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		// Following the redirect would turn a failed probe into a false positive.
+		let app = AxumRouter::new()
+			.route(
+				"/healthz",
+				get(move || async move { (status, [(axum::http::header::LOCATION, "/other")]) }),
+			)
+			.route("/other", get(|| async { StatusCode::OK }));
+		let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+		let output = probe(addr.to_string()).await;
+		server.abort();
+		assert!(!output.status.success(), "{output:?}");
+		assert!(
+			String::from_utf8_lossy(&output.stderr).contains(status.as_str()),
+			"{output:?}"
+		);
+	}
 }
 
 #[tokio::test]

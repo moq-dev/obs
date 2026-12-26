@@ -7,9 +7,120 @@ the `moq-cpp` C++ package from [`moq-dev/moq`](https://github.com/moq-dev/moq)
 (`cpp/moq` over `rs/moq-ffi`). Usage, feature details, and prebuilt install
 links live in the [OBS plugin documentation](https://doc.moq.dev/bin/obs).
 
+## Install with Nix on Linux
+
+Add `inputs.obs.url = "github:moq-dev/obs";` to your flake. In your
+`outputs = inputs@{ ... }: ...` function, include this module in the `modules`
+list for your NixOS system.
+
+```nix
+({ pkgs, ... }: {
+  nixpkgs.overlays = [ inputs.obs.overlays.default ];
+  programs.obs-studio = {
+    enable = true;
+    plugins = [ pkgs.obs-moq ];
+  };
+})
+```
+
+The overlay builds the plugin with your nixpkgs versions of OBS, Qt, FFmpeg,
+and glibc. Outside NixOS, apply the same overlay when importing nixpkgs and
+install `pkgs.wrapOBS { plugins = [ pkgs.obs-moq ]; }`.
+
+To build just the plugin, run `nix build github:moq-dev/obs#obs-moq`.
+Mixing `packages.${system}.obs-moq` with OBS from a different nixpkgs
+channel can cause ABI mismatches that prevent the plugin from loading.
+
+## Install
+
+This repository has not published a plugin build yet. Until one appears on its [releases page](https://github.com/moq-dev/obs/releases), build and package the plugin yourself. An older build, [0.6.28](https://github.com/moq-dev/moq/releases/tag/obs-moq-v0.6.28) for Windows x64 and Apple silicon, predates this repository: it behaves differently from these docs, as [MIGRATE.md](MIGRATE.md) lists.
+
+You need OBS Studio at the `major.minor` version the plugin was built against, or newer. That is the `obs-studio` version in [`buildspec.json`](buildspec.json). The plugin supports:
+
+| System | Architecture |
+| --- | --- |
+| Windows | x64 |
+| macOS | Apple silicon (`arm64`) only, not Intel |
+| Linux | x86_64 and aarch64 |
+
+1. From the repository root, build the archive into `dist/`. macOS and Windows also need the [prerequisites](#building-from-source) below:
+
+   ```bash
+   # Linux
+   nix develop .#obs --command just plugin package
+
+   # macOS, outside `nix develop`
+   MOQ_LOCAL=/path/to/moq just plugin package --target aarch64-apple-darwin
+
+   # Windows, in Git Bash
+   MOQ_LOCAL=C:/path/to/moq just plugin package --target x86_64-pc-windows-msvc
+   ```
+
+2. Close OBS.
+3. Unpack the archive. Inside its versioned top folder is `obs-moq` (`obs-moq.plugin` on macOS). Copy that inner item, not the versioned folder, into the OBS plugin directory, creating the directory if needed:
+
+   | System | Copy to |
+   | --- | --- |
+   | Windows | `C:\ProgramData\obs-studio\plugins\obs-moq` |
+   | macOS | `~/Library/Application Support/obs-studio/plugins/obs-moq.plugin` |
+   | Linux | `~/.config/obs-studio/plugins/obs-moq` |
+
+4. Start OBS and [check that it loaded](#check-that-it-loaded).
+
+Platform notes:
+
+- **Windows:** downloaded builds are unsigned. If SmartScreen blocks the zip, open its **Properties**, check **Unblock**, and extract it again.
+- **macOS:** Gatekeeper quarantines downloaded, unsigned builds. If you trust the download, clear the flag:
+
+  ```bash
+  xattr -dr com.apple.quarantine ~/Library/"Application Support"/obs-studio/plugins/obs-moq.plugin
+  ```
+
+- **Linux:** a plugin built in the Nix shell links libraries from the Nix store. Run it with that shell's own OBS (`nix develop .#obs --command obs`). It is not expected to load in a distribution or Flatpak OBS.
+- **Flatpak:** the sandbox ignores `~/.config/obs-studio`. Its plugin directory is `~/.var/app/com.obsproject.Studio/config/obs-studio/plugins`, and the plugin must be built against the Flatpak's own libraries.
+
+### Check that it loaded
+
+1. Open **Help → Log Files → View Current Log** and find **Loaded Modules**. It lists `obs-moq` (`obs-moq.dll` on Windows, `obs-moq.so` on Linux). The plugin's own `[obs-moq]` lines appear only once it streams or plays something.
+2. Check **Docks → MoQ**. The dock stays hidden until you enable it there.
+
+If either is missing, see [the plugin does not appear](../docs/troubleshooting.md#the-plugin-does-not-appear-in-obs).
+
+## Publish
+
+1. In the **MoQ** dock, set **Relay URL** to `https://cdn.moq.dev/anon`, a public test relay, and **Broadcast name** to something unique ending in `.hang`, such as `obs-CHANGE-ME.hang`. Anyone who knows the name can watch.
+2. Leave **Publish token** empty for this relay. Other relays may need one. Pasting a URL that contains `?jwt=` moves its token into this field.
+3. Click **Go Live** and wait for `● Connected`.
+4. [Check playback](../README.md#check-playback) from the viewer's side.
+
+[Broadcast names](../README.md#broadcast-names) explains how the URL and name combine. If the status shows an error, look it up in [Troubleshooting](../docs/troubleshooting.md#the-connection-fails-or-keeps-reconnecting).
+
+## Watch
+
+Add a **MoQ Source** to a scene, then set its **URL**, **Broadcast name**, and, if the relay needs one, its bearer token. **Status** in the source's properties reads `Playing` once media arrives.
+
+## Automate
+
+Scripts can drive the plugin over OBS's built-in obs-websocket 5 server. Web pages should use [`@moq/obs`](../js/README.md), which wraps these requests.
+
+| Task | Request | Values |
+| --- | --- | --- |
+| Set the destination | `SetStreamServiceSettings` | `streamServiceType: "moq_service"`, `streamServiceSettings`: `server` (relay URL), `key` (broadcast name), `bearer_token` |
+| Start and stop | `StartStream`, `StopStream` | none |
+| Add a source | `CreateInput` | `inputKind: "moq_source"`, `inputSettings`: `url`, `broadcast`, `bearer_token` (optional) |
+
+Always send all three service settings, with `""` for an empty one. OBS keeps the old value of any setting you leave out, so a token for one relay could go to another.
+
+Use an encrypted `server` URL, such as `https://`, whenever you set a token. Check it in your script: do not count on OBS to refuse a cleartext one.
+
 ## Building from source
 
-Run all commands from the repository root.
+Run all commands from the repository root. On Linux, Nix provides everything. macOS and Windows need:
+
+- Xcode on macOS, or Visual Studio 2022 and Git Bash on Windows
+- CMake, [just](https://just.systems), and a Rust toolchain
+- [`uniffi-bindgen-cpp`](https://github.com/moq-dev/moq/tree/main/cpp/moq#readme), the pinned fork that `moq-dev/moq` describes how to install
+- a [`moq-dev/moq`](https://github.com/moq-dev/moq) checkout at the revision [`flake.nix`](../flake.nix) pins
 
 ```bash
 # Linux: `.#obs` supplies obs-studio, Qt6, FFmpeg, and the pinned moq source

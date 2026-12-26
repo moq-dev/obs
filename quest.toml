@@ -1,9 +1,18 @@
 [repo]
-cache = ["devShells.default", "devShells.lint", "devShells.format", "devShells.rust", "devShells.js", "devShells.js-pack"]
+cache = [
+    "devShells.default",
+    "devShells.lint",
+    "devShells.format",
+    "devShells.rust",
+    "devShells.js",
+    "devShells.js-pack",
+    "devShells.plugin",
+    "devShells.plugin-lint",
+]
 task_cache = "public"
 # Share task keys across hosts. Bun tests explicitly enable CI safeguards below.
 ci = false
-shell = ["rust-toolchain.toml"]
+shell = ["rust-toolchain.toml", "nix/moq-deps.nix"]
 
 # Read-only formatter checks so concurrent gate tasks never read mutated files.
 [tests.format]
@@ -97,10 +106,6 @@ bun run --cwd js check
 bun run tsc -p ingest/demo --noEmit
 """
 
-[setup.moq-cpp]
-inputs = ["flake.nix", "flake.lock", "plugin/sh/moq.sh"]
-run = "plugin/sh/moq.sh >/dev/null"
-
 [tests.ts-test]
 tier = "gate"
 phase = "fast"
@@ -124,22 +129,23 @@ bun run build
 [tests.plugin-check]
 tier = "gate"
 phase = "fast"
-exclude = ["plugin/**/*.md"]
+dev_shell = "plugin-lint"
 paths = ["plugin/", "flake.nix", "js/src/obs.ts"]
+exclude = ["plugin/**/*.md"]
 run = "plugin/sh/check.sh"
 
 [tests.plugin-compile]
 tier = "gate"
+dev_shell = "plugin"
+paths = ["plugin/"]
 exclude = ["plugin/**/*.md"]
-paths = ["plugin/", "flake.nix", "flake.lock"]
-after = ["moq-cpp"]
 run = "plugin/sh/compile.sh"
 
 [tests.plugin-unit]
 tier = "gate"
+dev_shell = "plugin"
+paths = ["plugin/"]
 exclude = ["plugin/**/*.md"]
-paths = ["plugin/", "flake.nix", "flake.lock"]
-after = ["moq-cpp"]
 run = "plugin/sh/unit.sh plain"
 
 [tests.ts-pack]

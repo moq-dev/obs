@@ -1,5 +1,7 @@
 use super::*;
 
+use bytes::Bytes;
+
 #[test]
 fn auth_failures_are_permanent_but_bad_name_is_retryable() {
 	for (code, detail, terminal) in [
@@ -10,9 +12,17 @@ fn auth_failures_are_permanent_but_bad_name_is_retryable() {
 		("NetStream.Publish.Denied", "routing service unavailable", false),
 		("NetStream.Publish.Unauthorized", "", true),
 		("NetStream.Publish.BadName", "unauthorized", false),
+		(
+			"NetStream.Publish.BadName",
+			"NetConnection.Connect.Forbidden: busy",
+			false,
+		),
 	] {
-		let err = moq_rtmp::Error::Session(format!("rtmp publish rejected by remote: {code}: {detail}"));
-		assert_eq!(is_permanent(&err.into()), terminal, "{code}: {detail}");
+		for prefix in ["rtmp publish rejected by remote", "rtmp: the server ended the stream"] {
+			let reason = format!("{prefix}: {code}: {detail}");
+			let err = moq_rtmp::Error::Session(reason.clone());
+			assert_eq!(is_permanent(&err.into()), terminal, "{reason}");
+		}
 	}
 }
 
@@ -25,4 +35,37 @@ fn moq_auth_denials_are_terminal() {
 		assert!(is_permanent(&moq_tokio::Error::from(rejection).into()));
 	}
 	assert!(!is_permanent(&moq_tokio::Error::ConnectFailed.into()));
+}
+
+#[test]
+fn enhanced_rtmp_headers_and_keyframes_use_upstream_parser() {
+	let mut cache = HeaderCache::default();
+	let hevc_seq = Message::new(
+		MessageKind::Video,
+		Bytes::from_static(&[0x90, b'h', b'v', b'c', b'1', 0x01]),
+		0,
+	);
+	let hevc_key = Message::new(
+		MessageKind::Video,
+		Bytes::from_static(&[0x93, b'h', b'v', b'c', b'1', 0xaa]),
+		40,
+	);
+	let hevc_inter = Message::new(
+		MessageKind::Video,
+		Bytes::from_static(&[0xa3, b'h', b'v', b'c', b'1', 0xbb]),
+		80,
+	);
+	let opus_seq = Message::new(
+		MessageKind::Audio,
+		Bytes::from_static(&[0x90, b'O', b'p', b'u', b's', 0x01]),
+		0,
+	);
+
+	for message in [&hevc_seq, &hevc_key, &hevc_inter, &opus_seq] {
+		cache.observe(message);
+	}
+	assert!(hevc_key.is_video_keyframe());
+	assert!(!hevc_seq.is_video_keyframe());
+	assert!(!hevc_inter.is_video_keyframe());
+	assert_eq!(cache.snapshot(), vec![hevc_seq, opus_seq]);
 }

@@ -1,0 +1,6 @@
+# Only send the inputs to the ingest release build.
+**
+!Cargo.toml
+!Cargo.lock
+!ingest/Cargo.toml
+!ingest/src/**

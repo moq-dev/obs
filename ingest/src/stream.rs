@@ -6,13 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use moq_rtmp::{Publish, Stream as RtmpStream};
+use moq_rtmp::{HeaderCache, Publish, Stream as RtmpStream};
 use serde::Serialize;
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::cache::HeaderCache;
 use crate::config::FailoverConfig;
 use crate::metrics::Metrics;
 use crate::router::{BreakGlassState, Router, WebhookEvent, unix_now};
