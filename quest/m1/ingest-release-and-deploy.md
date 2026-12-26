@@ -4,7 +4,7 @@
 
 Give self-hosted `moq-ingest` operators zero-friction packaging and deployment without blocking on `obs-moq`'s `cpp-v*` C++ release pipeline: automate checksummed `moq-ingest` binary and multi-arch `ghcr.io/moq-dev/moq-ingest` Docker releases on `ingest-v*` tags, ship ready-to-run Docker Compose and systemd deployment templates, and fix the remaining AWS CloudFormation UserData escaping, `RtmpsIngestUrl`, empty CloudWatch `LogGroup`, and tarball extraction footguns.
 
-Non-goals: `obs-moq` plugin releases (owned by [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md)), SSM config / TLS-only ingest / IAM scoping (owned by [Harden AWS CloudFormation template with SSM config, TLS-only ingest, and scoped IAM](/quest/m0/aws-hardening.md)), or Dockerfile BuildKit caching (owned by [Add BuildKit Cargo cache mounts and .dockerignore for ingest/Dockerfile](/quest/m1/ingest-docker-cache.md)).
+Non-goals: `obs-moq` plugin releases (owned by [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md)) and SSM config / TLS-only ingest / IAM scoping (owned by [Harden AWS CloudFormation template with SSM config, TLS-only ingest, and scoped IAM](/quest/m0/aws-hardening.md)).
 
 ## Plan
 
@@ -41,5 +41,4 @@ Public API: none. Wire: none.
 
 - [Harden AWS CloudFormation template with SSM config, TLS-only ingest, and scoped IAM](/quest/m0/aws-hardening.md) - also edits `ingest/deploy/aws/cloudformation.yaml` and `ingest/README.md`
 - [Document AWS day-1/day-2 operations in ingest/README.md](/quest/m0/aws-ops-docs.md) - documents AWS SSM/RTMPS ops in `ingest/README.md`
-- [Add BuildKit Cargo cache mounts and .dockerignore for ingest/Dockerfile](/quest/m1/ingest-docker-cache.md) - speeds up `ingest/Dockerfile` builds
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - handles `obs-moq` plugin releases separately
