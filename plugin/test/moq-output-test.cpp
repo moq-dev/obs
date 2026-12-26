@@ -12,9 +12,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <climits>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <stdexcept>
@@ -61,6 +63,10 @@ std::atomic<int> g_signals_after_destroy{0};
 std::atomic<bool> g_destroyed{false};
 
 std::string g_url;
+std::string g_token;
+std::string g_path;
+obs_output_info g_info{};
+const obs_encoder_t *g_unsupported = nullptr;
 std::string g_rate_control = "CBR";
 std::string g_encoder_id = "obs_x264";
 uint32_t g_encoder_caps = OBS_ENCODER_CAP_DYN_BITRATE;
@@ -142,7 +148,9 @@ bool obs_output_initialize_encoders(obs_output_t *, uint32_t)
 
 const char *obs_service_get_connect_info(const obs_service_t *, uint32_t type)
 {
-	return type == OBS_SERVICE_CONNECT_INFO_SERVER_URL ? g_url.c_str() : "room";
+	return type == OBS_SERVICE_CONNECT_INFO_SERVER_URL     ? g_url.c_str()
+	       : type == OBS_SERVICE_CONNECT_INFO_BEARER_TOKEN ? g_token.c_str()
+							       : g_path.c_str();
 }
 
 obs_data_t *obs_service_get_settings(const obs_service_t *)
@@ -191,7 +199,10 @@ void obs_output_signal_stop(obs_output_t *, int code)
 		on_signal();
 }
 
-void obs_register_output_s(const struct obs_output_info *, size_t) {}
+void obs_register_output_s(const struct obs_output_info *info, size_t)
+{
+	g_info = *info;
+}
 
 bool obs_encoder_get_extra_data(const obs_encoder_t *encoder, uint8_t **data, size_t *size)
 {
@@ -213,6 +224,8 @@ const char *obs_encoder_get_id(const obs_encoder_t *)
 
 const char *obs_encoder_get_codec(const obs_encoder_t *encoder)
 {
+	if (encoder == g_unsupported)
+		return "unsupported";
 	if (g_missing_codec)
 		return nullptr;
 	return encoder == AUDIO_ENCODER ? "opus" : "h264";
@@ -380,6 +393,9 @@ void reset(std::string url)
 		g_last_error.clear();
 	}
 	g_url = std::move(url);
+	g_token.clear();
+	g_path = "room";
+	g_unsupported = nullptr;
 	g_on_signal = nullptr;
 	g_begin_capture = 0;
 	g_capture_ok = true;
@@ -417,7 +433,7 @@ encoder_packet videoPacket(std::vector<uint8_t> &payload, int64_t pts, int32_t t
 	packet.encoder = VIDEO_ENCODER;
 	packet.timebase_num = timebase_num;
 	packet.timebase_den = timebase_den;
-	packet.pts = pts;
+	packet.pts = packet.dts = pts;
 	packet.data = payload.data();
 	packet.size = payload.size();
 	packet.keyframe = true;
@@ -431,7 +447,7 @@ encoder_packet audioPacket(std::vector<uint8_t> &payload, int64_t pts)
 	packet.encoder = AUDIO_ENCODER;
 	packet.timebase_num = 1;
 	packet.timebase_den = 48000;
-	packet.pts = pts;
+	packet.pts = packet.dts = pts;
 	packet.data = payload.data();
 	packet.size = payload.size();
 	return packet;
@@ -473,6 +489,31 @@ std::optional<moq::Catalog> relayCatalog(
 // The production commit boundary lets a real stats call race retirement without
 // callbacks or branches in the output's hot path.
 struct MoQOutputStatsTest {
+	static float Loss(MoQOutput &output, uint64_t sent, uint64_t lost)
+	{
+		moq::ConnectionStats sample{};
+		sample.packets_sent = sent;
+		sample.packets_lost = lost;
+		return output.SampleLoss(sample);
+	}
+
+	static void FinishTracks(MoQOutput &output)
+	{
+		std::lock_guard<std::mutex> lock(output.media_mutex);
+		output.audio_tracks.at(AUDIO_ENCODER).producer->finish();
+		output.video_tracks.at(LOW_ENCODER).producer->finish();
+	}
+
+	static std::shared_ptr<moq::TrackConsumer> Video(MoQOutput &output)
+	{
+		std::lock_guard<std::mutex> lock(output.media_mutex);
+		auto name = TestOk(output.video_tracks.at(VIDEO_ENCODER).producer->demand(), "demand")->name();
+		auto consumer = TestOk(output.broadcast->consume(), "consume");
+		return TestOk(consumer->subscribe_track(name, moq::Subscription{}).get(), "subscribe_track");
+	}
+
+	static auto Stamp(MoQOutput &output, const encoder_packet &packet) { return output.PacketTimestamp(&packet); }
+
 	static std::optional<std::string> Identity(MoQOutput &output)
 	{
 		std::shared_ptr<moq::OriginProducer> origin;
@@ -520,6 +561,16 @@ struct MoQOutputStatsTest {
 	{
 		std::lock_guard<std::mutex> lock(output.mutex);
 		output.link = MoQOutput::Link::kLost;
+	}
+	// The link the output counts by, which trails the session state GetReconnectCount reads.
+	static bool Lost(MoQOutput &output) { return output.link == MoQOutput::Link::kLost; }
+	static bool Live(MoQOutput &output) { return output.link == MoQOutput::Link::kLive; }
+	// Back-dates the media cached since the link was lost.
+	static void AgeUnsent(MoQOutput &output, std::chrono::seconds by)
+	{
+		std::lock_guard<std::mutex> lock(output.media_mutex);
+		for (auto &group : output.unsent)
+			group.written -= by;
 	}
 	// A fast first connect and drop can coalesce before the UI observes Connected.
 	static bool ObserveCoalescedFirstConnect(MoQOutput &output)
@@ -598,6 +649,354 @@ std::vector<Update> updates()
 
 int main()
 {
+	register_moq_output();
+	CHECK(g_info.get_congestion && g_info.get_dropped_frames);
+	CHECK(g_info.get_congestion(nullptr) == 0 && g_info.get_dropped_frames(nullptr) == 0);
+	{
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(MoQOutputStatsTest::Loss(o, 100, 25) == 0.25f);
+		CHECK(MoQOutputStatsTest::Loss(o, 110, 25) == 0);
+		CHECK(MoQOutputStatsTest::Loss(o, 111, 28) == 1);
+		CHECK(MoQOutputStatsTest::Loss(o, 2, 1) == 0.5f);
+		std::vector<uint8_t> payload;
+		auto audio = audioPacket(payload, -120000);
+		auto video = videoPacket(payload, 0);
+		auto a = MoQOutputStatsTest::Stamp(o, audio);
+		auto v = MoQOutputStatsTest::Stamp(o, video);
+		CHECK(a && v && a->value == 24000 && v->value == 90);
+	}
+	for (auto url : {"http://relay", "WS://relay", "tcp://relay", "https://relay/?%6awt=old",
+			 "https://relay/?jwt=", "UNIX:///relay?path=%2F%3Fjwt%3Dold"}) {
+		reset(url);
+		g_token = "secret";
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(!o.Start());
+		CHECK(g_begin_capture == 0 && g_initialize == 0 && g_update_calls == 0);
+		CHECK(signalCount() == 1 && signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
+		CHECK(signalAt(0).last_error.find(std::strchr(url, '?') ? "jwt" : "secure relay") != std::string::npos);
+	}
+	{
+		reset("https://relay");
+		g_path = "room/../invalid";
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(!o.Start());
+		CHECK(g_begin_capture == 0);
+		std::lock_guard<std::mutex> lock(g_signals_mutex);
+		CHECK(g_last_error.find("Failed to create broadcast") != std::string::npos);
+	}
+	for (auto encoder : {AUDIO_ENCODER, VIDEO_ENCODER}) {
+		for (bool missing : {false, true}) {
+			TestRelay relay;
+			reset(relay.Url());
+			g_missing_codec = missing;
+			g_unsupported = missing ? nullptr : encoder;
+			std::atomic<bool> pinned{false};
+			g_on_signal = [&] {
+				pinned = g_output_refs > 0;
+			};
+			MoQOutput o(nullptr, OUTPUT);
+			CHECK(o.Start());
+			CHECK(WaitFor([&] { return o.IsLiveSession(); }));
+			auto data = TestH264Keyframe();
+			auto packet = encoder == VIDEO_ENCODER ? videoPacket(data, 0) : audioPacket(data, 0);
+			o.Data(&packet);
+			o.Data(&packet);
+			MoQOutputStatsTest::Drain(o);
+			CHECK(!o.IsLiveSession());
+			CHECK(signalCount() == 1 && signalAt(0).code == OBS_OUTPUT_ENCODE_ERROR);
+			CHECK(pinned);
+			CHECK(signalAt(0).last_error.find(missing ? "Missing" : "codec: unsupported") !=
+			      std::string::npos);
+		}
+		CHECK(g_output_refs == 0);
+	}
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		g_ladder = true;
+		g_encoder_caps = 0;
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		CHECK(WaitFor([&] { return o.IsLiveSession(); }));
+		auto keyframe = TestH264Keyframe();
+		std::vector<uint8_t> opus = {0xfc, 0xff, 0xfe};
+		auto high = videoPacket(keyframe, 0);
+		auto low = high;
+		low.encoder = LOW_ENCODER;
+		auto audio = audioPacket(opus, -120000);
+		o.Data(&audio);
+		o.Data(&high);
+		o.Data(&low);
+		const auto sent = 2 * keyframe.size() + opus.size();
+		CHECK(g_info.get_total_bytes(&o) == sent);
+		CHECK(g_info.get_congestion(&o) == 0);
+		for (auto den : {-1, 0}) {
+			auto invalid = videoPacket(keyframe, 1, 1, den);
+			o.Data(&invalid);
+			invalid.encoder = LOW_ENCODER;
+			o.Data(&invalid);
+		}
+		auto overflow = videoPacket(keyframe, INT64_MAX);
+		overflow.encoder = LOW_ENCODER;
+		o.Data(&overflow);
+		CHECK(g_info.get_dropped_frames(&o) == 3);
+		MoQOutputStatsTest::FinishTracks(o);
+		o.Data(&audio);
+		CHECK(g_info.get_dropped_frames(&o) == 3);
+		o.Data(&low);
+		CHECK(g_info.get_dropped_frames(&o) == 4);
+		MoQOutputStatsTest::Disconnect(o);
+		o.Data(&high);
+		o.Data(&audio);
+		o.Data(&low);
+		CHECK(g_info.get_congestion(&o) == 1);
+		CHECK(g_info.get_total_bytes(&o) == sent);
+		CHECK(g_info.get_dropped_frames(&o) == 5);
+		o.Stop();
+		CHECK(o.Start());
+		CHECK(g_info.get_dropped_frames(&o) == 0);
+	}
+	// Discarded deltas invalidate the remainder of the GOP. Resume on the
+	// first keyframe after a decode rewind.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		CHECK(WaitFor([&] { return o.IsLiveSession(); }));
+		auto key = TestH264Keyframe();
+		auto first = videoPacket(key, 0);
+		o.Data(&first);
+		std::vector<uint8_t> delta = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x33};
+		auto missing = videoPacket(delta, 1);
+		missing.keyframe = false;
+		missing.dts = -1;
+		o.Data(&missing);
+		auto dependent = videoPacket(delta, 2);
+		dependent.keyframe = false;
+		o.Data(&dependent);
+		CHECK(o.GetTotalBytes() == key.size());
+		CHECK(o.GetDroppedFrames() == 2);
+		auto resumed = videoPacket(key, 3);
+		o.Data(&resumed);
+		CHECK(o.GetTotalBytes() == 2 * key.size());
+		CHECK(o.GetDroppedFrames() == 2);
+	}
+	// Frames written during a short relay outage stay in the bounded origin cache.
+	// Reconnecting republishes that backlog, so an ascending history subscription can
+	// read the keyframes in order and the output does not call them drops.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		CHECK(WaitFor([&] { return o.IsLiveSession() && relay.Accepted() == 1; }));
+		auto key = TestH264Keyframe();
+		auto first = videoPacket(key, 0);
+		o.Data(&first);
+		std::vector<uint8_t> delta = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x33};
+		relay.DropSessions([&] {
+			CHECK(WaitFor([&] { return MoQOutputStatsTest::Lost(o); }));
+			CHECK(o.GetCongestion() == 1);
+			auto cached = videoPacket(delta, 1);
+			cached.keyframe = false;
+			o.Data(&cached);
+			auto next = videoPacket(key, 2);
+			o.Data(&next);
+			CHECK(o.GetTotalBytes() == key.size());
+			CHECK(o.GetDroppedFrames() == 0);
+		});
+		CHECK(WaitFor([&] { return relay.Accepted() == 2 && MoQOutputStatsTest::Live(o); }));
+		auto resumed = videoPacket(key, 3);
+		o.Data(&resumed);
+		CHECK(o.GetTotalBytes() == 2 * key.size());
+		CHECK(o.GetDroppedFrames() == 0);
+		auto broadcast = relayBroadcast(relay);
+		auto catalog = relayCatalog(broadcast, [](const moq::Catalog &value) { return !value.video.empty(); });
+		CHECK(catalog.has_value());
+		if (catalog) {
+			const auto &[name, rendition] = *catalog->video.begin();
+			moq::Subscription history{};
+			history.ranges = std::vector<moq::Range>{
+				{moq::Timestamp{0, std::nullopt}, std::nullopt, 0, moq::Order::kAscending}};
+			moq::MediaTrackConfig config{moq::Rendition::kVideo{name, rendition}, history};
+			auto media = TestOk(moq::MediaTrackConsumer::subscribe(broadcast, config).get(), "history");
+			for (int pts = 0; pts <= 3; ++pts) {
+				auto next = media->next();
+				const auto status = next.wait_for(std::chrono::seconds(10));
+				CHECK(status == std::future_status::ready);
+				if (status != std::future_status::ready)
+					break;
+				auto read = TestOk(next.get(), "replayed video");
+				const auto *frame = read ? std::get_if<moq::MediaRead::kFrame>(&read->get_variant())
+							 : nullptr;
+				CHECK(frame);
+				if (frame) {
+					const auto &stamp = frame->frame.timestamp;
+					CHECK(frame->frame.keyframe == (pts != 1));
+					CHECK(stamp.scale && stamp.value == (30 + pts) * *stamp.scale / 30);
+				}
+			}
+		}
+		o.Stop();
+	}
+	printf("short outage replays cached frames without drops: ok\n");
+	// A long outage outgrows the cache. Every primary frame that falls out of it is a
+	// drop, whether the byte cap or the idle expiry evicted its group, and never the
+	// other renditions' frames.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		g_ladder = true;
+		g_encoder_caps = 0;
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		CHECK(WaitFor([&] { return o.IsLiveSession(); }));
+		auto small = TestH264Keyframe();
+		auto big = small;
+		big.resize(5 * 1024 * 1024, 0x55);
+		std::vector<uint8_t> delta = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x33};
+		int64_t pts = 0;
+		// One GOP of both renditions: two primary frames.
+		auto gop = [&](std::vector<uint8_t> &key) {
+			for (auto *payload : {&key, &delta}) {
+				auto low = videoPacket(*payload, pts++);
+				low.keyframe = payload == &key;
+				low.encoder = LOW_ENCODER;
+				o.Data(&low);
+				auto high = low;
+				high.encoder = VIDEO_ENCODER;
+				o.Data(&high);
+			}
+		};
+		gop(small);
+		MoQOutputStatsTest::Disconnect(o);
+		// Six GOPs of 10 MiB fit in 64 MiB, and each one after that evicts one.
+		for (int i = 0; i < 6; ++i)
+			gop(big);
+		CHECK(o.GetDroppedFrames() == 0);
+		gop(big);
+		CHECK(o.GetDroppedFrames() == 2);
+		gop(big);
+		CHECK(o.GetDroppedFrames() == 4);
+		// Idle for the whole expiry: all but the newest group are gone.
+		MoQOutputStatsTest::AgeUnsent(o, std::chrono::seconds(31));
+		gop(small);
+		CHECK(o.GetDroppedFrames() == 16);
+		o.Stop();
+	}
+	// Reconnecting delivers what is still cached, so a later outage starts over.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		CHECK(WaitFor([&] { return o.IsLiveSession() && relay.Accepted() == 1; }));
+		auto key = TestH264Keyframe();
+		int64_t pts = 0;
+		auto send = [&] {
+			auto packet = videoPacket(key, pts++);
+			o.Data(&packet);
+		};
+		send();
+		relay.DropSessions([&] {
+			CHECK(WaitFor([&] { return MoQOutputStatsTest::Lost(o); }));
+			send();
+			send();
+		});
+		CHECK(WaitFor([&] { return relay.Accepted() == 2 && MoQOutputStatsTest::Live(o); }));
+		relay.DropSessions([&] {
+			CHECK(WaitFor([&] { return MoQOutputStatsTest::Lost(o); }));
+			MoQOutputStatsTest::AgeUnsent(o, std::chrono::seconds(31));
+			send();
+			CHECK(o.GetDroppedFrames() == 0);
+		});
+		o.Stop();
+	}
+	// The count follows the real cache: the first frame a subscriber can still read
+	// comes right after the frames counted as dropped, within one GOP.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		CHECK(WaitFor([&] { return o.IsLiveSession() && relay.Accepted() == 1; }));
+		auto big = TestH264Keyframe();
+		big.resize(10 * 1024 * 1024, 0x55);
+		std::vector<uint8_t> delta = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x33};
+		int64_t pts = 0;
+		relay.DropSessions([&] {
+			CHECK(WaitFor([&] { return MoQOutputStatsTest::Lost(o); }));
+			for (int gop = 0; gop < 14; ++gop) {
+				auto key = videoPacket(big, pts++);
+				o.Data(&key);
+				auto dependent = videoPacket(delta, pts++);
+				dependent.keyframe = false;
+				o.Data(&dependent);
+			}
+		});
+		CHECK(o.GetDroppedFrames() == 16);
+		CHECK(WaitFor([&] { return relay.Accepted() == 2 && MoQOutputStatsTest::Live(o); }));
+		auto broadcast = relayBroadcast(relay);
+		auto catalog = relayCatalog(broadcast, [](const moq::Catalog &value) { return !value.video.empty(); });
+		CHECK(catalog.has_value());
+		if (catalog) {
+			const auto &[name, rendition] = *catalog->video.begin();
+			moq::Subscription history{};
+			history.ranges = std::vector<moq::Range>{
+				{moq::Timestamp{0, std::nullopt}, std::nullopt, 0, moq::Order::kAscending}};
+			moq::MediaTrackConfig config{moq::Rendition::kVideo{name, rendition}, history};
+			auto media = TestOk(moq::MediaTrackConsumer::subscribe(broadcast, config).get(), "history");
+			auto next = media->next();
+			const auto status = next.wait_for(std::chrono::seconds(10));
+			CHECK(status == std::future_status::ready);
+			if (status == std::future_status::ready) {
+				auto read = TestOk(next.get(), "oldest cached video");
+				const auto *frame = read ? std::get_if<moq::MediaRead::kFrame>(&read->get_variant())
+							 : nullptr;
+				CHECK(frame && frame->frame.timestamp.scale);
+				if (frame && frame->frame.timestamp.scale) {
+					// PacketTimestamp starts the timeline at one second.
+					const auto &stamp = frame->frame.timestamp;
+					const double oldest = 30.0 * stamp.value / *stamp.scale - 30;
+					CHECK(std::abs(oldest - o.GetDroppedFrames()) < 2.5);
+				}
+			}
+		}
+		o.Stop();
+	}
+	printf("long outage counts the frames its cache evicted: ok\n");
+	// Read real MoQ groups. Reordered presentation stays in a single GOP,
+	// while a decode rewind inserts a marker group before the next keyframe.
+	for (bool rewind : {false, true}) {
+		TestRelay relay;
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		CHECK(WaitFor([&] { return o.IsLiveSession(); }));
+		auto key = TestH264Keyframe();
+		auto first = videoPacket(key, 0);
+		o.Data(&first);
+		auto track = MoQOutputStatsTest::Video(o);
+		CHECK(TestOk(track->next_group().get(), "first GOP"));
+		std::vector<uint8_t> delta = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x33};
+		int dts = 0;
+		for (int pts : {3, 1, 2}) {
+			auto packet = videoPacket(delta, pts);
+			packet.keyframe = false;
+			packet.dts = ++dts;
+			o.Data(&packet);
+		}
+		auto last = videoPacket(key, 6);
+		last.dts = rewind ? 0 : 4;
+		o.Data(&last);
+		CHECK(o.GetDroppedFrames() == 0);
+		o.Stop();
+		int groups = 0;
+		while (TestOk(track->next_group().get(), "next GOP"))
+			++groups;
+		CHECK(groups == (rewind ? 2 : 1));
+	}
 	{
 		TestRelay relay(true, {"moq-transport-18"});
 		reset(relay.Url());
@@ -919,6 +1318,7 @@ int main()
 		MoQOutput::VideoRate rate;
 		CHECK(o.TryGetVideoRate(&rate));
 		CHECK(rate.target_bps == 800'000);
+		CHECK(g_info.get_congestion(&o) == 0.9f);
 		MoQOutputStatsTest::Drain(o);
 		CHECK(!updates().empty() && updates().back() == (Update{VIDEO_ENCODER, "bitrate", 800}));
 		std::promise<void> resume;
@@ -1030,6 +1430,7 @@ int main()
 			o.Data(&dropped);
 			auto skipped = videoPacket(keyframe, 2);
 			o.Data(&skipped);
+			CHECK(g_info.get_dropped_frames(&o) == 0);
 			CHECK(o.GetTotalBytes() == sent);
 
 			// Funded again, it still waits for a keyframe to resume on.
@@ -1120,7 +1521,7 @@ int main()
 		CHECK(!MoQOutputStatsTest::Published(o, LOW_ENCODER).has_value());
 		CHECK(!MoQOutputStatsTest::Published(o, MID_ENCODER).has_value());
 
-		g_low_headers_pending = false;
+		// No out-of-band headers ever arrive. The first packet carries them inline.
 		auto first = videoPacket(keyframe, 0);
 		first.encoder = LOW_ENCODER;
 		o.Data(&first);
@@ -1464,14 +1865,8 @@ int main()
 		reset(relay.Url());
 		MoQOutput o(nullptr, OUTPUT);
 		CHECK(o.Start());
-		g_missing_codec = true;
 		auto bytes = TestH264Keyframe();
 		auto video = videoPacket(bytes, 0);
-		auto audio = audioPacket(bytes, 0);
-		o.Data(&video);
-		o.Data(&audio);
-		CHECK(o.GetTotalBytes() == 0);
-		g_missing_codec = false;
 		std::promise<void> resume;
 		MoQOutputStatsTest::Block(o, resume);
 		o.Data(nullptr);
@@ -1485,7 +1880,7 @@ int main()
 		CHECK(signalAt(0).code == OBS_OUTPUT_ENCODE_ERROR);
 	}
 	CHECK(signalCount() == 1);
-	printf("null codecs and asynchronous encode error: ok\n");
+	printf("asynchronous encode error: ok\n");
 
 	{
 		TestRelay relay(false);

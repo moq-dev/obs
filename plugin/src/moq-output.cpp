@@ -2,6 +2,7 @@
 #include <obs.hpp>
 
 #include "moq-output.h"
+#include "moq-dial.h"
 #include "moq-encoder-rate.h"
 #include "moq-error.h"
 #include "moq-implementation.h"
@@ -17,6 +18,11 @@
 #include <vector>
 
 namespace {
+
+// Bounds the media replayed after an outage, across every rendition.
+constexpr uint64_t kCacheCapacity = 64 * 1024 * 1024;
+// moq-net's cache::DEFAULT_EXPIRY, which moq::OriginConfig neither exposes nor overrides.
+constexpr std::chrono::seconds kCacheExpiry{30};
 
 // Dial URL scheme only. https races WebTransport vs WebSocket, and the session
 // does not report which won, so do not invent a transport name here.
@@ -208,69 +214,86 @@ bool MoQOutput::Start()
 	// between, so drop whatever the previous attempt left behind.
 	Reset();
 	total_bytes_sent = 0;
+	dropped_frames = 0;
+
+	auto reject = [this](const std::string &reason, int code = OBS_OUTPUT_SUCCESS) {
+		LOG_ERROR("%s", reason.c_str());
+		std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
+		obs_output_set_last_error(output, reason.c_str());
+		if (code != OBS_OUTPUT_SUCCESS)
+			obs_output_signal_stop(output, code);
+		return false;
+	};
 
 	obs_service_t *service = obs_output_get_service(output);
-	if (!service) {
-		LOG_ERROR("Failed to get service from output");
-		std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
-		obs_output_signal_stop(output, OBS_OUTPUT_ERROR);
-		return false;
-	}
+	if (!service)
+		return reject("Failed to get service from output", OBS_OUTPUT_ERROR);
 
-	if (!obs_output_can_begin_data_capture(output, 0)) {
-		LOG_ERROR("Cannot begin data capture");
-		return false;
-	}
+	if (!obs_output_can_begin_data_capture(output, 0))
+		return reject("Cannot begin data capture");
 
 	const char *server_value = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_SERVER_URL);
 	std::string server = server_value ? server_value : "";
-	if (server.empty()) {
-		LOG_ERROR("Server URL is empty");
-		std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
-		obs_output_signal_stop(output, OBS_OUTPUT_BAD_PATH);
-		return false;
+	if (server.empty())
+		return reject("Server URL is empty", OBS_OUTPUT_BAD_PATH);
+
+	moq::ClientConfig config;
+	if (const char *token = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_BEARER_TOKEN);
+	    token && *token) {
+		const auto scheme = DialSchemeLabel(server);
+		if (scheme.empty() || scheme.find_first_not_of("abcdefghijklmnopqrstuvwxyz") != std::string::npos ||
+		    MoQDial::IsCleartext(scheme))
+			return reject("Bearer token requires a secure relay URL", OBS_OUTPUT_CONNECT_FAILED);
+		// A query token would override the configured token on every reconnect.
+		auto target = server.substr(0, server.find('#'));
+		if (scheme == "unix")
+			target = MoQQueryValue(target, "path").value_or("");
+		if (MoQQueryValue(target, "jwt"))
+			return reject("Remove the URL's jwt parameter before setting a bearer token",
+				      OBS_OUTPUT_CONNECT_FAILED);
+		config.tokens = {token};
 	}
 
 	// Path (broadcast name) is optional; an empty string publishes to the unnamed broadcast.
 	const char *path_value = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_STREAM_KEY);
 	const std::string path = path_value ? path_value : "";
 
-	bool found_encoder = false;
+	// Count drops on one timeline even though libobs counts packets across all
+	// renditions. Pick the lowest configured rate, breaking ties by output slot.
+	obs_encoder_t *lowest = nullptr;
+	int lowest_kbps = 0;
 	for (uint32_t idx = 0; idx < MAX_OUTPUT_VIDEO_ENCODERS; idx++) {
-		if (obs_output_get_video_encoder2(output, idx)) {
-			found_encoder = true;
-			break;
+		auto encoder = obs_output_get_video_encoder2(output, idx);
+		if (!encoder)
+			continue;
+		OBSDataAutoRelease settings = obs_encoder_get_settings(encoder);
+		const int kbps = EncoderCapKbps(PeakOf(encoder, settings), settings);
+		if (!lowest || (kbps > 0 && (lowest_kbps <= 0 || kbps < lowest_kbps))) {
+			lowest = encoder;
+			lowest_kbps = kbps;
 		}
 	}
-
-	if (!found_encoder) {
-		LOG_ERROR("Failed to get video encoder");
-		return false;
-	}
+	if (!lowest)
+		return reject("Failed to get video encoder");
 
 	// Route the broadcast on an origin of our own, visible at once so subscribers can
 	// discover it. Stop() closes it, so each Start creates a fresh route, under a fresh
 	// identity it mints and keeps across reconnects. The route is held until Reset():
 	// releasing it would retract the broadcast.
 	LOG_INFO("Publishing broadcast: %s", path.c_str());
-	auto next_origin = moq::OriginProducer::init(moq::OriginConfig{});
+	// Bound all renditions together even when the full expiry window is cached.
+	moq::OriginConfig cache{};
+	cache.cache_capacity_bytes = kCacheCapacity;
+	auto next_origin = moq::OriginProducer::init(cache);
 	auto next_route = next_origin->route(path, {});
-	if (!next_route) {
-		LOG_ERROR("Failed to create broadcast: %s", next_route.error().to_string().c_str());
-		return false;
-	}
+	if (!next_route)
+		return reject("Failed to create broadcast: " + next_route.error().to_string());
 	auto next_broadcast = (*next_route)->broadcast();
 
 	// Advanced settings live on the service alongside the URL and path. With the group
 	// switched off the client keeps the library defaults.
-	moq::ClientConfig config;
 	config.publish = next_origin;
 	config.implementation = MoQImplementation();
-	// Not on the URL: a URL's ?jwt= overrides the client's tokens, so every reconnect
-	// would dial it instead of the one PresentToken() set last.
-	if (const char *token = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_BEARER_TOKEN);
-	    token && *token)
-		config.tokens = {token};
 	OBSDataAutoRelease service_settings = obs_service_get_settings(service);
 	std::string invalid = MoQSettings::Configure(service_settings, config);
 	std::shared_ptr<moq::Client> client;
@@ -280,28 +303,16 @@ bool MoQOutput::Start()
 		else
 			invalid = init.error().to_string();
 	}
-	if (!client) {
-		// Refusing to start beats connecting with a setting the user asked for
-		// quietly dropped.
-		LOG_ERROR("Invalid advanced MoQ settings: %s", invalid.c_str());
-		std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
-		obs_output_set_last_error(output, ("Invalid advanced MoQ settings: " + invalid).c_str());
-		obs_output_signal_stop(output, OBS_OUTPUT_CONNECT_FAILED);
-		return false;
-	}
+	if (!client)
+		return reject("Invalid advanced MoQ settings: " + invalid, OBS_OUTPUT_CONNECT_FAILED);
 
 	// The cap goes on before initialization, which reads the settings it builds the encoder from.
 	const std::string uncapped = CapEncoders(output);
-	if (!uncapped.empty()) {
-		LOG_ERROR("%s", uncapped.c_str());
-		obs_output_set_last_error(output, uncapped.c_str());
-		return false;
-	}
+	if (!uncapped.empty())
+		return reject(uncapped);
 
-	if (!obs_output_initialize_encoders(output, 0)) {
-		LOG_ERROR("Failed to initialize encoders");
-		return false;
-	}
+	if (!obs_output_initialize_encoders(output, 0))
+		return reject("Failed to initialize encoders");
 
 	auto next = std::make_shared<Attempt>();
 	next->client = client;
@@ -333,6 +344,7 @@ bool MoQOutput::Start()
 	}
 	{
 		std::lock_guard<std::mutex> lock(media_mutex);
+		primary = lowest;
 		publishing = next;
 		encode_error = false;
 		origin = next_origin;
@@ -341,9 +353,8 @@ bool MoQOutput::Start()
 	}
 
 	if (!obs_output_begin_data_capture(output, 0)) {
-		LOG_ERROR("Failed to begin data capture");
 		Reset();
-		return false;
+		return reject("Failed to begin data capture");
 	}
 
 	return true;
@@ -396,6 +407,10 @@ void MoQOutput::OnState(const std::shared_ptr<Attempt> &current, moq::expected<m
 			auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
 			connect_time_ms = ms > 0 ? static_cast<int>(ms) : 1;
 		}
+		if (link != Link::kLive) {
+			packets_sent = packets_lost = 0;
+			recent_loss = 0;
+		}
 		// `connects` only grows, so a session that reached the server stays past kPending.
 		link = live ? Link::kLive : state.connects > 0 ? Link::kLost : Link::kPending;
 		if (const auto *failure = PhaseFailure(state.phase)) {
@@ -405,6 +420,10 @@ void MoQOutput::OnState(const std::shared_ptr<Attempt> &current, moq::expected<m
 			last_failure_code = MoQError::None;
 			last_failure_reason.clear();
 		}
+	}
+	if (live) {
+		std::lock_guard<std::mutex> lock(media_mutex);
+		ClearUnsent();
 	}
 	LOG_INFO("MoQ connection state changed (connect %llu): %s", (unsigned long long)state.connects,
 		 MoQRedactUrl(current->url).c_str());
@@ -500,6 +519,9 @@ void MoQOutput::Reset(bool preserve_encode_error)
 		++encode_generation;
 		encode_error = true;
 	}
+	primary = nullptr;
+	ClearUnsent();
+	offset_seconds.reset();
 	for (auto &[encoder, track] : video_tracks) {
 		if (track.producer)
 			track.producer->finish();
@@ -507,6 +529,7 @@ void MoQOutput::Reset(bool preserve_encode_error)
 			restore.push_back({track.encoder, track.rate_key, track.bitrate_bps, track.average_kbps});
 	}
 	video_tracks.clear();
+	video_seen.clear();
 
 	for (auto &[encoder, track] : audio_tracks) {
 		if (track.producer)
@@ -686,6 +709,43 @@ bool MoQOutput::PresentToken(const std::string &token)
 	return true;
 }
 
+// The transport counters are cumulative per connection. Use deltas so a
+// transient loss clears on the next healthy interval, even on a long stream.
+float MoQOutput::SampleLoss(const moq::ConnectionStats &stats)
+{
+	if (!stats.packets_sent || !stats.packets_lost)
+		return 0;
+	const auto sent = *stats.packets_sent;
+	const auto lost = *stats.packets_lost;
+	if (sent < packets_sent || lost < packets_lost) {
+		packets_sent = packets_lost = 0;
+		recent_loss = 0;
+	}
+	if (sent > packets_sent) {
+		recent_loss = std::min(1.0f, float(lost - packets_lost) / float(sent - packets_sent));
+		packets_sent = sent;
+		packets_lost = lost;
+	}
+	return recent_loss;
+}
+
+float MoQOutput::GetCongestion()
+{
+	float loss;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (link == Link::kLost)
+			return 1;
+		if (!session || link != Link::kLive)
+			return 0;
+		loss = SampleLoss(session->stats());
+	}
+	VideoRate rate;
+	if (TryGetVideoRate(&rate) && rate.configured_bps)
+		return std::max(loss, 1.0f - float(rate.target_bps) / float(rate.configured_bps));
+	return loss;
+}
+
 bool MoQOutput::TryGetVideoRate(VideoRate *out)
 {
 	VideoRate rate;
@@ -738,65 +798,149 @@ void MoQOutput::Data(struct encoder_packet *packet)
 	}
 }
 
-// The packet's timestamp on the broadcast clock, or nothing when it falls before zero.
-static std::optional<moq::Timestamp> PacketTimestamp(const struct encoder_packet *packet)
+// Called under media_mutex. Never signal OBS from an encoder callback, and
+// never let a queued failure stop a later Start().
+void MoQOutput::InitFailed(std::string reason)
 {
-	// OBS counts PTS in 1/timebase_den seconds: video steps it by timebase_num (1001 at
-	// 30000/1001 fps) per frame, so multiplying by timebase_num again would stretch it.
-	// Offset by one second to cover the negative PTS of audio priming frames, and video by
-	// the same for A/V sync.
-	const int64_t value = packet->pts + packet->timebase_den;
-	if (value < 0)
-		return std::nullopt;
-	return moq::Timestamp{static_cast<uint64_t>(value), static_cast<uint64_t>(packet->timebase_den)};
+	const auto weak = publishing;
+	worker.Executor()(Current(weak, [this, reason = std::move(reason)](const auto &current) {
+		current->signalling = output;
+		if (!current->signalling)
+			return;
+		Reset();
+		LOG_ERROR("%s", reason.c_str());
+		obs_output_set_last_error(output, reason.c_str());
+		obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
+	}));
+	publishing.reset();
 }
 
-static moq::Frame PacketFrame(const struct encoder_packet *packet, const moq::Timestamp &timestamp)
+std::optional<moq::Timestamp> MoQOutput::PacketTimestamp(const encoder_packet *packet)
 {
-	return moq::Frame{std::vector<uint8_t>(packet->data, packet->data + packet->size), timestamp};
+	// OBS already advances PTS by timebase_num ticks per frame. Give priming
+	// one second, or enough whole seconds for an earlier initial sync offset.
+	if (packet->timebase_den <= 0)
+		return std::nullopt;
+	const int64_t scale = packet->timebase_den;
+	const int64_t pts = packet->pts;
+	const uint64_t seconds = offset_seconds.value_or(pts < 0 ? 1 + uint64_t(-(pts + 1)) / scale : 1);
+	if (seconds > uint64_t(INT64_MAX / scale))
+		return std::nullopt;
+	const int64_t offset = int64_t(seconds) * scale;
+	if (pts < -offset || pts > INT64_MAX - offset)
+		return std::nullopt;
+	offset_seconds = seconds;
+	return moq::Timestamp{uint64_t(pts + offset), uint64_t(scale)};
+}
+
+bool MoQOutput::WriteFrame(Track &track, const encoder_packet *packet)
+{
+	auto failed = [&](const std::string &reason) {
+		const auto now = std::chrono::steady_clock::now();
+		++track.failures;
+		if (now >= track.next_report) {
+			LOG_ERROR("Failed to write %s frame (track %zu, %llu failures): %s",
+				  packet->type == OBS_ENCODER_AUDIO ? "audio" : "video", packet->track_idx,
+				  (unsigned long long)track.failures, reason.c_str());
+			track.failures = 0;
+			// At most one summary per OBS stats polling interval.
+			track.next_report = now + std::chrono::seconds(1);
+		}
+		return false;
+	};
+	auto timestamp = PacketTimestamp(packet);
+	if (!timestamp)
+		return failed("invalid timestamp");
+
+	if (track.last_dts && packet->dts < *track.last_dts) {
+		if (auto result = track.producer->discontinuity(); !result)
+			return failed(result.error().to_string());
+		track.last_dts.reset();
+		if (packet->type == OBS_ENCODER_VIDEO && !packet->keyframe)
+			return failed("waiting for a keyframe after a decode timestamp rewind");
+	}
+	moq::Frame frame{std::vector<uint8_t>(packet->data, packet->data + packet->size), *timestamp};
+	if (auto result = track.producer->write_frame(frame); !result)
+		return failed(result.error().to_string());
+	track.last_dts = packet->dts;
+	if (link == Link::kLive)
+		total_bytes_sent.fetch_add(packet->size, std::memory_order_relaxed);
+	else if (link == Link::kLost)
+		RecordUnsent(packet);
+	return true;
+}
+
+// Frames written while the link is lost replay from the origin's cache after a
+// reconnect, unless they fall out of it first.
+void MoQOutput::RecordUnsent(const encoder_packet *packet)
+{
+	const auto now = std::chrono::steady_clock::now();
+	const bool video = packet->type == OBS_ENCODER_VIDEO && packet->encoder == primary;
+	if (unsent.empty() || (video && packet->keyframe))
+		unsent.emplace_back();
+	auto &latest = unsent.back();
+	latest.frames += video;
+	latest.bytes += packet->size;
+	latest.written = now;
+	unsent_bytes += packet->size;
+
+	// The cache never evicts a live track's newest group.
+	while (unsent.size() > 1 && (unsent_bytes > kCacheCapacity || now - unsent.front().written > kCacheExpiry)) {
+		dropped_frames += unsent.front().frames;
+		unsent_bytes -= unsent.front().bytes;
+		unsent.pop_front();
+	}
+}
+
+void MoQOutput::ClearUnsent()
+{
+	unsent.clear();
+	unsent_bytes = 0;
 }
 
 void MoQOutput::AudioData(struct encoder_packet *packet)
 {
 	std::lock_guard<std::mutex> lock(media_mutex);
+	if (publishing.expired())
+		return;
 	obs_encoder_t *encoder = packet->encoder;
-
-	auto it = audio_tracks.find(encoder);
-	if (it == audio_tracks.end()) {
+	if (!audio_tracks.count(encoder))
 		AudioInit(encoder);
-		it = audio_tracks.find(encoder);
-	}
+	auto it = audio_tracks.find(encoder);
 	if (it == audio_tracks.end())
 		return;
 	auto &track = it->second;
-	if (!track.producer)
-		return;
 	Reserve(track);
+	WriteFrame(track, packet);
+}
 
-	auto timestamp = PacketTimestamp(packet);
-	if (!timestamp) {
-		LOG_WARNING("Dropping audio frame with negative PTS: %lld", (long long)packet->pts);
+// A discarded reference frame invalidates the rest of the GOP. Close it
+// once, preserving the init parameter sets if no frame has been sent yet.
+void MoQOutput::Track::InterruptVideo()
+{
+	if (!last_dts)
 		return;
-	}
-
-	if (auto result = track.producer->write_frame(PacketFrame(packet, *timestamp)); !result) {
-		LOG_ERROR("Failed to write audio frame: %s", result.error().to_string().c_str());
-		return;
-	}
-
-	total_bytes_sent.fetch_add(packet->size, std::memory_order_relaxed);
+	if (auto result = producer->discontinuity(); !result)
+		LOG_ERROR("Failed to mark a video gap: %s", result.error().to_string().c_str());
+	last_dts.reset();
 }
 
 void MoQOutput::VideoData(struct encoder_packet *packet)
 {
 	std::lock_guard<std::mutex> lock(media_mutex);
+	if (publishing.expired())
+		return;
 	obs_encoder_t *encoder = packet->encoder;
-
 	auto it = video_tracks.find(encoder);
 	if (it == video_tracks.end()) {
-		// A track opens on a keyframe; deltas before it have no group to join.
-		if (!packet->keyframe)
+		// Remember the first packet even when this encoder is itself
+		// waiting on a lower rendition and never provides extra data.
+		video_seen.insert(encoder);
+		if (!packet->keyframe) {
+			if (encoder == primary)
+				++dropped_frames;
 			return;
+		}
 		VideoInit(encoder);
 		it = video_tracks.find(encoder);
 	}
@@ -814,12 +958,11 @@ void MoQOutput::VideoData(struct encoder_packet *packet)
 	// OBS can't stop one encoder of a running output, or force it to keyframe, so a
 	// disabled rung keeps encoding and its packets are dropped here. It resumes on
 	// the encoder's next natural keyframe once the grant funds it again.
-	if (!track.sending && (!track.enabled || !packet->keyframe))
-		return;
-
-	auto timestamp = PacketTimestamp(packet);
-	if (!timestamp) {
-		LOG_WARNING("Dropping video frame with negative PTS: %lld", (long long)packet->pts);
+	if (!track.enabled || (!packet->keyframe && (!track.sending || !track.last_dts))) {
+		if (track.enabled && encoder == primary)
+			++dropped_frames;
+		else
+			++track.skipped;
 		return;
 	}
 
@@ -835,18 +978,16 @@ void MoQOutput::VideoData(struct encoder_packet *packet)
 		resumed = true;
 	}
 
-	if (auto result = track.producer->write_frame(PacketFrame(packet, *timestamp)); !result) {
-		LOG_ERROR("Failed to write video frame: %s", result.error().to_string().c_str());
+	if (!WriteFrame(track, packet)) {
+		track.InterruptVideo();
+		if (encoder == primary)
+			++dropped_frames;
 		if (resumed) {
 			track.sending = false;
 			if (auto disable = track.producer->set_enabled(false); !disable)
 				LOG_ERROR("Failed to disable video track: %s", disable.error().to_string().c_str());
 		}
-		return;
 	}
-	track.started = true;
-
-	total_bytes_sent.fetch_add(packet->size, std::memory_order_relaxed);
 }
 
 // NOTE: Caller must hold media_mutex.
@@ -854,6 +995,11 @@ void MoQOutput::Retarget(obs_encoder_t *encoder, Track &track, const moq::RateTa
 {
 	if (const auto *enabled = std::get_if<moq::RateTarget::kEnabled>(&target.get_variant())) {
 		track.applied_bps = enabled->bitrate_bps;
+		if (!track.enabled) {
+			LOG_INFO("Enabling %llu bps video rendition after %llu skipped packets",
+				 (unsigned long long)track.bitrate_bps, (unsigned long long)track.skipped);
+			track.skipped = 0;
+		}
 		track.enabled = true;
 		// Coalesce grants while OBS is busy. Current holds signal_mutex from
 		// checking the attempt through the update, so Reset always restores last.
@@ -876,18 +1022,14 @@ void MoQOutput::Retarget(obs_encoder_t *encoder, Track &track, const moq::RateTa
 		return;
 	}
 
+	if (track.enabled)
+		LOG_INFO("Disabling %llu bps video rendition for lack of bandwidth",
+			 (unsigned long long)track.bitrate_bps);
 	track.enabled = false;
 	if (!track.sending)
 		return;
 	track.sending = false;
-	// The lower renditions keep their share; viewers switch to one instead of
-	// waiting on frames that stopped coming. Before the first frame there is no
-	// timeline to break, and the marker would drop the init's parameter sets, which
-	// an encoder that sends them only as extra data never repeats.
-	if (track.started) {
-		if (auto result = track.producer->discontinuity(); !result)
-			LOG_ERROR("Failed to mark a disabled video track: %s", result.error().to_string().c_str());
-	}
+	track.InterruptVideo();
 	if (auto result = track.producer->set_enabled(false); !result)
 		LOG_ERROR("Failed to disable video track: %s", result.error().to_string().c_str());
 }
@@ -909,13 +1051,16 @@ void MoQOutput::Reserve(Track &track)
 // NOTE: Caller must hold media_mutex.
 void MoQOutput::VideoInit(obs_encoder_t *encoder)
 {
-	if (!encoder) {
-		LOG_ERROR("Failed to get video encoder");
-		return;
-	}
-	// Stopped, or not started yet: no broadcast to publish on.
 	if (!broadcast)
 		return;
+	if (!encoder)
+		return InitFailed("Failed to get video encoder");
+	auto failed = [&](const std::string &reason) {
+		if (encoder == primary)
+			return InitFailed(reason);
+		LOG_ERROR("Skipping upper video rendition: %s", reason.c_str());
+		video_tracks[encoder] = Track{};
+	};
 
 	OBSDataAutoRelease settings = obs_encoder_get_settings(encoder);
 	const auto video_width = obs_encoder_get_width(encoder);
@@ -933,10 +1078,8 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 	}
 
 	const char *codec = obs_encoder_get_codec(encoder);
-	if (!codec) {
-		LOG_ERROR("Missing encoder codec");
-		return;
-	}
+	if (!codec)
+		return failed("Missing video codec");
 
 	// Map the OBS codec name onto a MoQ format. Both H.26x entries are the Annex-B framing
 	// with inline parameter sets, which is what OBS hands us.
@@ -948,9 +1091,7 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 	} else if (strcmp(codec, "av1") == 0) {
 		config.format = moq::VideoFormat::av01();
 	} else {
-		LOG_ERROR("Unsupported video codec: %s", codec);
-		video_tracks[encoder] = Track{};
-		return;
+		return failed(std::string("Unsupported video codec: ") + codec);
 	}
 
 	if (extra_data && extra_size > 0)
@@ -1000,7 +1141,8 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 			// this rendition opens on its next keyframe after that.
 			uint8_t *lower_data = nullptr;
 			size_t lower_size = 0;
-			if (!obs_encoder_get_extra_data(lower, &lower_data, &lower_size) || lower_size == 0)
+			if (!video_seen.count(lower) &&
+			    (!obs_encoder_get_extra_data(lower, &lower_data, &lower_size) || lower_size == 0))
 				return;
 			VideoInit(lower);
 		}
@@ -1016,9 +1158,7 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 
 	auto track = moq::MediaTrackProducer::video(broadcast, moq::MediaTarget::kNamed{}, config);
 	if (!track) {
-		LOG_ERROR("Failed to initialize video track: %s", track.error().to_string().c_str());
-		video_tracks[encoder] = Track{};
-		return;
+		return failed("Failed to initialize video track: " + track.error().to_string());
 	}
 
 	Track entry;
@@ -1051,10 +1191,8 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 // NOTE: Caller must hold media_mutex.
 void MoQOutput::AudioInit(obs_encoder_t *encoder)
 {
-	if (!encoder) {
-		LOG_ERROR("Failed to get audio encoder");
-		return;
-	}
+	if (!encoder)
+		return InitFailed("Failed to get audio encoder");
 	if (!broadcast)
 		return;
 
@@ -1071,10 +1209,8 @@ void MoQOutput::AudioInit(obs_encoder_t *encoder)
 	}
 
 	const char *codec = obs_encoder_get_codec(encoder);
-	if (!codec) {
-		LOG_ERROR("Missing encoder codec");
-		return;
-	}
+	if (!codec)
+		return InitFailed("Missing audio codec");
 
 	// Mapping the codec here means OBS says which one it was, rather than the importer
 	// failing on it deep inside.
@@ -1086,9 +1222,7 @@ void MoQOutput::AudioInit(obs_encoder_t *encoder)
 	} else if (strcmp(codec, "flac") == 0) {
 		config.format = moq::AudioFormat::flac();
 	} else {
-		LOG_ERROR("Unsupported audio codec: %s", codec);
-		audio_tracks[encoder] = Track{};
-		return;
+		return InitFailed(std::string("Unsupported audio codec: ") + codec);
 	}
 
 	if (extra_data && extra_size > 0)
@@ -1096,9 +1230,7 @@ void MoQOutput::AudioInit(obs_encoder_t *encoder)
 
 	auto track = moq::MediaTrackProducer::audio(broadcast, moq::MediaTarget::kNamed{}, config);
 	if (!track) {
-		LOG_ERROR("Failed to initialize audio track: %s", track.error().to_string().c_str());
-		audio_tracks[encoder] = Track{};
-		return;
+		return InitFailed("Failed to initialize audio track: " + track.error().to_string());
 	}
 	// Audio reserves so video's grant leaves room for it, and never follows.
 	Track entry;
@@ -1138,6 +1270,14 @@ void register_moq_output()
 	};
 	info.get_total_bytes = [](void *priv_data) -> uint64_t {
 		return priv_data ? MoQGuard([&] { return static_cast<MoQOutput *>(priv_data)->GetTotalBytes(); }) : 0;
+	};
+	info.get_dropped_frames = [](void *priv_data) {
+		return priv_data ? MoQGuard([&] { return static_cast<MoQOutput *>(priv_data)->GetDroppedFrames(); })
+				 : 0;
+	};
+	info.get_congestion = [](void *priv_data) {
+		return priv_data ? MoQGuard([&] { return static_cast<MoQOutput *>(priv_data)->GetCongestion(); })
+				 : 0.0f;
 	};
 	info.get_connect_time_ms = [](void *priv_data) -> int {
 		return priv_data ? MoQGuard([&] { return static_cast<MoQOutput *>(priv_data)->GetConnectTime(); }) : 0;

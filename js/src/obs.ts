@@ -64,7 +64,7 @@ export type Destination =
 			url: string | URL;
 			/** The broadcast path to publish under. */
 			broadcast: string;
-			/** A token presented to the relay, kept out of the URL so a reconnect presents the current one. */
+			/** A bearer token requires a secure relay URL without a jwt parameter. */
 			token?: string;
 			/** Video renditions to publish, 1 to 10, each at `i/N` of the output size and bitrate. Defaults to 1. */
 			renditions?: number;
@@ -310,6 +310,7 @@ export class Obs {
 				throw new RangeError("invalid MoQ broadcast path: empty path segments are not allowed");
 			}
 			this.#requirePlugin();
+			if (destination.token) validateTokenUrl(destination.url);
 		}
 		const fps = config.video?.fps;
 		if (fps !== undefined && (!Number.isInteger(fps) || fps < 1)) throw new RangeError(`invalid fps: ${fps}`);
@@ -469,14 +470,7 @@ export class Obs {
 	async addSource(source: Source): Promise<void> {
 		this.#requirePlugin();
 		if (source.token) {
-			const url = new URL(source.url);
-			if (["http:", "ws:", "tcp:"].includes(url.protocol))
-				throw new Error("Bearer token requires a secure relay URL");
-			const params =
-				url.protocol === "unix:"
-					? new URLSearchParams(url.searchParams.get("path")?.split(/\?(.*)/s)[1])
-					: url.searchParams;
-			if (params.has("jwt")) throw new Error("Remove the jwt parameter before setting a bearer token");
+			validateTokenUrl(source.url);
 			const defaults = SourceDefaults.parse(
 				await this.#session.request("GetInputDefaultSettings", { inputKind: "moq_source" }),
 			);
@@ -749,6 +743,16 @@ export class Obs {
 			}
 		});
 	}
+}
+
+function validateTokenUrl(relay: string | URL) {
+	const url = new URL(relay);
+	if (["http:", "ws:", "tcp:"].includes(url.protocol)) throw new Error("Bearer token requires a secure relay URL");
+	const params =
+		url.protocol === "unix:"
+			? new URLSearchParams(url.searchParams.get("path")?.split(/\?(.*)/s)[1])
+			: url.searchParams;
+	if (params.has("jwt")) throw new Error("Remove the jwt parameter before setting a bearer token");
 }
 
 // obs-websocket's bounds on each side of a canvas or output size.

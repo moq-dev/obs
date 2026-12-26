@@ -8,10 +8,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 #include "logger.h"
@@ -28,6 +30,9 @@ public:
 	void Data(struct encoder_packet *packet);
 
 	inline uint64_t GetTotalBytes() { return total_bytes_sent.load(std::memory_order_relaxed); }
+
+	inline int GetDroppedFrames() { return dropped_frames.load(std::memory_order_relaxed); }
+	float GetCongestion();
 
 	inline int GetConnectTime() { return connect_time_ms; }
 
@@ -146,11 +151,17 @@ private:
 		bool enabled = true;
 		// False from a disable until the keyframe that resumes it, dropping packets.
 		bool sending = true;
-		// Whether a frame was written. Until one is, the importer still holds the
-		// init's parameter sets, which a discontinuity would discard.
-		bool started = false;
+		// Decode order is monotonic even when B-frames reorder presentation.
+		std::optional<int64_t> last_dts;
+		void InterruptVideo();
+		uint64_t skipped = 0;
+		uint64_t failures = 0;
+		std::chrono::steady_clock::time_point next_report{};
 	};
 
+	void InitFailed(std::string reason);
+	std::optional<moq::Timestamp> PacketTimestamp(const encoder_packet *packet);
+	bool WriteFrame(Track &track, const encoder_packet *packet);
 	void VideoInit(obs_encoder_t *encoder);
 	void VideoData(struct encoder_packet *packet);
 	void AudioInit(obs_encoder_t *encoder);
@@ -200,7 +211,12 @@ private:
 	std::mutex mutex;
 	std::shared_ptr<moq::Session> session;
 	std::shared_ptr<moq::BandwidthConsumer> recv_bandwidth;
-	Link link = Link::kPending;
+	// Encoder callbacks also read this under media_mutex alone.
+	std::atomic<Link> link{Link::kPending};
+	uint64_t packets_sent = 0;
+	uint64_t packets_lost = 0;
+	float recent_loss = 0;
+	float SampleLoss(const moq::ConnectionStats &stats);
 	std::string url;
 	std::string identity;
 	int last_failure_code = 0;
@@ -213,6 +229,9 @@ private:
 	// Guards the publishing side, which the encoder threads write through Data().
 	// Never held across an OBS call that can wait on an encoder thread.
 	std::mutex media_mutex;
+	obs_encoder_t *primary = nullptr;
+	// Shared whole seconds preserve the exact tick spacing of every track.
+	std::optional<uint64_t> offset_seconds;
 	// The attempt doubles as the generation for encoder work. Only the worker
 	// takes signal_mutex to validate it against attempt before applying it.
 	std::weak_ptr<Attempt> publishing;
@@ -226,6 +245,7 @@ private:
 	std::shared_ptr<moq::Route> route;
 	std::shared_ptr<moq::BroadcastProducer> broadcast;
 	std::map<obs_encoder_t *, Track> video_tracks;
+	std::set<obs_encoder_t *> video_seen;
 	std::map<obs_encoder_t *, Track> audio_tracks;
 	// The session's allocator once it connects. It survives reconnects: grants
 	// read empty while disconnected and resume on the next connection.
@@ -239,7 +259,22 @@ private:
 	};
 	std::vector<Drain> draining;
 
-	// Bytes handed to MoQ since the last Start. Written by the encoder thread,
+	// The groups cached since the link was lost, oldest first. moq-ffi evicts whole
+	// groups without reporting it (moq-dev/moq#14334), so this mirrors its cache limits
+	// to count the primary frames no subscriber can catch up on. Guarded by media_mutex.
+	struct Unsent {
+		int frames = 0;
+		uint64_t bytes = 0;
+		std::chrono::steady_clock::time_point written;
+	};
+	std::deque<Unsent> unsent;
+	uint64_t unsent_bytes = 0;
+	// NOTE: Caller must hold media_mutex.
+	void RecordUnsent(const encoder_packet *packet);
+	void ClearUnsent();
+
+	std::atomic<int> dropped_frames{0};
+	// Bytes handed to MoQ while live since the last Start. Written by the encoder thread,
 	// read by OBS's stats.
 	std::atomic<uint64_t> total_bytes_sent;
 };

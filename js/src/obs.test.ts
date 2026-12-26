@@ -605,6 +605,26 @@ test.each(["GetStreamStatus", "GetStats"])("stats recover after a failed %s requ
 	}
 });
 
+test("configure rejects insecure or conflicting bearer tokens before changing OBS", async () => {
+	obs();
+	const client = await connect();
+	const before = fake.log.length;
+	for (const url of [
+		"http://relay",
+		"WS://relay",
+		"tcp://relay",
+		"https://relay/?%6awt=old",
+		"https://relay/?jwt=",
+		"unix:///relay?path=%2F%3Fjwt%3Dold",
+	]) {
+		await expect(
+			client.configure({ destination: { kind: "moq", url, broadcast: "live", token: "token" } }),
+		).rejects.toThrow(url.includes("?") ? "Remove the jwt parameter" : "secure relay URL");
+	}
+	expect(fake.log.length).toBe(before);
+	client.close();
+});
+
 test("an empty URL credential conflicts with a separate token", async () => {
 	obs();
 	const client = await connect();

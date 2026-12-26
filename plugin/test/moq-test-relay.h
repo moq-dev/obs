@@ -136,12 +136,18 @@ public:
 	std::string Url(const char *scheme = "http") const { return std::string(scheme) + "://" + addr; }
 
 	// Close every accepted session, the way a relay restart would.
-	void DropSessions()
+	void DropSessions(const std::function<void()> &while_offline = {})
 	{
-		std::lock_guard<std::mutex> lock(mutex);
-		for (auto &session : sessions)
-			session->cancel(0);
-		sessions.clear();
+		std::lock_guard<std::mutex> pause(handshake);
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			for (auto &session : sessions)
+				session->cancel(0);
+			sessions.clear();
+		}
+		// Block the next handshake until the test has finished publishing offline.
+		if (while_offline)
+			while_offline();
 	}
 
 	// The session accepted `index`-th, or null before it was.
@@ -175,6 +181,7 @@ private:
 			if (!request || !*request)
 				return;
 			const auto implementation = (*request)->peer_implementation();
+			std::lock_guard<std::mutex> pause(handshake);
 			auto session = (*request)->accept(nullptr, nullptr).get();
 			if (!session)
 				continue;
@@ -232,6 +239,7 @@ private:
 	std::string addr;
 	std::string fingerprint;
 
+	std::mutex handshake;
 	std::mutex mutex;
 	std::vector<std::shared_ptr<moq::Session>> sessions;
 	std::vector<std::string> implementations;

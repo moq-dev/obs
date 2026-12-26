@@ -40,4 +40,3 @@ Public API: none (internal plugin C++ helpers and `MoQOutput` methods). Wire: pu
 ## Related
 
 - [Delete dead ingest sink wrappers, unimplemented required flag, and hand-rolled TestEncoder](/quest/m1/simplify/dead-code-and-test-encoder.md) - may already fold `moq-dial.h` into `moq-url.h`
-- [Report accurate OBS output health, bound origin cache, and enforce auth/timestamp invariants](/quest/m0/plugin-output-health-and-auth-parity.md) - adds cleartext/`?jwt=` validation in `moq-output.cpp` consolidated here
