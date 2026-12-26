@@ -34,6 +34,7 @@ process.on("exit", () => {
 });
 process.on("SIGINT", () => process.exit());
 process.on("SIGTERM", () => process.exit());
+process.on("SIGHUP", () => process.exit());
 
 const config = join(dir, "config.toml");
 const template = await Bun.file("dual-active.toml").text();
