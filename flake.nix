@@ -31,8 +31,25 @@
       quest,
       moq,
     }:
-    quest.lib.mkFlake {
+    {
+      overlays.default =
+        final: prev:
+        let
+          inherit (prev.stdenv) hostPlatform;
+        in
+        prev.lib.optionalAttrs (hostPlatform.isLinux || hostPlatform.isDarwin) {
+          moq-ingest = final.callPackage ./nix/moq-ingest.nix { };
+        }
+        // prev.lib.optionalAttrs hostPlatform.isLinux {
+          obs-moq = final.callPackage ./nix/obs-moq.nix {
+            inherit moq;
+            inherit (import ./nix/moq-deps.nix final) moq-ffi-prebuilt bindgen;
+          };
+        };
+    }
+    // quest.lib.mkFlake {
       inherit self nixpkgs;
+      overlays = [ self.overlays.default ];
       # Keep rust-toolchain.toml's components only.
       rust.extensions = [ ];
       perSystem =
@@ -59,46 +76,7 @@
             '';
           };
 
-          uniffi-bindgen-cpp = pkgs.rustPlatform.buildRustPackage rec {
-            pname = "uniffi-bindgen-cpp";
-            version = "0.11.0-kixelated.8+v0.32.2";
-
-            src = pkgs.fetchFromGitHub {
-              owner = "kixelated";
-              repo = "uniffi-bindgen-cpp";
-              rev = "v${version}";
-              hash = "sha256-ziqwP54PsSOmOzZXax6WZDtrnEtwzyMhTHD1g7aPraM=";
-            };
-
-            cargoHash = "sha256-jWMxmzxU815OhdDnoVfIdOkOC+HijX/gs6BOdDIDTyY=";
-            buildAndTestSubdir = "bindgen";
-            doCheck = false;
-          };
-
-          moqFfiVersion = "0.22.11";
-          moqFfiSpecs = {
-            x86_64-linux = {
-              target = "x86_64-unknown-linux-gnu";
-              sha256 = "f304d98d4f190570700287be9d1dfa364168d08fa7d71832d35c1c2db4f27e9d";
-            };
-            aarch64-linux = {
-              target = "aarch64-unknown-linux-gnu";
-              sha256 = "c6bd36497eb0587d27a8ce8c368e0c30427120bac38eaec29a39b6a16edb652b";
-            };
-            aarch64-darwin = {
-              target = "aarch64-apple-darwin";
-              sha256 = "ed8383f9f2e55bb7ceb4b11fd202dabf3e6e8e4888127da32c9fd896a4d34455";
-            };
-          };
-          moqFfiSpec = moqFfiSpecs.${system};
-          moqFfiArchive = pkgs.fetchurl {
-            url = "https://github.com/moq-dev/moq/releases/download/moq-ffi-v${moqFfiVersion}/moq-ffi-default-${moqFfiVersion}-${moqFfiSpec.target}.tar.gz";
-            inherit (moqFfiSpec) sha256;
-          };
-          moq-ffi-prebuilt = pkgs.runCommand "moq-ffi-default-${moqFfiVersion}-${moqFfiSpec.target}" { } ''
-            mkdir -p "$out"
-            tar -xzf "${moqFfiArchive}" -C "$out"
-          '';
+          inherit (import ./nix/moq-deps.nix pkgs) moqFfiSpec moq-ffi-prebuilt bindgen;
 
           demoTool =
             pname: version: bin: hashes:
@@ -125,16 +103,6 @@
           };
 
           obs-linked-version = pkgs.obs-studio.version;
-
-          # UniFFI only needs workspace metadata to locate crate configs. Keep
-          # the offline Cargo invocation private to the binding generator.
-          cargoMetadata = pkgs.writeShellScript "cargo-metadata" ''
-            exec ${pkgs.cargo}/bin/cargo "$@" --no-deps
-          '';
-          bindgen = pkgs.writeShellScriptBin "uniffi-bindgen-cpp" ''
-            export CARGO=${cargoMetadata}
-            exec ${uniffi-bindgen-cpp}/bin/uniffi-bindgen-cpp "$@"
-          '';
 
           # Render and install the C++ bindings once per pinned moq and moq-ffi inputs.
           moq-cpp-prefix = pkgs.stdenv.mkDerivation {
@@ -219,6 +187,13 @@
               pkgs.gersemi
               pkgs.nodejs
             ];
+          };
+
+          packages = {
+            inherit (pkgs) moq-ingest;
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit (pkgs) obs-moq;
           };
 
           devShells.plugin = pkgs.mkShell pluginShell;

@@ -76,6 +76,25 @@ Then confirm that media arrives, not only that the encoder connected:
 
 If something fails, see [Troubleshooting](../docs/troubleshooting.md#moq-ingest-problems).
 
+### Nix
+
+On Linux or macOS, run `moq-ingest` directly with your [configuration](config.example.toml).
+
+```bash
+nix run github:moq-dev/obs#moq-ingest -- --config ./config.toml
+```
+
+For a declarative NixOS install, add `inputs.obs.url = "github:moq-dev/obs";`
+to your flake and include this module in your NixOS `modules` list where
+`inputs` is in scope.
+
+```nix
+({ pkgs, ... }: {
+  nixpkgs.overlays = [ inputs.obs.overlays.default ];
+  environment.systemPackages = [ pkgs.moq-ingest ];
+})
+```
+
 ## Command Line
 
 Flags override the config file. [`config.example.toml`](config.example.toml) lists the config keys, and an unknown key is an error.
