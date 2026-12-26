@@ -9,7 +9,7 @@ export interface FakeOptions {
 	obsVersion?: string;
 	plugin?: boolean;
 	sourceToken?: boolean;
-	encoder?: string;
+	encoder?: string | null;
 	// How the socket fails before it opens: nothing listening, or the constructor refusing.
 	refuse?: "unreachable" | "throw";
 	// Open the socket but never send Hello, like a server that is not obs-websocket.
@@ -63,12 +63,16 @@ export class FakeObs {
 	frames = 0;
 	skipped = 0;
 	outputs = [{ outputName: "simple_stream", outputActive: false }];
+	inputs = new Map<string, { inputKind: string; settings: Json }>();
+	sceneItems = new Map<string, Map<string, { id: number; enabled: boolean }>>();
+	defaults: Record<string, string | null> = { ...DEFAULTS };
 	sockets: FakeSocket[] = [];
 	// obs-websocket's global persistent data, which outlives connections and profile switches.
 	persistent = new Map<string, unknown>();
 
 	constructor(options: FakeOptions = {}) {
 		this.options = options;
+		if (options.encoder !== undefined) this.defaults["SimpleOutput.StreamEncoder"] = options.encoder;
 	}
 
 	install(): Disposable {
@@ -95,7 +99,17 @@ export class FakeObs {
 	}
 
 	param(category: string, name: string): string | null {
-		return this.profiles.get(this.current)?.get(`${category}.${name}`) ?? DEFAULTS[`${category}.${name}`] ?? null;
+		const key = `${category}.${name}`;
+		return this.profiles.get(this.current)?.get(key) ?? this.defaults[key] ?? null;
+	}
+
+	#addItem(sceneName: string, inputName: string, enabled: boolean) {
+		const scene = this.sceneItems.get(sceneName) ?? new Map();
+		if (scene.has(inputName)) throw [601, "exists"];
+		const sceneItemId = scene.size + 1;
+		scene.set(inputName, { id: sceneItemId, enabled });
+		this.sceneItems.set(sceneName, scene);
+		return { sceneItemId };
 	}
 
 	/** Pushes an event to every identified socket. */
@@ -158,14 +172,26 @@ export class FakeObs {
 				queueMicrotask(() => this.activate(name));
 				return undefined;
 			}
+			case "RemoveProfile": {
+				const name = String(data.profileName);
+				if (name === this.current) throw [500, "active profile"];
+				if (!this.profiles.delete(name)) throw [600, "not found"];
+				this.videos.delete(name);
+				return undefined;
+			}
 			case "SetCurrentProfile": {
 				const name = String(data.profileName);
 				if (!this.profiles.has(name)) throw [600, "not found"];
 				if (name !== this.current) this.activate(name);
 				return undefined;
 			}
-			case "GetProfileParameter":
-				return { parameterValue: this.param(String(data.parameterCategory), String(data.parameterName)) };
+			case "GetProfileParameter": {
+				const key = `${data.parameterCategory}.${data.parameterName}`;
+				return {
+					parameterValue: this.profiles.get(this.current)?.get(key) ?? null,
+					defaultParameterValue: this.defaults[key] ?? null,
+				};
+			}
 			case "SetProfileParameter": {
 				const params = this.profiles.get(this.current);
 				const key = `${data.parameterCategory}.${data.parameterName}`;
@@ -225,8 +251,44 @@ export class FakeObs {
 			case "GetCurrentPreviewScene":
 				if (!this.studioMode) throw [506, "Studio mode is not active."];
 				return { currentPreviewSceneName: "Preview", sceneName: "Preview" };
-			case "CreateInput":
-				return { inputUuid: "uuid", sceneItemId: 1 };
+			case "CreateInput": {
+				const inputName = String(data.inputName);
+				if (this.inputs.has(inputName)) throw [601, "exists"];
+				this.inputs.set(inputName, {
+					inputKind: String(data.inputKind),
+					settings: (data.inputSettings as Json) ?? {},
+				});
+				return this.#addItem(String(data.sceneName), inputName, data.sceneItemEnabled !== false);
+			}
+			case "GetInputSettings": {
+				const input = this.inputs.get(String(data.inputName));
+				if (!input) throw [600, "not found"];
+				return { inputKind: input.inputKind, inputSettings: input.settings };
+			}
+			case "SetInputSettings": {
+				const input = this.inputs.get(String(data.inputName));
+				if (!input) throw [600, "not found"];
+				const settings = data.inputSettings as Json;
+				input.settings = data.overlay === false ? settings : { ...input.settings, ...settings };
+				return undefined;
+			}
+			case "GetSceneItemId": {
+				const item = this.sceneItems.get(String(data.sceneName))?.get(String(data.sourceName));
+				if (!item) throw [600, "not found"];
+				return { sceneItemId: item.id };
+			}
+			case "CreateSceneItem": {
+				const sourceName = String(data.sourceName);
+				if (!this.inputs.has(sourceName)) throw [600, "not found"];
+				return this.#addItem(String(data.sceneName), sourceName, data.sceneItemEnabled !== false);
+			}
+			case "SetSceneItemEnabled": {
+				const scene = this.sceneItems.get(String(data.sceneName));
+				const item = scene?.values().find((item) => item.id === data.sceneItemId);
+				if (!item) throw [600, "not found"];
+				item.enabled = Boolean(data.sceneItemEnabled);
+				return undefined;
+			}
 			default:
 				throw [204, `unknown request ${type}`];
 		}

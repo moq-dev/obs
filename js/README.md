@@ -46,10 +46,18 @@ obs.close();
 Safari cannot reach OBS from an HTTPS page: it blocks `ws://` to loopback as mixed content.
 
 `configure` refuses while any OBS output runs, and keeps the user's other profiles as they were.
+New profiles inherit the active profile's video, audio format, and Simple stream encoder. With only one profile,
+OBS reloads it through a temporary profile. A non-empty MoQ broadcast path must have a name
+between each pair of slashes and cannot start or end with a slash.
+
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
 and `addSource` need the [MoQ plugin](https://github.com/moq-dev/obs). `addSource` passes `token` through the
 source's bearer-token setting, so it stays out of the visible source URL. Without a `name` or
 `broadcast`, the source is named after the relay host alone, never its path or query, so pass
 `name` when several sources share a relay: OBS rejects a second source with the same name.
+
+Pass `upsert: true` to replace a same-named MoQ source's settings across all scenes, including
+any scene already live. Other input types are left alone and cause an error. A new scene item
+starts hidden. An existing item keeps its visibility unless you pass `enabled`.
 `scene: "preview"` fails unless Studio Mode is on.
 Whoever holds the password controls that OBS, so keep it only as long as the page needs it.

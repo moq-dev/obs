@@ -177,8 +177,28 @@ test("a new profile starts from the current profile's video", async () => {
 	client.close();
 });
 
-test("a retry keeps the copied video when creation dropped before setting it", async () => {
+test("inherits the source profile's hardware encoder into a new profile", async () => {
+	obs();
+	fake.profiles.get("Untitled")?.set("SimpleOutput.StreamEncoder", "nvenc");
+	const client = await connect();
+	expect((await client.configure(MOQ)).encoder).toBe("nvenc");
+	expect(fake.profiles.get("MoQ")?.get("SimpleOutput.StreamEncoder")).toBe("nvenc");
+	client.close();
+});
+
+test.each(["x264", "", null, "qsv"])("reports the effective Simple encoder for default %s", async (encoder) => {
+	obs({ encoder });
+	const client = await connect();
+	const configured = await client.configure({ ...MOQ, profile: "Untitled" });
+	expect(configured).toEqual({ profile: "Untitled", encoder: encoder || "x264", ignored: [] });
+	client.close();
+});
+
+test("a retry keeps the copied video and encoder after a dropped creation", async () => {
 	obs({ quitAfter: (type) => type === "CreateProfile" });
+	fake.profiles.get("Untitled")?.set("SimpleOutput.StreamEncoder", "apple_h264");
+	fake.profiles.get("Untitled")?.set("Audio.SampleRate", "44100");
+	fake.profiles.get("Untitled")?.set("Audio.ChannelSetup", "Mono");
 	const before = { ...fake.video };
 	const first = await connect();
 	await expect(first.configure(MOQ)).rejects.toThrow();
@@ -189,6 +209,9 @@ test("a retry keeps the copied video when creation dropped before setting it", a
 	await client.configure(MOQ);
 	expect(fake.current).toBe("MoQ");
 	expect(fake.video).toEqual(before);
+	expect(fake.param("SimpleOutput", "StreamEncoder")).toBe("apple_h264");
+	expect(fake.param("Audio", "SampleRate")).toBe("44100");
+	expect(fake.param("Audio", "ChannelSetup")).toBe("Mono");
 	expect(fake.persistent.get("moq.inherited")).toEqual({});
 	client.close();
 });
@@ -299,18 +322,44 @@ test("a video change with layers reloads the profile so the layers follow it", a
 	client.close();
 });
 
-test("refuses to reload without another profile to go through", async () => {
+test("reloads a single profile through a scratch profile", async () => {
 	obs();
-	fake.profiles = new Map([["MoQ", new Map()]]);
-	fake.current = "MoQ";
+	fake.profiles.get("Untitled")?.set("Audio.SampleRate", "44100");
+	fake.profiles.get("Untitled")?.set("Audio.ChannelSetup", "Mono");
+	const handle = fake.handle.bind(fake);
+	fake.handle = (type, data) => {
+		if (
+			type === "SetCurrentProfile" &&
+			(fake.param("Audio", "SampleRate") !== "44100" || fake.param("Audio", "ChannelSetup") !== "Mono")
+		) {
+			throw [500, "OBS would ask for an audio restart"];
+		}
+		return handle(type, data);
+	};
 	const client = await connect();
-	fake.log = [];
-	await expect(client.configure(MOQ)).rejects.toThrow(
-		'applying Stream1.WHIPSimulcastTotalLayers needs another profile to reload "MoQ" through',
-	);
-	// Nothing is written that a later configure could mistake for applied.
-	const writes = fake.log.filter((entry) => entry.type.startsWith("Set"));
-	expect(writes).toEqual([]);
+	await client.configure({ ...MOQ, profile: "Untitled", video: { fps: 60 } });
+	expect([...fake.profiles.keys()]).toEqual(["Untitled"]);
+	expect(fake.current).toBe("Untitled");
+	expect(fake.layersFresh).toBe(true);
+	expect(fake.param("MoQ", "PendingReload")).toBeNull();
+	client.close();
+});
+
+test.each([true, false])("cleans up a failed reload only if OBS switched back (%s)", async (switched) => {
+	obs();
+	const client = await connect();
+	const handle = fake.handle.bind(fake);
+	fake.handle = (type, data) => {
+		if (type === "SetCurrentProfile") {
+			if (switched) handle(type, data);
+			throw [500, "switch failed"];
+		}
+		return handle(type, data);
+	};
+	await expect(client.configure({ ...MOQ, profile: "Untitled" })).rejects.toThrow("switch failed");
+	expect(fake.profiles.get("Untitled")?.get("MoQ.PendingReload")).toBe("true");
+	expect(fake.profiles.size).toBe(switched ? 1 : 2);
+	expect(fake.log.some((entry) => entry.type === "RemoveProfile")).toBe(switched);
 	client.close();
 });
 
@@ -352,28 +401,52 @@ test("names the low-latency settings an encoder keeps", async () => {
 
 test("refuses while an output runs", async () => {
 	obs();
-	fake.outputs.push({ outputName: "virtualcam_output", outputActive: true });
+	for (const outputName of ["virtualcam_output", "replay_buffer", "simple_stream", "adv_file_output", "custom"]) {
+		fake.outputs.push({ outputName, outputActive: true });
+	}
 	const client = await connect();
-	await expect(client.configure(MOQ)).rejects.toThrow("stop OBS's running outputs first: virtualcam_output");
+	await expect(client.configure(MOQ)).rejects.toThrow(
+		"Virtual Camera (virtualcam_output), Replay Buffer (replay_buffer), Stream (simple_stream), Recording (adv_file_output), custom",
+	);
 	expect(fake.log.map((entry) => entry.type)).not.toContain("CreateProfile");
 	client.close();
 });
 
-test("refuses MoQ without the plugin, naming the OBS it needs", async () => {
-	obs({ plugin: false, obsVersion: "31.1.0" });
-	const client = await connect();
-	expect(client.plugin).toBe(false);
-	await expect(client.configure(MOQ)).rejects.toThrow("it needs OBS 32.2.2 or newer, and this is OBS 31.1.0");
-	await expect(client.addSource({ url: "https://relay.example", broadcast: "bbb.hang" })).rejects.toThrow(
-		"not loaded",
-	);
-	client.close();
+test("a missing plugin only requires an upgrade below its major.minor loader floor", async () => {
+	const spec = await Bun.file(new URL("../../plugin/buildspec.json", import.meta.url)).json();
+	const [major, minor] = spec.dependencies["obs-studio"].version.split(".").map(Number);
+	const floor = `${major}.${minor}`;
+	const older = [`${major - 1}.1.0`];
+	if (minor > 0) older.push(`${major}.${minor - 1}.0`);
+	for (const obsVersion of [...older, `${floor}.0`, `${major}.${minor + 1}.0`, `${major + 1}.0.0`]) {
+		restore?.[Symbol.dispose]();
+		obs({ plugin: false, obsVersion });
+		const client = await connect();
+		expect(client.plugin).toBe(false);
+		const expected = older.includes(obsVersion)
+			? `it needs OBS ${floor} or newer, and this is OBS ${obsVersion}`
+			: "install it";
+		await expect(client.configure(MOQ)).rejects.toThrow(expected);
+		await expect(client.addSource({ url: "https://relay.example" })).rejects.toThrow(expected);
+		client.close();
+	}
+});
 
-	restore[Symbol.dispose]();
-	obs({ plugin: false, obsVersion: "32.3.0" });
-	const current = await connect();
-	await expect(current.configure(MOQ)).rejects.toThrow("install it");
-	current.close();
+test("only non-empty MoQ broadcast paths with empty segments are rejected before touching OBS", async () => {
+	obs();
+	const client = await connect();
+	fake.log = [];
+	const configure = (broadcast: string) =>
+		client.configure({ destination: { kind: "moq", url: "https://relay.example", broadcast } });
+	for (const path of ["/leading", "trailing/", "double//slash"]) {
+		await expect(configure(path)).rejects.toThrow("empty path segments");
+	}
+	expect(fake.log).toEqual([]);
+	for (const path of ["", "nested/path"]) {
+		await configure(path);
+		expect(fake.service.settings.key).toBe(path);
+	}
+	client.close();
 });
 
 test("rejects invalid settings before touching OBS", async () => {
@@ -589,6 +662,47 @@ test("stages a MoQ Source off-air in the program scene", async () => {
 	client.close();
 });
 
+test("duplicates require opt-in and a MoQ upsert replaces settings while preserving visibility by default", async () => {
+	obs();
+	const client = await connect();
+	const source = { url: "https://relay.example", name: "Guest" };
+	await client.addSource({ ...source, broadcast: "old", token: "secret", enabled: true });
+	await expect(client.addSource(source)).rejects.toThrow("code 601");
+	expect(fake.inputs.get("Guest")?.settings.bearer_token).toBe("secret");
+	await client.addSource({ ...source, broadcast: "new", upsert: true });
+	expect(fake.inputs.get("Guest")?.settings).toEqual({ url: source.url, broadcast: "new" });
+	expect(fake.sceneItems.get("Scene")?.get("Guest")?.enabled).toBe(true);
+	await client.addSource({ ...source, upsert: true, enabled: false });
+	expect(fake.sceneItems.get("Scene")?.get("Guest")?.enabled).toBe(false);
+	client.close();
+});
+
+test("upsert attaches the shared source to the resolved scene with its own visibility", async () => {
+	obs();
+	const client = await connect();
+	const source = { url: "https://relay.example", broadcast: "guest", upsert: true };
+	await client.addSource({ ...source, enabled: true });
+	fake.studioMode = true;
+	await client.addSource(source);
+	expect(fake.sceneItems.get("Preview")?.get("MoQ guest")?.enabled).toBe(false);
+	expect(fake.sceneItems.get("Scene")?.get("MoQ guest")?.enabled).toBe(true);
+	expect(fake.inputs.size).toBe(1);
+	client.close();
+});
+
+test("upsert refuses to overwrite a non-MoQ input", async () => {
+	obs();
+	const camera = { inputKind: "v4l2_input", settings: { device: "cam" } };
+	fake.inputs.set("Camera", camera);
+	const client = await connect();
+	await expect(client.addSource({ url: "https://relay.example", name: "Camera", upsert: true })).rejects.toThrow(
+		"non-MoQ",
+	);
+	expect(camera.settings).toEqual({ device: "cam" });
+	expect(fake.log.some((entry) => entry.type === "SetInputSettings")).toBe(false);
+	client.close();
+});
+
 test("resolves the target scene from Studio Mode", async () => {
 	const url = "https://relay.example";
 	obs();
@@ -597,7 +711,7 @@ test("resolves the target scene from Studio Mode", async () => {
 		fake.studioMode = studioMode;
 		for (const scene of [undefined, "program", "preview", "Other"]) {
 			fake.log = [];
-			const added = client.addSource({ url, broadcast: "b", scene });
+			const added = client.addSource({ url, broadcast: "b", scene, name: `Scene test ${studioMode}-${scene}` });
 			if (scene === "preview" && !studioMode) {
 				await expect(added).rejects.toThrow("Turn on Studio Mode");
 				expect(created()).toEqual([]);

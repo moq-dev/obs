@@ -30,13 +30,13 @@ Steps:
      - Capturing `RUST_LOG` diagnostics on Linux, macOS, and Windows (noting that `moq-ffi` Rust `tracing` output goes to `stderr` rather than OBS's **Help → Log Files** until [moq-dev/moq#14074](https://github.com/moq-dev/moq/issues/14074) lands).
      - Shared recording encoder error ("already running without a bitrate cap" → separate Recording Encoder from Stream Encoder).
      - `MoQ Source` black video / silent audio (initial connect failure / Reconnect button, unsupported codec, OBS audio disabled, B-frames/keyframe wait).
-     - `@moq/obs` browser connection errors (OBS **Tools → WebSocket Server Settings**, Chrome `loopback-network` permission prompt, Safari `ws://` mixed-content block, profile-reload requiring a second OBS profile).
+    - `@moq/obs` browser connection errors (OBS **Tools → WebSocket Server Settings**, Chrome `loopback-network` permission prompt, Safari `ws://` mixed-content block).
      - `moq-ingest` ingest/failover failures (`no matching route` vs webhook rejection vs `max_streams`, failover timing under QUIC/WebSocket idle timeout — explaining that `failover_after_ms` begins only after QUIC's 10 s / WebSocket's 30 s idle timeout detects a blackhole — and break-glass verification).
 
 4. **Agent-first reference (`llms.txt`, `ingest/README.md`, `js/README.md`, `AGENTS.md`).**
    - Add root `llms.txt` indexing: component map, quickstart commands, exact `obs-websocket` plugin contract (`streamServiceType: "moq_service"`, `inputKind: "moq_source"`, settings keys `server`/`key`/`bearer_token`/`url`/`broadcast`), `@moq/obs` methods/errors, `moq-ingest` CLI flags / `MOQ_INGEST_*` env vars / Admin HTTP routes, and links to `docs/troubleshooting.md` and `plugin/MIGRATE.md`.
    - In `ingest/README.md`, document exact JSON schemas for `GET /v1/streams` (`StreamView`/`TargetView`), `PUT /v1/streams/{id}/targets` (`{"targets": [...]}`), `TargetState` enum values, `--check-config` (once [Harden moq-ingest against duplicate stream_id spin, ungraceful shutdown, backpressure corruption, and auth retry storms](/quest/m0/ingest-stream-resilience.md) lands), and all Prometheus metric names from `ingest/src/metrics.rs`.
-   - In `js/README.md`, add OBS **Tools → WebSocket Server Settings** setup instructions (enabling the server and copying the password from **Show Connect Info**) and note `configure()`'s second-profile requirement only if [Fix @moq/obs first-run encoder inheritance, single-profile reload, and setup errors](/quest/m0/js-first-run-ergonomics.md) has not yet landed.
+   - In `js/README.md`, add OBS **Tools → WebSocket Server Settings** setup instructions (enabling the server and copying the password from **Show Connect Info**).
 
 5. **Validation.**
    - Cross-check every documented CLI flag, env var, JSON field, `obs-websocket` key, error string, and Prometheus metric name against source files.
@@ -50,5 +50,4 @@ Public API: none (docs only). Wire: none.
 - [Ship a prebuilt Linux obs-moq bundle](/quest/m1/obs-moq-video/linux-bundle.md) - adds the Linux tarball referenced by Linux install instructions
 - [Document AWS day-1/day-2 operations in ingest/README.md](/quest/m0/aws-ops-docs.md) - owns the AWS CloudFormation ops section of `ingest/README.md`
 - [Harden moq-ingest against duplicate stream_id spin, ungraceful shutdown, backpressure corruption, and auth retry storms](/quest/m0/ingest-stream-resilience.md) - adds `TargetState::Failed`, `moq_ingest_webhook_errors_total`, and `--check-config`
-- [Fix @moq/obs first-run encoder inheritance, single-profile reload, and setup errors](/quest/m0/js-first-run-ergonomics.md) - removes the single-profile reload limitation and matches `libobs`'s `major.minor` loader floor against `PLUGIN_OBS`
 - [Export declarative obs-moq and moq-ingest Nix flake packages](/quest/m1/nix-flake-packages.md) - adds declarative Nix/NixOS install paths

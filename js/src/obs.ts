@@ -22,7 +22,9 @@ const SWITCH_TIMEOUT = Duration.secs(10);
 // A profile parameter `configure` sets while a reload is owed, so a retry finishes it.
 const PENDING = ["MoQ", "PendingReload"] as const;
 
-// The obs-websocket slot holding, per profile `configure` is creating, the video it copies from
+const ENCODER = ["SimpleOutput", "StreamEncoder"] as const;
+
+// The obs-websocket slot holding, per profile `configure` is creating, the video and encoder it copies from
 // the profile it came from. It is global since OBS switches to a new profile as it creates it.
 const INHERITED = { realm: "OBS_WEBSOCKET_DATA_REALM_GLOBAL", slotName: "moq.inherited" } as const;
 
@@ -146,15 +148,22 @@ export interface Source {
 	 * Defaults to the preview scene while Studio Mode is on, else the scene on program.
 	 */
 	scene?: string;
-	/** Whether the source is visible once added. Defaults to `false`, staged off-air for the user to reveal. */
+	/** New scene items default to hidden. Existing items keep their visibility if omitted. */
 	enabled?: boolean;
+	/** Replace a same-named MoQ source's settings across all scenes and add it to this scene if missing. */
+	upsert?: boolean;
 }
 
 const VersionResponse = z.object({ obsVersion: z.string(), obsWebSocketVersion: z.string() });
+const InputSettings = z.object({ inputKind: z.string() });
+const SceneItem = z.object({ sceneItemId: z.number() });
 const SourceDefaults = z.object({ defaultInputSettings: z.object({ bearer_token: z.optional(z.string()) }) });
 const InputKinds = z.object({ inputKinds: z.array(z.string()) });
 const Profiles = z.object({ currentProfileName: z.string(), profiles: z.array(z.string()) });
-const Parameter = z.object({ parameterValue: z.nullable(z.string()) });
+const Parameter = z.object({
+	parameterValue: z.nullable(z.string()),
+	defaultParameterValue: z.optional(z.nullable(z.string())),
+});
 const VideoSettings = z.object({
 	baseWidth: z.number(),
 	baseHeight: z.number(),
@@ -163,7 +172,10 @@ const VideoSettings = z.object({
 	fpsNumerator: z.number(),
 	fpsDenominator: z.number(),
 });
-const Inherited = z.object({ slotValue: z.nullable(z.record(z.string(), VideoSettings)) });
+const AudioSettings = z.object({ sampleRate: z.nullable(z.string()), channelSetup: z.nullable(z.string()) });
+// Entries saved by older clients contain only the video settings.
+const InheritedValue = z.extend(VideoSettings, { encoder: z.optional(z.string()), audio: z.optional(AudioSettings) });
+const Inherited = z.object({ slotValue: z.nullable(z.record(z.string(), InheritedValue)) });
 const Outputs = z.object({ outputs: z.array(z.object({ outputName: z.string(), outputActive: z.boolean() })) });
 const StreamStatus = z.object({
 	outputActive: z.boolean(),
@@ -293,7 +305,12 @@ export class Obs {
 		if (!Number.isInteger(renditions) || renditions < 1 || renditions > MAX_RENDITIONS) {
 			throw new RangeError(`invalid rendition count: ${renditions}, must be 1 to ${MAX_RENDITIONS}`);
 		}
-		if (destination.kind === "moq") this.#requirePlugin();
+		if (destination.kind === "moq") {
+			if (destination.broadcast !== "" && destination.broadcast.split("/").includes("")) {
+				throw new RangeError("invalid MoQ broadcast path: empty path segments are not allowed");
+			}
+			this.#requirePlugin();
+		}
 		const fps = config.video?.fps;
 		if (fps !== undefined && (!Number.isInteger(fps) || fps < 1)) throw new RangeError(`invalid fps: ${fps}`);
 		const videoKbps = kbps(config.video?.bitrate, MIN_VIDEO_BPS);
@@ -309,32 +326,38 @@ export class Obs {
 			(o) => o.outputActive,
 		);
 		if (active.length > 0) {
-			throw new Error(`stop OBS's running outputs first: ${active.map((o) => o.outputName).join(", ")}`);
+			throw new Error(
+				`stop OBS's running outputs first: ${active.map((o) => outputName(o.outputName)).join(", ")}`,
+			);
 		}
 
 		const profile = config.profile ?? PROFILE;
 		const before = Profiles.parse(await this.#session.request("GetProfileList"));
 		const created = !before.profiles.includes(profile);
 		// A new profile's canvas is the monitor's, but the scene collection was laid out on this one.
-		// A creation the connection dropped before its video was set left the copy in INHERITED.
+		// A creation the connection dropped before its settings were applied left the copy in INHERITED.
 		const pending = Inherited.parse(await this.#session.request("GetPersistentData", INHERITED)).slotValue ?? {};
 		let inherited = pending[profile];
 		if (created) {
-			inherited = VideoSettings.parse(await this.#session.request("GetVideoSettings"));
-			const sides = [inherited.baseWidth, inherited.baseHeight];
-			if (!size) sides.push(inherited.outputWidth, inherited.outputHeight);
+			const video = VideoSettings.parse(await this.#session.request("GetVideoSettings"));
+			const sides = [video.baseWidth, video.baseHeight];
+			if (!size) sides.push(video.outputWidth, video.outputHeight);
 			if (!sides.every(fits)) {
 				throw new Error(
 					`OBS's video is larger than obs-websocket can copy into a new profile (${MAX_SIDE} per side); create "${profile}" in OBS's Profile menu`,
 				);
 			}
-		}
-		if (created) {
+			inherited = {
+				...video,
+				encoder: (await this.#parameter(...ENCODER)) || "x264",
+				audio: await this.#audio(),
+			};
 			await this.#setInherited({ ...pending, [profile]: inherited });
 			await this.#activate(profile, () => this.#session.request("CreateProfile", { profileName: profile }));
 		} else if (before.currentProfileName !== profile) {
-			await this.#activate(profile, () => this.#session.request("SetCurrentProfile", { profileName: profile }));
+			await this.#switch(profile);
 		}
+		if (inherited?.audio) await this.#setAudio(inherited.audio);
 
 		// SetVideoSettings resets OBS's video, which leaves the simulcast layers on the old video
 		// until the outputs are rebuilt: OBS 32.2.2 then sends no frames and crashes on stop.
@@ -369,23 +392,16 @@ export class Obs {
 			// Enhanced Broadcasting would replace an RTMP destination's encoders with its own.
 			["Stream1", "EnableMultitrackVideo", "false"],
 		];
-		const stale = [];
+		let stale = changed && renditions > 1;
+		if (inherited?.encoder && inherited.encoder !== ((await this.#parameter(...ENCODER)) || "x264")) {
+			reload.push([...ENCODER, inherited.encoder]);
+			stale = true;
+		}
 		for (const [category, name, value] of reload) {
-			if ((await this.#parameter(category, name)) !== value) stale.push(`${category}.${name}`);
+			stale ||= (await this.#parameter(category, name)) !== value;
 		}
-		if (changed && renditions > 1) stale.push("Video");
 		// Set until a reload finishes, so a retry after a dropped connection still reloads.
-		if ((await this.#parameter(...PENDING)) !== null) stale.push("an interrupted reload");
-
-		const other =
-			before.currentProfileName !== profile
-				? before.currentProfileName
-				: before.profiles.find((p) => p !== profile);
-		if (stale.length > 0 && other === undefined) {
-			throw new Error(
-				`applying ${stale.join(", ")} needs another profile to reload "${profile}" through: add one in OBS's Profile menu`,
-			);
-		}
+		stale ||= (await this.#parameter(...PENDING)) !== null;
 
 		// OBS reads these on every StartStream. Over RTMP the x264 options are the only tuning; the
 		// MoQ service tunes on its own, but x264 reads these after it, so a keyint left from an
@@ -401,7 +417,7 @@ export class Obs {
 		if (videoKbps !== undefined) live.push(["SimpleOutput", "VBitrate", String(videoKbps)]);
 		if (audioKbps !== undefined) live.push(["SimpleOutput", "ABitrate", String(audioKbps)]);
 
-		if (stale.length > 0) await this.#setParameter(...PENDING, "true");
+		if (stale) await this.#setParameter(...PENDING, "true");
 
 		if (destination.kind === "moq") {
 			await this.#session.request("SetStreamServiceSettings", {
@@ -420,19 +436,22 @@ export class Obs {
 			});
 		}
 		if (changed) await this.#session.request("SetVideoSettings", change);
+		for (const [category, name, value] of [...reload, ...live]) await this.#setParameter(category, name, value);
 		if (inherited) {
 			const { [profile]: _, ...rest } = pending;
 			await this.#setInherited(rest);
 		}
-		for (const [category, name, value] of [...reload, ...live]) await this.#setParameter(category, name, value);
 
-		if (stale.length > 0 && other !== undefined) {
-			await this.#activate(other, () => this.#session.request("SetCurrentProfile", { profileName: other }));
-			await this.#activate(profile, () => this.#session.request("SetCurrentProfile", { profileName: profile }));
+		if (stale) {
+			const other =
+				before.currentProfileName !== profile
+					? before.currentProfileName
+					: before.profiles.find((p) => p !== profile);
+			await this.#reload(profile, other);
 			await this.#setParameter(...PENDING, null);
 		}
 
-		const encoder = (await this.#parameter("SimpleOutput", "StreamEncoder")) ?? "";
+		const encoder = (await this.#parameter(...ENCODER)) || "x264";
 		return { profile, encoder, ignored: ignored(destination.kind, encoder) };
 	}
 
@@ -446,7 +465,7 @@ export class Obs {
 		await this.#transition("StopStream", "STOPPED");
 	}
 
-	/** Adds a MoQ Source playing `source.broadcast` to a scene, hidden unless `source.enabled`. */
+	/** Adds a MoQ Source playing `source.broadcast` to a scene. New items default to hidden. */
 	async addSource(source: Source): Promise<void> {
 		this.#requirePlugin();
 		if (source.token) {
@@ -465,16 +484,46 @@ export class Obs {
 				throw new Error("Update the MoQ Source plugin to use a bearer token");
 		}
 		const broadcast = source.broadcast ?? "";
-		await this.#session.request("CreateInput", {
-			sceneName: await this.#scene(source.scene),
-			// The host alone: a relay URL's path or query may carry a token, and names show in screenshots.
-			// Parsed only when needed, so a URL this cannot parse still reaches the plugin, which judges it.
-			inputName:
-				source.name ?? (broadcast ? `MoQ ${broadcast}` : `MoQ ${URL.parse(source.url)?.host ?? ""}`.trimEnd()),
-			inputKind: "moq_source",
-			inputSettings: { url: String(source.url), broadcast, bearer_token: source.token },
-			sceneItemEnabled: source.enabled ?? false,
-		});
+		const sceneName = await this.#scene(source.scene);
+		// The host alone: a relay URL's path or query may carry a token, and names show in screenshots.
+		// Parsed only when needed, so a URL this cannot parse still reaches the plugin, which judges it.
+		const inputName =
+			source.name ?? (broadcast ? `MoQ ${broadcast}` : `MoQ ${URL.parse(source.url)?.host ?? ""}`.trimEnd());
+		const inputSettings = { url: String(source.url), broadcast, bearer_token: source.token };
+		try {
+			await this.#session.request("CreateInput", {
+				sceneName,
+				inputName,
+				inputKind: "moq_source",
+				inputSettings,
+				sceneItemEnabled: source.enabled ?? false,
+			});
+			return;
+		} catch (error) {
+			if (!(source.upsert && error instanceof RequestError && error.code === 601)) throw error;
+		}
+
+		// Names and settings are shared across scenes. Visibility belongs to the scene item.
+		const { inputKind } = InputSettings.parse(await this.#session.request("GetInputSettings", { inputName }));
+		if (inputKind !== "moq_source") throw new Error(`refusing to overwrite non-MoQ source "${inputName}"`);
+		await this.#session.request("SetInputSettings", { inputName, inputSettings, overlay: false });
+
+		const item = { sceneName, sourceName: inputName };
+		let sceneItemId: number;
+		try {
+			sceneItemId = SceneItem.parse(await this.#session.request("GetSceneItemId", item)).sceneItemId;
+		} catch (error) {
+			if (!(error instanceof RequestError && error.code === 600)) throw error;
+			await this.#session.request("CreateSceneItem", { ...item, sceneItemEnabled: source.enabled ?? false });
+			return;
+		}
+		if (source.enabled !== undefined) {
+			await this.#session.request("SetSceneItemEnabled", {
+				sceneName,
+				sceneItemId,
+				sceneItemEnabled: source.enabled,
+			});
+		}
 	}
 
 	async #scene(scene: string | undefined): Promise<string> {
@@ -507,10 +556,13 @@ export class Obs {
 
 	#requirePlugin() {
 		if (this.plugin) return;
-		const older = compareVersions(this.version.obs, PLUGIN_OBS) < 0;
+		// libobs masks off the patch version when checking module compatibility.
+		const [major, minor] = majorMinor(PLUGIN_OBS);
+		const [installedMajor, installedMinor] = majorMinor(this.version.obs);
+		const older = installedMajor < major || (installedMajor === major && installedMinor < minor);
 		throw new Error(
 			older
-				? `the MoQ plugin is not loaded: it needs OBS ${PLUGIN_OBS} or newer, and this is OBS ${this.version.obs}`
+				? `the MoQ plugin is not loaded: it needs OBS ${major}.${minor} or newer, and this is OBS ${this.version.obs}`
 				: "the MoQ plugin is not loaded: install it from https://github.com/moq-dev/obs/releases",
 		);
 	}
@@ -519,13 +571,69 @@ export class Obs {
 		await this.#session.request("SetProfileParameter", { parameterCategory, parameterName, parameterValue });
 	}
 
-	async #setInherited(slotValue: Record<string, z.infer<typeof VideoSettings>>) {
+	async #setInherited(slotValue: Record<string, z.infer<typeof InheritedValue>>) {
 		await this.#session.request("SetPersistentData", { ...INHERITED, slotValue });
 	}
 
 	async #parameter(parameterCategory: string, parameterName: string): Promise<string | null> {
 		const response = await this.#session.request("GetProfileParameter", { parameterCategory, parameterName });
-		return Parameter.parse(response).parameterValue;
+		const parameter = Parameter.parse(response);
+		return parameter.parameterValue ?? parameter.defaultParameterValue ?? null;
+	}
+
+	// OBS prompts for a restart when switching between profiles with different audio formats.
+	async #audio() {
+		return {
+			sampleRate: await this.#parameter("Audio", "SampleRate"),
+			channelSetup: await this.#parameter("Audio", "ChannelSetup"),
+		};
+	}
+
+	async #setAudio({ sampleRate, channelSetup }: z.infer<typeof AudioSettings>) {
+		if (sampleRate !== null) await this.#setParameter("Audio", "SampleRate", sampleRate);
+		if (channelSetup !== null) await this.#setParameter("Audio", "ChannelSetup", channelSetup);
+	}
+
+	#switch(profileName: string) {
+		return this.#activate(profileName, () => this.#session.request("SetCurrentProfile", { profileName }));
+	}
+
+	async #reload(profile: string, other?: string) {
+		if (other !== undefined) {
+			await this.#switch(other);
+			await this.#switch(profile);
+			return;
+		}
+
+		const audio = await this.#audio();
+		const scratch = `__moq_reload_${crypto.randomUUID()}`;
+		let created = false;
+		try {
+			await this.#activate(scratch, async () => {
+				await this.#session.request("CreateProfile", { profileName: scratch });
+				created = true;
+			});
+		} finally {
+			// Creation can succeed even if we missed its event. Only clean up our own profile.
+			if (created) await this.#restore(profile, scratch, audio);
+		}
+	}
+
+	async #restore(profile: string, scratch: string, audio: z.infer<typeof AudioSettings>) {
+		try {
+			const { currentProfileName } = Profiles.parse(await this.#session.request("GetProfileList"));
+			if (currentProfileName === scratch) {
+				await this.#setAudio(audio);
+				await this.#switch(profile);
+			} else if (currentProfileName !== profile) {
+				throw new Error("OBS changed profiles during reload");
+			}
+		} finally {
+			const { currentProfileName, profiles } = Profiles.parse(await this.#session.request("GetProfileList"));
+			if (currentProfileName !== scratch && profiles.includes(scratch)) {
+				await this.#session.request("RemoveProfile", { profileName: scratch });
+			}
+		}
 	}
 
 	// Runs `request` and waits for OBS to finish switching to `profile`, which it does after replying.
@@ -661,15 +769,22 @@ function kbps(bps: number | undefined, min: number): number | undefined {
 	return Math.round(bps / 1000);
 }
 
-// Compares dotted versions numerically; a missing part counts as 0.
-function compareVersions(a: string, b: string): number {
-	const pa = a.split(".").map((part) => Number.parseInt(part, 10) || 0);
-	const pb = b.split(".").map((part) => Number.parseInt(part, 10) || 0);
-	for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-		const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
-		if (diff !== 0) return diff;
-	}
-	return 0;
+function majorMinor(version: string) {
+	const [major, minor] = version.split(".", 2);
+	return [Number.parseInt(major, 10) || 0, Number.parseInt(minor, 10) || 0];
+}
+
+const OUTPUT_NAMES: Record<string, string> = {
+	virtualcam_output: "Virtual Camera",
+	replay_buffer: "Replay Buffer",
+	simple_stream: "Stream",
+	adv_stream: "Stream",
+	simple_file_output: "Recording",
+	adv_file_output: "Recording",
+};
+
+function outputName(name: string): string {
+	return Object.hasOwn(OUTPUT_NAMES, name) ? `${OUTPUT_NAMES[name]} (${name})` : name;
 }
 
 // The low-latency settings a Simple output encoder keeps. The MoQ service tunes every encoder
