@@ -1,6 +1,6 @@
 # Multi-stage Dockerfile for moq-ingest (supports linux/amd64 and linux/arm64).
 # Build from the repository root: `docker build -f ingest/Dockerfile .`
-FROM rust:1.98-bookworm AS builder
+FROM rust:1.98.1-bookworm AS builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -11,7 +11,7 @@ RUN cargo build --release --locked -p moq-ingest
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends ca-certificates curl \
+	&& apt-get install -y --no-install-recommends ca-certificates \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& useradd --system --no-create-home --uid 10001 moq
 
@@ -20,7 +20,9 @@ COPY --from=builder /src/target/release/moq-ingest /usr/local/bin/moq-ingest
 USER moq
 EXPOSE 1935/tcp 8080/tcp
 
+# Docker runs probes separately from the entrypoint. Share custom admin addresses
+# through MOQ_INGEST_ADMIN_BIND or MOQ_INGEST_CONFIG so both processes see them.
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-	CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
+	CMD ["/usr/local/bin/moq-ingest", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/moq-ingest"]

@@ -21,6 +21,7 @@ Metadata:
           - MoqTargetBroadcast
           - RtmpBackupUrl
           - RtmpBackupRole
+          - SourceRef
       - Label:
           default: TLS & Global Ingress
         Parameters:
@@ -80,6 +81,16 @@ Parameters:
     Description: >
       HTTPS or S3 URL to a prebuilt linux-arm64 `moq-ingest` binary (or `.tar.gz`).
       If empty, the instance builds `moq-ingest` from https://github.com/moq-dev/obs on boot.
+
+  SourceRef:
+    Type: String
+    Default: 11e2b75209e460768c016b0707accacc5445d469
+    AllowedPattern: '^[0-9a-fA-F]{40}$'
+    ConstraintDescription: must be a 40-character Git commit SHA.
+    Description: >
+      Immutable Git commit SHA fetched when BinaryUrl is empty and the instance builds
+      moq-ingest from source. It applies to newly launched instances. Refresh existing
+      instances separately when rolling out a new build.
 
   CertificateArn:
     Type: String
@@ -474,7 +485,12 @@ Resources:
               fi
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
               export PATH="/root/.cargo/bin:$PATH"
-              git clone --depth 1 https://github.com/moq-dev/obs.git /tmp/moq-ingest-src
+              SOURCE_REF="${SourceRef}"
+              mkdir -p /tmp/moq-ingest-src
+              git -C /tmp/moq-ingest-src init
+              git -C /tmp/moq-ingest-src remote add origin https://github.com/moq-dev/obs.git
+              git -C /tmp/moq-ingest-src fetch --depth 1 origin "$SOURCE_REF"
+              git -C /tmp/moq-ingest-src checkout --detach FETCH_HEAD
               cd /tmp/moq-ingest-src
               cargo build --release --locked -p moq-ingest
               install -m 0755 target/release/moq-ingest /usr/local/bin/moq-ingest

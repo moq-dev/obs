@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::routing::post;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
 use axum::{Json, Router as AxumRouter};
 use bytes::Bytes;
 use kodecs_rtmp::amf0::Amf0Value;
@@ -1127,6 +1129,49 @@ async fn insecure_moq_still_verifies_webhook_and_rtmps_certificates() {
 	.unwrap();
 	encoder.unwrap().unpublish().await.unwrap();
 	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn healthcheck_cli_reports_healthy_and_unhealthy_admin_endpoints() {
+	let probe = async |bind: String| {
+		tokio::task::spawn_blocking(move || {
+			Command::new(env!("CARGO_BIN_EXE_moq-ingest"))
+				.env_clear()
+				.args(["--healthcheck", "--admin-bind", &bind])
+				.output()
+				.unwrap()
+		})
+		.await
+		.unwrap()
+	};
+
+	let mut cfg = Config::default();
+	cfg.rtmp.bind = "127.0.0.1:0".parse().unwrap();
+	cfg.admin.bind = "127.0.0.1:0".parse().unwrap();
+	let ingest = moq_ingest::start(cfg).await.unwrap();
+	let healthy = probe(format!("0.0.0.0:{}", ingest.admin_addr.port())).await;
+	assert!(healthy.status.success(), "{healthy:?}");
+	ingest.shutdown().await;
+
+	for status in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::FOUND] {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		// Following the redirect would turn a failed probe into a false positive.
+		let app = AxumRouter::new()
+			.route(
+				"/healthz",
+				get(move || async move { (status, [(axum::http::header::LOCATION, "/other")]) }),
+			)
+			.route("/other", get(|| async { StatusCode::OK }));
+		let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+		let output = probe(addr.to_string()).await;
+		server.abort();
+		assert!(!output.status.success(), "{output:?}");
+		assert!(
+			String::from_utf8_lossy(&output.stderr).contains(status.as_str()),
+			"{output:?}"
+		);
+	}
 }
 
 #[tokio::test]
