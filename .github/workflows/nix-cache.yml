@@ -13,6 +13,11 @@ on:
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
+    inputs:
+      verify:
+        description: Copy each published output from nix.kixel.quest into a fresh store.
+        default: false
+        type: boolean
 
 concurrency:
   group: nix-cache-${{ github.ref }}
@@ -22,28 +27,11 @@ permissions:
   contents: read
 
 jobs:
-  push:
+  publish:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-        with:
-          extra_nix_config: |
-            accept-flake-config = true
-            max-jobs = auto
-      - name: Install locked Quest
-        run: |
-          rev=$(jq -er '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
-          echo "Quest revision $rev"
-          nix build --out-link "$RUNNER_TEMP/quest" "github:kixel-ai/quest/$rev"
-          "$RUNNER_TEMP/quest/bin/quest" --version
-          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
-      - name: Publish the dev shell
-        run: nix develop --command quest cache push
+    uses: kixel-ai/quest/.github/workflows/nix-cache-publish.yml@e23109528a6149c357fb540a6ae709befda4f883 # v0.39.35
+    with:
+      verify: ${{ github.event_name == 'workflow_dispatch' && inputs.verify == true }}
