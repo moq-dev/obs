@@ -8,7 +8,6 @@
 
 Decided 2026-12-25 (delegated maintainer pick, `/quest-plan`):
 - ✅ Stage portable plugin archives flat at the archive root (`obs-moq/bin/64bit/obs-moq.{dll,so}` on Windows/Linux, `obs-moq.plugin` on macOS) with a concise end-user `INSTALL.txt` instead of wrapping inside a versioned directory with developer `plugin/README.md`, and attach native macOS `.pkg` + Windows installer packages alongside portable archives in `.github/workflows/release.yml` (rejected: keeping the versioned wrapper directory that silently breaks direct extraction into OBS's plugins folder; shipping developer build instructions in user zips).
-- ✅ Split `moq-ingest` binary and GHCR container publishing out of this `cpp-v*`-blocked quest into [Ship moq-ingest releases, GHCR image, Docker Compose, systemd unit, and CloudFormation fixes](/quest/m1/ingest-release-and-deploy.md) (rejected: holding `moq-ingest` releases behind `moq-cpp` `cpp-v*` archives).
 
 - Once `moq-dev/moq` publishes `cpp-v*` (`moq-cpp`) archives for all four targets, pin the `moq-cpp` release version and SHA-256 hashes in `moq-dev/obs` and enforce `URL_HASH "SHA256=..."` on remote `FetchContent_Declare(moq-cpp ...)` downloads in `plugin/CMakeLists.txt` (today only local `MOQ_ARCHIVE_FILE` passes `URL_HASH`).
 - Drop the `moq` git source flake input and the default-path `uniffi-bindgen-cpp` render step from `flake.nix` and `plugin/sh/moq.sh`, consuming the published `moq-cpp` archive by default, while keeping `uniffi-bindgen-cpp` available so the `MOQ_LOCAL` local-checkout override continues to work for local `moq` development. Restore the `KBR` congestion control option in `plugin/src/moq-settings.cpp` once `moq-cpp` includes `CongestionControl::kbr()`.
@@ -30,4 +29,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Ship a prebuilt Linux obs-moq bundle](/quest/m1/obs-moq-video/linux-bundle.md) - adds the Linux tarball once FFmpeg linkage is removed
-- [Ship moq-ingest releases, GHCR image, Docker Compose, systemd unit, and CloudFormation fixes](/quest/m1/ingest-release-and-deploy.md) - publishes `moq-ingest` binaries and GHCR images independently of `cpp-v*`

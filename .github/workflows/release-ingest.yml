@@ -1,0 +1,151 @@
+name: release-ingest
+
+# Publishes moq-ingest binaries and the GHCR image when an `ingest-v<version>` tag is
+# pushed. workflow_dispatch builds everything without creating a release or pushing an image.
+on:
+  push:
+    tags: ["ingest-v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-ingest-${{ github.event_name == 'push' && 'publish' || github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository_owner == 'moq-dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the tag on main
+        if: github.event_name == 'push'
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
+
+  build:
+    if: github.repository_owner == 'moq-dev'
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-14
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: 1.98.1
+      - name: Add the Rust target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup target add "$TARGET"
+      - name: Build and package
+        env:
+          TARGET: ${{ matrix.target }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${REF_NAME#ingest-v}"
+          if [[ "$version" == "$REF_NAME" || -z "$version" ]]; then
+            version=dry-run
+          fi
+          cargo build --locked --release --target "$TARGET" -p moq-ingest
+          mkdir -p dist
+          archive="moq-ingest-${version}-${TARGET}.tar.gz"
+          tar -czf "dist/$archive" -C "target/$TARGET/release" moq-ingest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: moq-ingest-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    if: github.event_name == 'push' && github.repository_owner == 'moq-dev'
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          pattern: moq-ingest-*
+          merge-multiple: true
+      - name: Create checksums
+        working-directory: dist
+        run: sha256sum moq-ingest-*.tar.gz > SHA256SUMS
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --latest=false dist/*
+
+  image-dry-run:
+    if: github.event_name == 'workflow_dispatch' && github.repository_owner == 'moq-dev'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+      - name: Build image without pushing
+        run: docker buildx build --platform linux/amd64,linux/arm64 --tag ghcr.io/moq-dev/moq-ingest:dry-run --output type=oci,dest=/tmp/moq-ingest.tar -f ingest/Dockerfile .
+
+  image-publish:
+    if: github.event_name == 'push' && github.repository_owner == 'moq-dev'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push image
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#ingest-v}"
+          [[ -n "$version" && "$version" != "$TAG" ]]
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --tag "ghcr.io/moq-dev/moq-ingest:$version" \
+            --tag ghcr.io/moq-dev/moq-ingest:latest \
+            --push \
+            -f ingest/Dockerfile .

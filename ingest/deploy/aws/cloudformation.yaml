@@ -26,6 +26,7 @@ Metadata:
           default: TLS & Global Ingress
         Parameters:
           - CertificateArn
+          - RtmpsHostname
           - EnableGlobalAccelerator
           - AllowedAdminCidr
       - Label:
@@ -99,6 +100,15 @@ Parameters:
       Optional ACM certificate ARN for RTMPS TLS termination on NLB port 443.
       Leave empty to expose plaintext RTMP on port 1935 only.
 
+  RtmpsHostname:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^[A-Za-z0-9.-]+$'
+    ConstraintDescription: must be empty or a DNS hostname covered by CertificateArn.
+    Description: >
+      Optional DNS hostname covered by CertificateArn. Set this to the hostname used by
+      encoders so the RtmpsIngestUrl output passes TLS certificate hostname verification.
+
   EnableGlobalAccelerator:
     Type: String
     Default: "false"
@@ -120,6 +130,8 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ""
+    AllowedPattern: '^[^"\\]*$'
+    ConstraintDescription: must not contain a double quote or backslash (it is written into config.toml).
     Description: Bearer token required on /v1/* and /metrics admin endpoints.
 
   ConfigTomlBase64:
@@ -133,17 +145,23 @@ Parameters:
   RouteWebhookUrl:
     Type: String
     Default: ""
+    AllowedPattern: '^[^"\\]*$'
+    ConstraintDescription: must not contain a double quote or backslash (it is written into config.toml).
     Description: Optional HTTP routing webhook URL called on every incoming RTMP publish.
 
   EventWebhookUrl:
     Type: String
     Default: ""
+    AllowedPattern: '^[^"\\]*$'
+    ConstraintDescription: must not contain a double quote or backslash (it is written into config.toml).
     Description: Optional HTTP event webhook URL notified on stream/target/failover events.
 
   WebhookBearerToken:
     Type: String
     NoEcho: true
     Default: ""
+    AllowedPattern: '^[^"\\]*$'
+    ConstraintDescription: must not contain a double quote or backslash (it is written into config.toml).
     Description: Optional Bearer token sent to RouteWebhookUrl and EventWebhookUrl.
 
   IngestStreamKey:
@@ -161,6 +179,8 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ""
+    AllowedPattern: '^[^"\\]*$'
+    ConstraintDescription: must not contain a double quote or backslash (it is written into config.toml).
     Description: >
       Static primary MoQ relay URL (e.g. https://cdn.moq.pro/<project>?jwt=<token>)
       used when ConfigTomlBase64 and RouteWebhookUrl are empty.
@@ -168,6 +188,8 @@ Parameters:
   MoqTargetBroadcast:
     Type: String
     Default: live/channel.hang
+    AllowedPattern: '^[^"\\]*$'
+    ConstraintDescription: must not contain a double quote or backslash (it is written into config.toml).
     Description: >
       Public broadcast name for the static primary MoQ target. It appears in /v1/streams
       and logs, so never include {stream_key}.
@@ -176,6 +198,8 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ""
+    AllowedPattern: '^[^"\\]*$'
+    ConstraintDescription: must not contain a double quote or backslash (it is written into config.toml).
     Description: >
       Optional static RTMP(S) backup URL ending in the backup provider's own stream key
       (e.g. rtmps://ingest.example.com/app/<provider-stream-key>)
@@ -207,6 +231,7 @@ Rules:
 
 Conditions:
   HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
+  HasRtmpsHostname: !Not [!Equals [!Ref RtmpsHostname, ""]]
   UseGlobalAccelerator: !Equals [!Ref EnableGlobalAccelerator, "true"]
 
 Resources:
@@ -309,12 +334,6 @@ Resources:
           CidrIp: 0.0.0.0/0
           Description: Outbound QUIC/UDP (MoQ), RTMPS, and HTTPS webhooks
 
-  LogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub "/moq-ingest/${AWS::StackName}"
-      RetentionInDays: 14
-
   InstanceRole:
     Type: AWS::IAM::Role
     Properties:
@@ -327,7 +346,6 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
-        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
 
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
@@ -461,7 +479,36 @@ Resources:
             mkdir -p /etc/moq-ingest
             chmod 750 /etc/moq-ingest
 
-            BINARY_URL="${BinaryUrl}"
+            parameter_dir=$(mktemp -d /tmp/moq-ingest-parameters.XXXXXX)
+            chmod 700 "$parameter_dir"
+            cat <<'BINARY_URL_VALUE' > "$parameter_dir/binary-url"
+            ${BinaryUrl}
+            BINARY_URL_VALUE
+            cat <<'SOURCE_REF_VALUE' > "$parameter_dir/source-ref"
+            ${SourceRef}
+            SOURCE_REF_VALUE
+            cat <<'CONFIG_B64_VALUE' > "$parameter_dir/config-b64"
+            ${ConfigTomlBase64}
+            CONFIG_B64_VALUE
+            cat <<'ADMIN_TOKEN_VALUE' > "$parameter_dir/admin-token"
+            ${AdminToken}
+            ADMIN_TOKEN_VALUE
+            cat <<'ROUTE_URL_VALUE' > "$parameter_dir/route-url"
+            ${RouteWebhookUrl}
+            ROUTE_URL_VALUE
+            cat <<'EVENT_URL_VALUE' > "$parameter_dir/event-url"
+            ${EventWebhookUrl}
+            EVENT_URL_VALUE
+            cat <<'WEBHOOK_TOKEN_VALUE' > "$parameter_dir/webhook-token"
+            ${WebhookBearerToken}
+            WEBHOOK_TOKEN_VALUE
+            cat <<'MOQ_URL_VALUE' > "$parameter_dir/moq-url"
+            ${MoqTargetUrl}
+            MOQ_URL_VALUE
+            cat <<'RTMP_URL_VALUE' > "$parameter_dir/rtmp-url"
+            ${RtmpBackupUrl}
+            RTMP_URL_VALUE
+            BINARY_URL=$(cat "$parameter_dir/binary-url")
             if [[ -n "$BINARY_URL" ]]; then
               if [[ "$BINARY_URL" == s3://* ]]; then
                 aws s3 cp "$BINARY_URL" /tmp/moq-ingest.download
@@ -469,7 +516,16 @@ Resources:
                 curl -fsSL "$BINARY_URL" -o /tmp/moq-ingest.download
               fi
               if [[ "$BINARY_URL" == *.tar.gz ]]; then
-                tar -xzf /tmp/moq-ingest.download -C /usr/local/bin moq-ingest
+                archive_dir=$(mktemp -d /tmp/moq-ingest.XXXXXX)
+                tar -xzf /tmp/moq-ingest.download --no-same-owner -C "$archive_dir"
+                mapfile -t binary_paths < <(find "$archive_dir" -type f -name moq-ingest -print)
+                if (( ${#binary_paths[@]} != 1 )); then
+                  echo "expected exactly one moq-ingest executable in $BINARY_URL" >&2
+                  rm -rf "$archive_dir"
+                  exit 1
+                fi
+                install -m 0755 "${binary_paths[0]}" /usr/local/bin/moq-ingest
+                rm -rf "$archive_dir"
               else
                 install -m 0755 /tmp/moq-ingest.download /usr/local/bin/moq-ingest
               fi
@@ -485,7 +541,7 @@ Resources:
               fi
               curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
               export PATH="/root/.cargo/bin:$PATH"
-              SOURCE_REF="${SourceRef}"
+              SOURCE_REF=$(cat "$parameter_dir/source-ref")
               mkdir -p /tmp/moq-ingest-src
               git -C /tmp/moq-ingest-src init
               git -C /tmp/moq-ingest-src remote add origin https://github.com/moq-dev/obs.git
@@ -497,7 +553,7 @@ Resources:
               rm -rf /tmp/moq-ingest-src
             fi
 
-            CONFIG_B64="${ConfigTomlBase64}"
+            CONFIG_B64=$(cat "$parameter_dir/config-b64")
             if [[ -n "$CONFIG_B64" ]]; then
               echo "$CONFIG_B64" | base64 -d > /etc/moq-ingest/config.toml
             else
@@ -508,24 +564,41 @@ Resources:
             [admin]
             bind = "0.0.0.0:8080"
             CFG
-              if [[ -n "${AdminToken}" ]]; then
-                printf 'token = "%s"\n' "${AdminToken}" >> /etc/moq-ingest/config.toml
+              if grep -q . "$parameter_dir/admin-token"; then
+                cat <<'ADMIN_TOKEN' >> /etc/moq-ingest/config.toml
+            token = "${AdminToken}"
+            ADMIN_TOKEN
               fi
-              if [[ -n "${RouteWebhookUrl}" || -n "${EventWebhookUrl}" ]]; then
-                printf '\n[webhook]\n' >> /etc/moq-ingest/config.toml
-                [[ -n "${RouteWebhookUrl}" ]] && printf 'route_url = "%s"\n' "${RouteWebhookUrl}" >> /etc/moq-ingest/config.toml
-                [[ -n "${EventWebhookUrl}" ]] && printf 'event_url = "%s"\n' "${EventWebhookUrl}" >> /etc/moq-ingest/config.toml
-                [[ -n "${WebhookBearerToken}" ]] && printf 'bearer_token = "%s"\n' "${WebhookBearerToken}" >> /etc/moq-ingest/config.toml
+              if grep -q . "$parameter_dir/route-url" || grep -q . "$parameter_dir/event-url"; then
+                cat <<'WEBHOOK' >> /etc/moq-ingest/config.toml
+
+            [webhook]
+            WEBHOOK
+                if grep -q . "$parameter_dir/route-url"; then
+                  cat <<'ROUTE_URL' >> /etc/moq-ingest/config.toml
+            route_url = "${RouteWebhookUrl}"
+            ROUTE_URL
+                fi
+                if grep -q . "$parameter_dir/event-url"; then
+                  cat <<'EVENT_URL' >> /etc/moq-ingest/config.toml
+            event_url = "${EventWebhookUrl}"
+            EVENT_URL
+                fi
+                if grep -q . "$parameter_dir/webhook-token"; then
+                  cat <<'WEBHOOK_TOKEN' >> /etc/moq-ingest/config.toml
+            bearer_token = "${WebhookBearerToken}"
+            WEBHOOK_TOKEN
+                fi
               fi
-              if [[ -z "${RouteWebhookUrl}" && ( -n "${MoqTargetUrl}" || -n "${RtmpBackupUrl}" ) ]]; then
+              if ! grep -q . "$parameter_dir/route-url" && (grep -q . "$parameter_dir/moq-url" || grep -q . "$parameter_dir/rtmp-url"); then
                 cat <<'ROUTE' >> /etc/moq-ingest/config.toml
 
             [[routes]]
             app = "*"
             stream_key = "${IngestStreamKey}"
             ROUTE
-                if [[ -n "${MoqTargetUrl}" ]]; then
-                  cat <<EOF >> /etc/moq-ingest/config.toml
+                if grep -q . "$parameter_dir/moq-url"; then
+                  cat <<'MOQ_TARGET' >> /etc/moq-ingest/config.toml
 
             [[routes.targets]]
             id = "moq-primary"
@@ -534,10 +607,10 @@ Resources:
             kind = "moq"
             url = "${MoqTargetUrl}"
             broadcast = "${MoqTargetBroadcast}"
-            EOF
+            MOQ_TARGET
                 fi
-                if [[ -n "${RtmpBackupUrl}" ]]; then
-                  cat <<EOF >> /etc/moq-ingest/config.toml
+                if grep -q . "$parameter_dir/rtmp-url"; then
+                  cat <<'RTMP_TARGET' >> /etc/moq-ingest/config.toml
 
             [[routes.targets]]
             id = "rtmp-backup"
@@ -545,10 +618,11 @@ Resources:
             role = "${RtmpBackupRole}"
             kind = "rtmp"
             url = "${RtmpBackupUrl}"
-            EOF
+            RTMP_TARGET
                 fi
               fi
             fi
+            rm -rf "$parameter_dir"
 
             chown -R root:moq /etc/moq-ingest
             chmod 640 /etc/moq-ingest/config.toml
@@ -617,8 +691,12 @@ Outputs:
 
   RtmpsIngestUrl:
     Condition: HasCertificate
-    Description: TLS-terminated RTMPS ingest endpoint (point your CNAME/ALIAS at IngestNlbDns).
-    Value: !Sub "rtmps://${IngestNlb.DNSName}:443/live"
+    Description: TLS-terminated RTMPS ingest endpoint. Set RtmpsHostname to the certificate hostname, or point that hostname at IngestNlbDns.
+    Value:
+      Fn::If:
+        - HasRtmpsHostname
+        - !Sub "rtmps://${RtmpsHostname}:443/live"
+        - !Sub "rtmps://<your-cert-hostname>:443/live (point at ${IngestNlb.DNSName})"
 
   GlobalAcceleratorDns:
     Condition: UseGlobalAccelerator

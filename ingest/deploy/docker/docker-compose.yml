@@ -1,0 +1,16 @@
+services:
+  moq-ingest:
+    image: ghcr.io/moq-dev/moq-ingest:latest
+    command:
+      - --config
+      - /etc/moq-ingest/config.toml
+      - --admin-bind
+      - 0.0.0.0:8080
+    environment:
+      MOQ_INGEST_ADMIN_TOKEN: "${MOQ_INGEST_ADMIN_TOKEN:?set MOQ_INGEST_ADMIN_TOKEN before starting Compose}"
+    ports:
+      - "${MOQ_INGEST_RTMP_PORT:-1935}:1935"
+      - "${MOQ_INGEST_ADMIN_PORT:-8080}:8080"
+    volumes:
+      - "${MOQ_INGEST_CONFIG:-./config.toml}:/etc/moq-ingest/config.toml:ro"
+    restart: unless-stopped

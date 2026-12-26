@@ -17,7 +17,7 @@ Steps:
 1. **Live `[rtmp.tls]` certificate hot-reload (`ingest/src/lib.rs`, `ingest/src/main.rs`).**
    - Add a `ReloadableCertResolver` implementing `rustls::server::ResolvesServerCert` backed by `Arc<std::sync::RwLock<Arc<rustls::sign::CertifiedKey>>>`, loading `tls_cfg.cert` and `tls_cfg.key` via `rustls`'s existing PEM/key-provider APIs with zero new crate dependencies.
    - Build `rustls::ServerConfig` with `.with_cert_resolver(resolver.clone())` and pass it to `moq_rtmp::Server::with_tls(...)`.
-   - Expose `RunningServer::reload_tls(&self) -> anyhow::Result<()>` (which atomically swaps the `CertifiedKey`, preserving the prior valid certificate and returning/logging an error if the new files fail to read or parse) and wire Unix `SIGHUP` in `ingest/src/main.rs` to call it (and add `ExecReload=/bin/kill -HUP $MAINPID` in `moq-ingest.service` when coordinating with [Ship moq-ingest releases, GHCR image, Docker Compose, systemd unit, and CloudFormation fixes](/quest/m1/ingest-release-and-deploy.md)).
+   - Expose `RunningServer::reload_tls(&self) -> anyhow::Result<()>` (which atomically swaps the `CertifiedKey`, preserving the prior valid certificate and returning/logging an error if the new files fail to read or parse) and wire Unix `SIGHUP` in `ingest/src/main.rs` to call it.
 
 2. **Graceful drain endpoint and dedicated `/readyz` readiness route (`ingest/src/admin.rs`, `ingest/src/stream.rs`, `ingest/src/lib.rs`).**
    - Add `draining: Arc<AtomicBool>` to `AdminState` and expose `max_streams()` on `StreamRegistry`.
@@ -35,7 +35,3 @@ Steps:
    - Run `just ci` (`rust-clippy`, `rust-test`, `rust-lint`).
 
 Public API: adds `POST /v1/drain`, `DELETE /v1/drain`, `GET /readyz` (returning `200` / `503`), and a `"draining"` boolean field on `GET /healthz` in `moq-ingest` (`publish = false`). Wire: none.
-
-## Related
-
-- [Ship moq-ingest releases, GHCR image, Docker Compose, systemd unit, and CloudFormation fixes](/quest/m1/ingest-release-and-deploy.md) - pairs with `ExecReload` in `moq-ingest.service`
