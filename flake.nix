@@ -125,9 +125,58 @@
           };
 
           obs-linked-version = pkgs.obs-studio.version;
-        in
-        {
-          shell = {
+
+          # UniFFI only needs workspace metadata to locate crate configs. Keep
+          # the offline Cargo invocation private to the binding generator.
+          cargoMetadata = pkgs.writeShellScript "cargo-metadata" ''
+            exec ${pkgs.cargo}/bin/cargo "$@" --no-deps
+          '';
+          bindgen = pkgs.writeShellScriptBin "uniffi-bindgen-cpp" ''
+            export CARGO=${cargoMetadata}
+            exec ${uniffi-bindgen-cpp}/bin/uniffi-bindgen-cpp "$@"
+          '';
+
+          # Render and install the C++ bindings once per pinned moq and moq-ffi inputs.
+          moq-cpp-prefix = pkgs.stdenv.mkDerivation {
+            name = "moq-cpp-prefix";
+            src = moq;
+            sourceRoot = "source/cpp/moq";
+            nativeBuildInputs = [
+              pkgs.cmake
+              pkgs.pkg-config
+              bindgen
+            ];
+            cmakeFlags = [
+              "-DMOQ_FFI_DIR=${moq-ffi-prebuilt}"
+              "-DCMAKE_INSTALL_LIBDIR=lib"
+              "-DCMAKE_INSTALL_INCLUDEDIR=include"
+              "-DCMAKE_INSTALL_DATADIR=share"
+            ];
+            dontStrip = true;
+          };
+
+          moq-cpp-unit-obj =
+            pkgs.runCommandCC "moq-cpp-unit-obj"
+              {
+                nativeBuildInputs = [ pkgs.pkg-config ];
+                hardeningDisable = [ "fortify" ];
+                dontStrip = true;
+              }
+              ''
+                mkdir -p "$out"
+                export PKG_CONFIG_PATH="${moq-cpp-prefix}/lib/pkgconfig"
+                source=$(pkg-config --variable=sources moq-cpp)
+                "$CXX" -std=c++17 -g -O0 -pthread -Werror \
+                  -I${obs-headers}/include/obs -I${pkgs.simde}/include -I${moq-cpp-prefix}/include \
+                  -c "$source" -o "$out/moq.o"
+              '';
+
+          clang-format = pkgs.runCommand "clang-format" { } ''
+            mkdir -p "$out/bin"
+            ln -s ${pkgs.llvmPackages.clang-unwrapped}/bin/clang-format "$out/bin/"
+          '';
+
+          pluginShell = {
             packages =
               with pkgs;
               [
@@ -136,28 +185,52 @@
                 qt6.qtbase
                 ffmpeg-headless
                 cmake
-                flock
                 pkg-config
-                clang-tools
-                gersemi
-                uniffi-bindgen-cpp
-                nodejs
+                bindgen
+                git
               ]
-              ++ lib.optionals (!stdenv.hostPlatform.isDarwin) [
+              ++ lib.optionals stdenv.hostPlatform.isDarwin [ flock ]
+              ++ lib.optionals stdenv.hostPlatform.isLinux [
                 ninja
+                util-linux
               ];
 
             env = {
               OBS_INCLUDE_DIR = "${obs-headers}/include/obs";
               OBS_LINKED_VERSION = obs-linked-version;
               MOQ_LOCAL = "${moq}";
-              MOQ_FFI_DIR = "${moq-ffi-prebuilt}";
               MOQ_LOCAL_PINNED = "${moq}";
+              MOQ_FFI_DIR = "${moq-ffi-prebuilt}";
               MOQ_FFI_DIR_PINNED = "${moq-ffi-prebuilt}";
+              # Keep the prefix off the global include and library paths for local overrides.
+              MOQ_CPP_PREFIX = "${moq-cpp-prefix}";
+              MOQ_CPP_UNIT_OBJ = "${moq-cpp-unit-obj}/moq.o";
+              MOQ_CPP_CXX = "${pkgs.stdenv.cc}/bin/c++";
             };
 
             # plugin/sh/unit.sh compiles with -O0 -Werror, which conflicts with Nix's default _FORTIFY_SOURCE.
             hardeningDisable = [ "fortify" ];
+          };
+        in
+        {
+          shell = pluginShell // {
+            packages = pluginShell.packages ++ [
+              clang-format
+              pkgs.gersemi
+              pkgs.nodejs
+            ];
+          };
+
+          devShells.plugin = pkgs.mkShell pluginShell;
+          devShells.plugin-lint = pkgs.mkShell {
+            packages = with pkgs; [
+              cmake
+              jq
+              git
+              clang-format
+              gersemi
+            ];
+            OBS_LINKED_VERSION = obs-linked-version;
           };
 
           devShells = {
