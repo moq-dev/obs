@@ -7,14 +7,15 @@
 bind = "0.0.0.0:1935"
 max_streams = 10000
 
-# Uncomment to terminate RTMPS directly inside moq-ingest instead of at a load balancer:
+# Uncomment to terminate RTMPS directly inside moq-ingest instead of at a load balancer
+# (send SIGHUP after renewing the files to reload them without dropping live streams):
 # [rtmp.tls]
 # cert = "/etc/moq-ingest/fullchain.pem"
 # key = "/etc/moq-ingest/privkey.pem"
 # required = true
 
 [admin]
-# Bind to loopback or a private VPC interface. `/healthz` is unauthenticated for NLB probes;
+# Bind to loopback or a private VPC interface. `/healthz` and `/readyz` are unauthenticated for probes;
 # all `/v1/*` and `/metrics` routes require `Authorization: Bearer <token>` when `token` is set.
 bind = "127.0.0.1:8080"
 token = "replace-with-a-strong-random-token"

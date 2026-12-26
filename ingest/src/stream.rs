@@ -105,6 +105,11 @@ impl StreamRegistry {
 		self.streams.read().await.len()
 	}
 
+	/// The most streams this node admits at once.
+	pub fn max_streams(&self) -> usize {
+		self.max_streams
+	}
+
 	/// Return snapshots of every active stream (secrets redacted).
 	pub async fn list(&self) -> Vec<StreamView> {
 		let entries: Vec<StreamSnapshotRef> = {

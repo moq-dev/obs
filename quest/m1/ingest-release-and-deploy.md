@@ -21,7 +21,7 @@ Steps:
 
 2. **Ship standalone Docker Compose, systemd unit, and deployment docs (`ingest/deploy/docker/docker-compose.yml`, `ingest/deploy/systemd/moq-ingest.service`, `ingest/README.md`).**
    - Add `ingest/deploy/docker/docker-compose.yml` running `ghcr.io/moq-dev/moq-ingest` with `--admin-bind 0.0.0.0:8080` (so host `-p 8080:8080` port mapping works even when `config.toml` keeps `127.0.0.1:8080`), mounting `./config.toml:/etc/moq-ingest/config.toml:ro`, wiring `MOQ_INGEST_ADMIN_TOKEN`, and documenting non-root `:443` direct RTMPS binding (`NET_BIND_SERVICE` / `net.ipv4.ip_unprivileged_port_start=0`).
-   - Add a hardened standalone `ingest/deploy/systemd/moq-ingest.service` (`User=moq`, `Group=moq`, `LimitNOFILE=1048576`, `AmbientCapabilities=CAP_NET_BIND_SERVICE` commented for `:443`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ReadOnlyPaths=/etc/moq-ingest`).
+   - Add a hardened standalone `ingest/deploy/systemd/moq-ingest.service` (`User=moq`, `Group=moq`, `LimitNOFILE=1048576`, `AmbientCapabilities=CAP_NET_BIND_SERVICE` commented for `:443`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ReadOnlyPaths=/etc/moq-ingest`, `ExecReload=/bin/kill -HUP $MAINPID` to reload the RTMPS certificate).
    - Document binary download, Docker / Compose, and systemd quickstarts in `ingest/README.md`.
 
 3. **Fix remaining CloudFormation deployment footguns (`ingest/deploy/aws/cloudformation.yaml`).**

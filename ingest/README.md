@@ -27,7 +27,8 @@ Broadcaster (OBS / Mobile / Hardware Encoder)
 │               ──► rtmps://ingest.provider.example/app/…  │
 │                                                          │
 │  Admin / Break-Glass HTTP API (:8080)                    │
-│    /healthz  /metrics  /v1/streams  /v1/break-glass      │
+│    /healthz  /readyz  /metrics                           │
+│    /v1/streams  /v1/break-glass  /v1/drain               │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -118,11 +119,12 @@ Set the provider key with `stream_key`, or omit it and append the key to `url` (
 
 ## Break-Glass & Admin API
 
-All `/v1/*` and `/metrics` endpoints require `Authorization: Bearer <admin.token>` when configured. `/healthz` stays open for load balancer health probes. Stream keys and `?jwt=` query strings are redacted from every response and log line.
+All `/v1/*` and `/metrics` endpoints require `Authorization: Bearer <admin.token>` when configured. `/healthz` and `/readyz` stay open for probes. Stream keys and `?jwt=` query strings are redacted from every response and log line.
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /healthz` | Health check (`status`, `active_streams`, `break_glass_active`) |
+| `GET /healthz` | Liveness: `200` while the process runs, even when draining or full (`status`, `active_streams`, `break_glass_active`, `draining`) |
+| `GET /readyz` | Readiness: `200` (`ok`), or `503` when `draining` or `full` (`status`, `active_streams`, `max_streams`, `draining`) |
 | `GET /metrics` | Prometheus metrics (active streams, bytes/messages per kind, drops, reconnects, failovers) |
 | `GET /v1/streams` | List active streams and per-target health/counters |
 | `PUT /v1/streams/{id}/targets` | Hot-replace targets on one live stream without disconnecting the encoder |
@@ -130,6 +132,8 @@ All `/v1/*` and `/metrics` endpoints require `Authorization: Bearer <admin.token
 | `GET /v1/break-glass` | Inspect active global break-glass override |
 | `POST /v1/break-glass` | Disable/promote target groups across all live and new streams immediately |
 | `DELETE /v1/break-glass` | Clear global break-glass override |
+| `POST /v1/drain` | Fail `/readyz` so load balancers stop sending new streams; live streams continue |
+| `DELETE /v1/drain` | Stop draining |
 
 **Example: immediately fail all live and new streams from MoQ to standby RTMP:**
 
@@ -152,6 +156,32 @@ curl -X POST http://127.0.0.1:8080/v1/break-glass \
 curl -X DELETE http://127.0.0.1:8080/v1/break-glass \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
+
+## Drain a Node
+
+Before maintenance, take a node out of rotation and let its broadcasts end on their own:
+
+```bash
+curl -X POST http://127.0.0.1:8080/v1/drain -H "Authorization: Bearer $ADMIN_TOKEN"
+# {"draining":true,"active_streams":3}
+```
+
+`/readyz` returns `503` until `DELETE /v1/drain` or a restart. Wait for `active_streams` to reach `0`, then stop the process. Draining refuses nobody: an encoder that still reaches the node is served.
+
+Point each probe at the right endpoint:
+
+- **Routing** (Kubernetes `readinessProbe`, HAProxy, NGINX, Envoy): `/readyz`.
+- **Restart or replace** (Kubernetes `livenessProbe`, Docker `HEALTHCHECK`, AWS NLB with an Auto Scaling Group): `/healthz`. These act on a failure by killing the node or its connections, so `/readyz` there would cut live streams.
+
+## Reload the RTMPS Certificate
+
+With `[rtmp.tls]` set, replace the `cert` and `key` files and send `SIGHUP`, for example from a Certbot deploy hook:
+
+```bash
+pkill -HUP -x moq-ingest
+```
+
+New RTMPS connections get the new certificate and live streams stay connected. If the files are missing, malformed, or do not match each other, `moq-ingest` logs an error and keeps serving the previous certificate. `SIGHUP` reloads only the certificate, not the rest of the config. It never stops the process, even without `[rtmp.tls]`.
 
 ## AWS CloudFormation Deployment
 

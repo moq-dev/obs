@@ -10,6 +10,7 @@ pub mod sink_moq;
 pub mod sink_rtmp;
 pub mod stream;
 pub mod target;
+mod tls;
 
 use std::sync::Arc;
 
@@ -24,6 +25,7 @@ use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::router::Router;
 use crate::stream::{Runtime, StreamRegistry, handle_publish};
+use crate::tls::ReloadableCertResolver;
 
 /// A running `moq-ingest` server instance with its bound addresses and control handles.
 pub struct RunningServer {
@@ -32,11 +34,25 @@ pub struct RunningServer {
 	pub router: Arc<Router>,
 	pub registry: Arc<StreamRegistry>,
 	pub metrics: Arc<Metrics>,
+	tls: Option<Arc<ReloadableCertResolver>>,
 	shutdown_tx: watch::Sender<bool>,
 	join: tokio::task::JoinHandle<()>,
 }
 
 impl RunningServer {
+	/// Reload the `[rtmp.tls]` certificate and key from disk for new RTMPS connections.
+	///
+	/// Live sessions keep streaming. On error the previous certificate stays in use.
+	pub fn reload_tls(&self) -> anyhow::Result<()> {
+		let tls = self
+			.tls
+			.as_ref()
+			.context("no certificate to reload: [rtmp.tls] is not configured")?;
+		tls.reload()?;
+		tracing::info!("reloaded RTMPS certificate");
+		Ok(())
+	}
+
 	/// Trigger graceful shutdown and wait for listeners and QUIC client to close.
 	pub async fn shutdown(self) {
 		let _ = self.shutdown_tx.send(true);
@@ -76,18 +92,17 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 	let mut rtmp_server = Server::bind(config.rtmp.bind)
 		.await
 		.with_context(|| format!("failed to bind RTMP listener on {}", config.rtmp.bind))?;
-	if let Some(tls_cfg) = &config.rtmp.tls {
-		let mut listen_tls = moq_tokio::tls::Listen::default();
-		listen_tls.cert = vec![tls_cfg.cert.clone()];
-		listen_tls.key = vec![tls_cfg.key.clone()];
-		let server_config = listen_tls
-			.server_config(vec![])
-			.context("failed to load RTMPS TLS certificate/key")?;
-		rtmp_server = rtmp_server.with_tls(if tls_cfg.required {
+	let mut listen_tls = None;
+	if let Some(tls_cfg) = config.rtmp.tls {
+		let required = tls_cfg.required;
+		let resolver = ReloadableCertResolver::new(tls_cfg)?;
+		let server_config = resolver.clone().server_config()?;
+		rtmp_server = rtmp_server.with_tls(if required {
 			Tls::Required(server_config)
 		} else {
 			Tls::Optional(server_config)
 		});
+		listen_tls = Some(resolver);
 	}
 	let rtmp_addr = rtmp_server.local_addr()?;
 
@@ -113,6 +128,7 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 		registry: registry.clone(),
 		metrics: metrics.clone(),
 		token: config.admin.token.clone(),
+		draining: Arc::default(),
 	});
 
 	let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -201,6 +217,7 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 		router,
 		registry,
 		metrics,
+		tls: listen_tls,
 		shutdown_tx,
 		join,
 	})

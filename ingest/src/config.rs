@@ -99,7 +99,7 @@ pub struct AdminConfig {
 	/// HTTP bind address (bind to loopback or private VPC interface).
 	#[serde(default = "default_admin_bind")]
 	pub bind: SocketAddr,
-	/// Optional Bearer token required on `/v1/*` routes (`/healthz` stays open for load balancers).
+	/// Optional Bearer token required on `/v1/*` routes (`/healthz` and `/readyz` stay open for load balancers).
 	#[serde(default)]
 	pub token: Option<String>,
 }

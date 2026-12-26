@@ -86,15 +86,27 @@ async fn main() -> anyhow::Result<()> {
 		return Ok(());
 	}
 
+	// Registered before startup so an early SIGHUP does not kill the process.
+	#[cfg(unix)]
+	let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+
 	let server = moq_ingest::start(config).await?;
 
 	let ctrl_c = tokio::signal::ctrl_c();
 	#[cfg(unix)]
 	{
 		let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-		tokio::select! {
-			_ = ctrl_c => {}
-			_ = sigterm.recv() => {}
+		tokio::pin!(ctrl_c);
+		loop {
+			tokio::select! {
+				_ = &mut ctrl_c => break,
+				_ = sigterm.recv() => break,
+				_ = sighup.recv() => {
+					if let Err(err) = server.reload_tls() {
+						tracing::error!(err = %format_args!("{err:#}"), "failed to reload RTMPS certificate; TLS settings unchanged");
+					}
+				}
+			}
 		}
 	}
 	#[cfg(not(unix))]
