@@ -41,7 +41,7 @@ stdenv.mkDerivation {
 
   # The statically linked moq-ffi includes Opus. Ship its notice with the plugin.
   postInstall = ''
-    install -Dm644 ../LICENSE ../LICENSE-OPUS -t "$out/share/doc/obs-moq"
+    install -Dm644 "$src/LICENSE" "$src/LICENSE-OPUS" -t "$out/share/doc/obs-moq"
   '';
 
   meta = {
