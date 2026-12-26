@@ -12,6 +12,7 @@ Decided 2026-12-25 (delegated maintainer pick, `/quest-plan`):
 
 - Once `moq-dev/moq` publishes `cpp-v*` (`moq-cpp`) archives for all four targets, pin the `moq-cpp` release version and SHA-256 hashes in `moq-dev/obs` and enforce `URL_HASH "SHA256=..."` on remote `FetchContent_Declare(moq-cpp ...)` downloads in `plugin/CMakeLists.txt` (today only local `MOQ_ARCHIVE_FILE` passes `URL_HASH`).
 - Drop the `moq` git source flake input and the default-path `uniffi-bindgen-cpp` render step from `flake.nix` and `plugin/sh/moq.sh`, consuming the published `moq-cpp` archive by default, while keeping `uniffi-bindgen-cpp` available so the `MOQ_LOCAL` local-checkout override continues to work for local `moq` development. Restore the `KBR` congestion control option in `plugin/src/moq-settings.cpp` once `moq-cpp` includes `CongestionControl::kbr()`.
+- Preserve both `just plugin setup "" <path>` and `MOQ_LOCAL=<path>` for local builds. Build the checkout's Release FFI unless an explicit package is selected, and test switching between local and published builds in both directions without stale `MOQ_FFI_DIR` cache entries.
 - Fix `plugin/build.sh` packaging UX cliffs:
   - Stage portable archives flat at the archive root (`obs-moq/bin/64bit/obs-moq.{dll,so}` on Windows/Linux, `obs-moq.plugin` on macOS) so extracting directly into OBS's plugins folder loads on the first try without silent double-nesting.
   - Bundle a concise end-user `INSTALL.txt` (exact per-OS plugin path, minimum OBS `major.minor` derived by `plugin/build.sh` from `plugin/buildspec.json`'s `obs-studio` version, **Docks → MoQ** enable step, Gatekeeper/SmartScreen note) instead of copying developer `plugin/README.md` (`nix develop .#obs` / Xcode build commands).
@@ -28,6 +29,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3](/quest/m0/plugin-ffi-local-and-pin.md) - establishes the `MOQ_LOCAL` local-override and `MOQ_FFI_DIR` cache-clearing contract that this archive migration must preserve
 - [Ship a prebuilt Linux obs-moq bundle](/quest/m1/obs-moq-video/linux-bundle.md) - adds the Linux tarball once FFmpeg linkage is removed
 - [Ship moq-ingest releases, GHCR image, Docker Compose, systemd unit, and CloudFormation fixes](/quest/m1/ingest-release-and-deploy.md) - publishes `moq-ingest` binaries and GHCR images independently of `cpp-v*`

@@ -79,6 +79,32 @@ if command -v cmake >/dev/null; then
             exit 1
         fi
     done
+
+    # Stop at a known error before OBS discovery. Check both cache entries,
+    # including the empty value, after each change in the same build tree.
+    pinned="$build_dir/pinned"
+    checkout="$build_dir/checkout"
+    ffi="$build_dir/prebuilt"
+    cache="$build_dir/inputs/CMakeCache.txt"
+    check_inputs() {
+        local source=$1 package=$2
+        shift 2
+        if MOQ_LOCAL_PINNED="$pinned" MOQ_FFI_DIR_PINNED="$ffi" \
+            cmake -S . -B "$build_dir/inputs" -DMOQ_ARCHIVE_FILE="$archive" "$@" >"$build_dir/configure.log" 2>&1 ||
+            ! grep -Fq "MOQ_ARCHIVE_FILE requires an empty MOQ_LOCAL" "$build_dir/configure.log" ||
+            ! grep -Fxq "MOQ_LOCAL:PATH=$source" "$cache" ||
+            ! grep -Fxq "MOQ_FFI_DIR:PATH=$package" "$cache"; then
+            cat "$build_dir/configure.log" >&2
+            echo "Expected MOQ_LOCAL='$source' and MOQ_FFI_DIR='$package'" >&2
+            exit 1
+        fi
+    }
+    MOQ_LOCAL="$pinned" MOQ_FFI_DIR="$ffi" check_inputs "$pinned" "$ffi"
+    MOQ_LOCAL="$checkout" MOQ_FFI_DIR="$ffi" check_inputs "$checkout" ""
+    MOQ_LOCAL="$checkout" MOQ_FFI_DIR="$build_dir/custom" check_inputs "$checkout" "$build_dir/custom"
+    MOQ_LOCAL="$pinned" MOQ_FFI_DIR="$ffi" check_inputs "$pinned" "$ffi"
+    MOQ_LOCAL="$pinned" MOQ_FFI_DIR="$ffi" check_inputs "$checkout" "" -DMOQ_LOCAL="$checkout" -DMOQ_FFI_DIR=
+    MOQ_LOCAL="$pinned" MOQ_FFI_DIR="$ffi" check_inputs "$pinned" "$ffi" -DMOQ_LOCAL="$pinned"
 fi
 if command -v clang-format >/dev/null; then
     git ls-files 'src/*.cpp' 'src/*.h' 'test/*.cpp' | xargs -r clang-format --dry-run --Werror

@@ -6,7 +6,7 @@ The MoQ source loads and plays supported video without FFmpeg's video libraries 
 
 ## Plan
 
-Decided 2026-12-26 (maintainer, /quest-run): ✅ delete the stale claim branch and re-implement on current `main` once [Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3](/quest/m0/plugin-ffi-local-and-pin.md) lands (rejected: salvaging the branch). https://github.com/moq-dev/obs/pull/54 keeps its commit and H.264 test fixtures for reuse.
+Decided 2026-12-26 (maintainer, /quest-run): ✅ delete the stale claim branch and re-implement on current `main` once Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3 lands (rejected: salvaging the branch). https://github.com/moq-dev/obs/pull/54 keeps its commit and H.264 test fixtures for reuse.
 
 Migrated from `moq-dev/moq` (`quest/m3/obs-moq-video/source.md`; original PR [moq-dev/moq#10319](https://github.com/moq-dev/moq/pull/10319)).
 
@@ -21,7 +21,3 @@ Migrated from `moq-dev/moq` (`quest/m3/obs-moq-video/source.md`; original PR [mo
 ## Hosts
 
 - macos - the native VideoToolbox presentation probe needs OBS and a GPU on macOS
-
-## Required
-
-- [Fix local MOQ_LOCAL FFI override and bump moq-ffi pin past 0.22.3](/quest/m0/plugin-ffi-local-and-pin.md) - bumps the `moq-ffi` pin this decoder builds on

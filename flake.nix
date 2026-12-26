@@ -19,7 +19,7 @@
     quest.url = "github:kixel-ai/quest";
     # Pinned moq source for rendering cpp/moq against prebuilt moq-ffi until cpp-v* releases publish.
     moq = {
-      url = "github:moq-dev/moq/31f8d02d86784d4bdad45eb88f029e9b3b1ab83d";
+      url = "github:moq-dev/moq/ce11c2e22a42e97e0fe05038c887615673b7225f";
       flake = false;
     };
   };
@@ -75,19 +75,19 @@
             doCheck = false;
           };
 
-          moqFfiVersion = "0.22.3";
+          moqFfiVersion = "0.22.11";
           moqFfiSpecs = {
             x86_64-linux = {
               target = "x86_64-unknown-linux-gnu";
-              sha256 = "971f08c29caab503034d0eb682a17036d0be2d6527da7ce5242e44e073d8e1aa";
+              sha256 = "f304d98d4f190570700287be9d1dfa364168d08fa7d71832d35c1c2db4f27e9d";
             };
             aarch64-linux = {
               target = "aarch64-unknown-linux-gnu";
-              sha256 = "3c252bb0d889c20cc648911e51298075ded735d2b293f090521c04545ff24c5a";
+              sha256 = "c6bd36497eb0587d27a8ce8c368e0c30427120bac38eaec29a39b6a16edb652b";
             };
             aarch64-darwin = {
               target = "aarch64-apple-darwin";
-              sha256 = "c1ab418ea226c55e59fa07ed6c360dd580cdf31de9015fc093ccdb096ff40a32";
+              sha256 = "ed8383f9f2e55bb7ceb4b11fd202dabf3e6e8e4888127da32c9fd896a4d34455";
             };
           };
           moqFfiSpec = moqFfiSpecs.${system};
@@ -113,15 +113,15 @@
               installPhase = "install -Dm755 bin/${bin} $out/bin/${bin}";
             };
 
-          relay = demoTool "moq-relay" "0.22.2" "moq-relay" {
-            x86_64-linux = "76495de8cb450d24164c8abdb4c17b97f549fb34a4615d5143819c9a582b55fa";
-            aarch64-linux = "3ac8c7fca5e6ed33e85fc5f62b930e763af8cfa3eb034cb28b1cad2d7caeeef1";
-            aarch64-darwin = "97d111906d7f653c488a068f871f25022d7db2b4d3e1ee3958bdee7489e942a6";
+          relay = demoTool "moq-relay" "0.22.6" "moq-relay" {
+            x86_64-linux = "469488d3eb38123565f27c93f1fbdfa33c0db43892fd1d030daf4430633387de";
+            aarch64-linux = "47a36af4264b48926f5aa9fdb32ace33c4b20b660dfed3e82194ce2cda3dbc55";
+            aarch64-darwin = "1fc5ed8e9c28374dbb399149855912189e89893d5a0b25036f8e69dfc52a6bf9";
           };
-          cli = demoTool "moq-cli" "0.22.3" "moq" {
-            x86_64-linux = "2154b1d4b1d308d0831a6d68a6353c633ad5cbac394b2cfe146d56f42f5598ec";
-            aarch64-linux = "084b3eb2578a85c62b1733fa95b47f16850acee554ffba0819be88335613e377";
-            aarch64-darwin = "58119c04f7d36845ba69aea975e1f2e34792604a97ea70e7162a38bd52095f08";
+          cli = demoTool "moq-cli" "0.22.11" "moq" {
+            x86_64-linux = "b28eebb8879a97db09ddf5bc64f2514b65ca719dcc2728321a31669202b798f2";
+            aarch64-linux = "d8713405d9d22bb00872bddb6815cc1c015b5422b0f8e7ace0169cd8e2596561";
+            aarch64-darwin = "6cbf11d22f789179eb19fbb9b30685916c1d5f14cfabb74d2b7f95f44a2ce2e5";
           };
 
           obs-linked-version = pkgs.obs-studio.version;
@@ -152,6 +152,8 @@
               OBS_LINKED_VERSION = obs-linked-version;
               MOQ_LOCAL = "${moq}";
               MOQ_FFI_DIR = "${moq-ffi-prebuilt}";
+              MOQ_LOCAL_PINNED = "${moq}";
+              MOQ_FFI_DIR_PINNED = "${moq-ffi-prebuilt}";
             };
 
             # plugin/sh/unit.sh compiles with -O0 -Werror, which conflicts with Nix's default _FORTIFY_SOURCE.

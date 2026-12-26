@@ -120,7 +120,7 @@ cd "$SCRIPT_DIR"
 
 echo "Building obs-moq $VERSION for $TARGET (preset: $PRESET)..."
 # Clear cached archive/source choices when changing package inputs.
-CONFIGURE_ARGS=("-DMOQ_LOCAL=${MOQ_LOCAL:-}" -DMOQ_VERSION= "-DMOQ_ARCHIVE_FILE=$MOQ_ARCHIVE_FILE")
+CONFIGURE_ARGS=("-DMOQ_LOCAL=${MOQ_LOCAL:-}" -UMOQ_FFI_DIR -DMOQ_VERSION= "-DMOQ_ARCHIVE_FILE=$MOQ_ARCHIVE_FILE")
 # Stamp the plugin's compiled-in version (project version, macOS Info.plist,
 # Windows resource) to match what we're building, not buildspec.json's 0.0.1.
 if [[ -n "$VERSION" ]]; then

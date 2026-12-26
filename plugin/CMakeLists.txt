@@ -4,14 +4,7 @@ cmake_minimum_required(VERSION 3.28)
 # flake.nix for local dev/CI). Release-only builds clear MOQ_LOCAL and must
 # select a release archive explicitly, so this never silently drifts to an old
 # static version.
-set(_default_moq_local "")
-if(DEFINED ENV{MOQ_LOCAL})
-  set(_default_moq_local "$ENV{MOQ_LOCAL}")
-endif()
-set(MOQ_LOCAL "${_default_moq_local}" CACHE PATH "Path to the moq repo (builds cpp/moq in-tree)")
-if(NOT DEFINED MOQ_FFI_DIR AND DEFINED ENV{MOQ_FFI_DIR} AND NOT "$ENV{MOQ_FFI_DIR}" STREQUAL "")
-  set(MOQ_FFI_DIR "$ENV{MOQ_FFI_DIR}" CACHE PATH "Extracted default-feature moq-ffi native package")
-endif()
+include(cmake/moq-inputs.cmake)
 set(MOQ_VERSION "" CACHE STRING "moq-cpp archive version (required without MOQ_LOCAL)")
 set(MOQ_ARCHIVE_FILE "" CACHE FILEPATH "Local moq-cpp release archive instead of a download")
 if(MOQ_ARCHIVE_FILE)

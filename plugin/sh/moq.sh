@@ -20,12 +20,20 @@ mkdir -p "$repo_root/.tmp/moq-cpp"
 build="$repo_root/.tmp/moq-cpp/build"
 prefix="$repo_root/.tmp/moq-cpp/prefix"
 build_moq_cpp() {
-    cmake -S "$MOQ_LOCAL/cpp/moq" -B "$build" \
-        -DCMAKE_BUILD_TYPE=Debug \
-        -DCMAKE_INSTALL_LIBDIR=lib \
-        "-DMOQ_FFI_DIR=${MOQ_FFI_DIR:-}"
+    # CMake binds the cache to a source directory, which can change between calls.
+    cmake --fresh -S "$MOQ_LOCAL/cpp/moq" -B "$build" \
+        -C "$repo_root/plugin/cmake/moq-inputs.cmake" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_LIBDIR=lib
     cmake --build "$build" --config Release
+    ffi_dir=$(sed -n 's/^MOQ_FFI_DIR:PATH=//p' "$build/CMakeCache.txt")
+    stamp="$prefix/.moq-inputs"
+    inputs="MOQ_LOCAL=$MOQ_LOCAL"$'\n'"MOQ_FFI_DIR=$ffi_dir"
+    if [[ ! -f "$stamp" ]] || [[ "$(cat "$stamp")" != "$inputs" ]]; then
+        rm -rf "$prefix"
+    fi
     cmake --install "$build" --config Release --prefix "$prefix"
+    printf '%s\n' "$inputs" >"$stamp"
 }
 # plugin-compile and plugin-unit run concurrently and both call this script; the
 # lock keeps them from rendering into the shared build directory at once.

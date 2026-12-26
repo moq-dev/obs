@@ -21,17 +21,17 @@
     "moq": {
       "flake": false,
       "locked": {
-        "lastModified": 1797012576,
-        "narHash": "sha256-Ld8N4jwqgoZqnmNXclAKM2tHAY601kJtupau1N9Chx8=",
+        "lastModified": 1798264102,
+        "narHash": "sha256-4uo5kXvzQyi/gRvx5RBNdvzoKa4aGYvNUCXh2/s2Sj4=",
         "owner": "moq-dev",
         "repo": "moq",
-        "rev": "31f8d02d86784d4bdad45eb88f029e9b3b1ab83d",
+        "rev": "ce11c2e22a42e97e0fe05038c887615673b7225f",
         "type": "github"
       },
       "original": {
         "owner": "moq-dev",
         "repo": "moq",
-        "rev": "31f8d02d86784d4bdad45eb88f029e9b3b1ab83d",
+        "rev": "ce11c2e22a42e97e0fe05038c887615673b7225f",
         "type": "github"
       }
     },

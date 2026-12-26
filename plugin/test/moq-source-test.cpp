@@ -1789,12 +1789,24 @@ int main()
 			g_candidate = {candidate, false};
 			return true;
 		}));
-		// Each cut opens a group, so each retry starts later than the last.
+		// Wait for the subscription before sending refused packets. Releasing a wanted
+		// producer without finish then reports a track error to the reader.
+		auto demand = TestOk(replacement->demand(), "replacement demand");
+		CHECK(publisher.WriteUntil([&] { return demand->wanted(); }));
+		const int before = g_output_audio;
 		uint64_t bad_us = 1'000'000'000;
 		CHECK(publisher.WriteUntil([&] {
 			TestOk(replacement->write_frame(moq::Frame{BAD_OPUS, Micros(bad_us)}), "replacement frame");
 			TestOk(replacement->cut(), "replacement audio cut");
 			bad_us += 20'000;
+			return g_output_audio >= before + 3;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(!candidate.expired() && ctx->connection->pending_audio == candidate.lock());
+		}
+		replacement.reset();
+		CHECK(publisher.WriteUntil([&] {
 			std::lock_guard<std::mutex> lock(g_candidate_mutex);
 			return g_candidate.failed && candidate.expired();
 		}));
@@ -1837,6 +1849,13 @@ int main()
 		}));
 		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(900'000'000)}), "malformed frame");
 		TestOk(publisher.audio->cut(), "malformed cut");
+		// A later good packet on the same track must still reach OBS.
+		const int audio = g_output_audio;
+		TestOk(publisher.audio->write_frame(moq::Frame{{0xfc, 0xff, 0xfe}, Micros(900'020'000)}), "good frame");
+		TestOk(publisher.audio->cut(), "good cut");
+		CHECK(WaitFor([&] { return g_output_audio > audio; }));
+		// Drop the producer without finishing while the active reader is subscribed.
+		publisher.audio.reset();
 		CHECK(WaitFor([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			return !ctx->connection->audio;
