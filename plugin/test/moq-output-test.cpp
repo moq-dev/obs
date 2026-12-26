@@ -16,6 +16,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <functional>
+#include <future>
+#include <stdexcept>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -50,6 +52,10 @@ std::mutex g_signals_mutex;
 std::vector<RecordedSignal> g_signals;
 std::string g_last_error;
 std::atomic<int> g_begin_capture{0};
+bool g_capture_ok = true;
+bool g_missing_codec = false;
+int g_initialize = 0;
+std::atomic<int> g_output_refs{0};
 // Signals that reached OBS after the output was destroyed, which is a use after free.
 std::atomic<int> g_signals_after_destroy{0};
 std::atomic<bool> g_destroyed{false};
@@ -105,6 +111,19 @@ extern "C" {
 // the OBS and worker threads and mask exactly the races we're looking for.
 void blog(int, const char *, ...) {}
 
+obs_output_t *obs_output_get_ref(obs_output_t *output)
+{
+	if (output)
+		g_output_refs++;
+	return output;
+}
+
+void obs_output_release(obs_output_t *output)
+{
+	if (output)
+		g_output_refs--;
+}
+
 obs_service_t *obs_output_get_service(const obs_output_t *)
 {
 	return reinterpret_cast<obs_service_t *>(0x1);
@@ -117,6 +136,7 @@ bool obs_output_can_begin_data_capture(const obs_output_t *, uint32_t)
 
 bool obs_output_initialize_encoders(obs_output_t *, uint32_t)
 {
+	g_initialize++;
 	return true;
 }
 
@@ -144,7 +164,7 @@ obs_encoder_t *obs_output_get_video_encoder2(const obs_output_t *, size_t idx)
 bool obs_output_begin_data_capture(obs_output_t *, uint32_t)
 {
 	g_begin_capture++;
-	return true;
+	return g_capture_ok;
 }
 
 void obs_output_set_last_error(obs_output_t *, const char *message)
@@ -193,6 +213,8 @@ const char *obs_encoder_get_id(const obs_encoder_t *)
 
 const char *obs_encoder_get_codec(const obs_encoder_t *encoder)
 {
+	if (g_missing_codec)
+		return nullptr;
 	return encoder == AUDIO_ENCODER ? "opus" : "h264";
 }
 
@@ -360,6 +382,9 @@ void reset(std::string url)
 	g_url = std::move(url);
 	g_on_signal = nullptr;
 	g_begin_capture = 0;
+	g_capture_ok = true;
+	g_initialize = 0;
+	g_missing_codec = false;
 	g_settings_ok = true;
 	g_settings_error.clear();
 	g_rate_control = "CBR";
@@ -484,6 +509,13 @@ struct MoQOutputStatsTest {
 	// Runs the continuations already queued, the last that can report once the attempt
 	// is retired.
 	static void Drain(MoQOutput &output) { ::Drain(output.worker); }
+
+	// Hold back queued work while the encoder and Stop run in a known order.
+	static void Block(MoQOutput &output, std::promise<void> &resume)
+	{
+		auto ready = resume.get_future().share();
+		CHECK(output.worker.Executor()([ready] { ready.wait(); }));
+	}
 	static void Disconnect(MoQOutput &output)
 	{
 		std::lock_guard<std::mutex> lock(output.mutex);
@@ -692,8 +724,8 @@ int main()
 			CHECK(!o.IsLiveSession());
 			CHECK(o.GetConnectTime() == 0);
 		}
-		// The destructor stops too, which OBS ignores for an output already stopped.
-		CHECK(signalCount() == 2);
+		// The destructor does not signal an already stopped output.
+		CHECK(signalCount() == 1);
 	}
 	printf("publishes, and hints the cap it set on its encoder: ok\n");
 
@@ -887,7 +919,15 @@ int main()
 		MoQOutput::VideoRate rate;
 		CHECK(o.TryGetVideoRate(&rate));
 		CHECK(rate.target_bps == 800'000);
+		MoQOutputStatsTest::Drain(o);
+		CHECK(!updates().empty() && updates().back() == (Update{VIDEO_ENCODER, "bitrate", 800}));
+		std::promise<void> resume;
+		MoQOutputStatsTest::Block(o, resume);
+		MoQOutputStatsTest::Retarget(o, VIDEO_ENCODER, moq::RateTarget::kEnabled{600'000});
 		o.Stop();
+		CHECK(o.Start());
+		resume.set_value();
+		MoQOutputStatsTest::Drain(o);
 		const auto applied = updates();
 		CHECK(!applied.empty());
 		CHECK(!applied.empty() && applied.back() == (Update{VIDEO_ENCODER, "bitrate", 8000}));
@@ -908,6 +948,7 @@ int main()
 		auto video = videoPacket(keyframe, 0);
 		o.Data(&video);
 		MoQOutputStatsTest::Retarget(o, VIDEO_ENCODER, moq::RateTarget::kEnabled{800'000});
+		MoQOutputStatsTest::Drain(o);
 		o.Stop();
 		const auto applied = updates();
 		CHECK(applied.size() >= 2);
@@ -932,6 +973,7 @@ int main()
 		auto video = videoPacket(keyframe, 0);
 		o.Data(&video);
 		MoQOutputStatsTest::Retarget(o, VIDEO_ENCODER, moq::RateTarget::kEnabled{800'000});
+		MoQOutputStatsTest::Drain(o);
 		o.Stop();
 		const auto applied = updates();
 		CHECK(applied.size() >= 4);
@@ -1186,9 +1228,11 @@ int main()
 	{
 		reset(BAD_URL);
 		g_settings_ok = false;
+		g_rate_control = "CRF";
 		MoQOutput o(nullptr, OUTPUT);
 		CHECK(!o.Start());
 		CHECK(g_begin_capture == 0);
+		CHECK(g_initialize == 0 && g_update_calls == 0);
 		CHECK(signalCount() == 1);
 		CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
 		CHECK(signalAt(0).last_error.find("bind") != std::string::npos);
@@ -1199,6 +1243,7 @@ int main()
 		MoQOutput o(nullptr, OUTPUT);
 		CHECK(!o.Start());
 		CHECK(g_begin_capture == 0);
+		CHECK(g_initialize == 0 && g_update_calls == 0);
 		CHECK(signalCount() == 1);
 		CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
 		CHECK(signalAt(0).last_error.find("congestion") != std::string::npos);
@@ -1391,9 +1436,9 @@ int main()
 				CHECK(o->Start());
 			delete o;
 			g_destroyed = true;
-			// Start, [Start,] and the destructor's stop.
+			// Only the starts may report a failure.
 			const size_t starts = round % 2 ? 2 : 1;
-			CHECK(signalCount() <= starts + 1);
+			CHECK(signalCount() <= starts);
 		}
 		// A late report could only come from a continuation, and the destructor joined the
 		// worker that runs them.
@@ -1401,15 +1446,107 @@ int main()
 	}
 	printf("failures outliving the output: ok\n");
 
-	// An encoder failure stops the output once, with the encode error.
 	{
 		reset(BAD_URL);
+		g_capture_ok = false;
 		MoQOutput o(nullptr, OUTPUT);
+		CHECK(!o.Start());
+		MoQOutputStatsTest::Drain(o);
+		CHECK(o.GetIdentity().empty());
+		CHECK(!o.IsLiveSession());
+		CHECK(signalCount() == 0);
+	}
+	CHECK(signalCount() == 0);
+	printf("failed capture rolls back and destroy never signals: ok\n");
+
+	{
+		TestRelay relay(false);
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		g_missing_codec = true;
+		auto bytes = TestH264Keyframe();
+		auto video = videoPacket(bytes, 0);
+		auto audio = audioPacket(bytes, 0);
+		o.Data(&video);
+		o.Data(&audio);
+		CHECK(o.GetTotalBytes() == 0);
+		g_missing_codec = false;
+		std::promise<void> resume;
+		MoQOutputStatsTest::Block(o, resume);
 		o.Data(nullptr);
+		o.Data(nullptr);
+		o.Data(&video);
+		CHECK(o.GetTotalBytes() == 0);
+		CHECK(signalCount() == 0);
+		resume.set_value();
+		MoQOutputStatsTest::Drain(o);
 		CHECK(signalCount() == 1);
 		CHECK(signalAt(0).code == OBS_OUTPUT_ENCODE_ERROR);
 	}
-	printf("encode error: ok\n");
+	CHECK(signalCount() == 1);
+	printf("null codecs and asynchronous encode error: ok\n");
+
+	{
+		TestRelay relay(false);
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		std::promise<void> resume;
+		MoQOutputStatsTest::Block(o, resume);
+		o.Data(nullptr);
+		o.Stop();
+		CHECK(o.Start());
+		resume.set_value();
+		MoQOutputStatsTest::Drain(o);
+		CHECK(signalCount() == 1 && signalAt(0).code == OBS_OUTPUT_SUCCESS);
+		CHECK(!o.GetIdentity().empty());
+	}
+	CHECK(signalCount() == 1);
+	printf("stop retires queued encode errors before restart: ok\n");
+
+	{
+		// OBS full_stop issues both callbacks, in this order.
+		TestRelay relay(false);
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		o.Stop();
+		o.Data(nullptr);
+		MoQOutputStatsTest::Drain(o);
+		CHECK(signalCount() == 2);
+		CHECK(signalAt(0).code == OBS_OUTPUT_SUCCESS);
+		CHECK(signalAt(1).code == OBS_OUTPUT_ENCODE_ERROR);
+	}
+	printf("forced stop preserves the encode error: ok\n");
+
+	{
+		reset(BAD_URL);
+		MoQOutput o(nullptr, OUTPUT);
+		std::atomic<bool> pinned{false};
+		g_on_signal = [&] {
+			pinned = g_output_refs > 0;
+			// A frontend waiting for the encoder thread must not deadlock
+			// with that thread reporting an error from encoded_packet.
+			std::thread encoder([&] { o.Data(nullptr); });
+			encoder.join();
+		};
+		CHECK(o.Start());
+		CHECK(WaitFor([] { return signalCount() == 1; }));
+		MoQOutputStatsTest::Drain(o);
+		CHECK(pinned);
+		CHECK(signalCount() == 1 && signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
+	}
+	CHECK(g_output_refs == 0);
+	printf("failure pins the output and excludes a racing encode error: ok\n");
+
+	{
+		MoQWorker worker;
+		CHECK(worker.Executor()([] { throw std::runtime_error("worker"); }));
+		CHECK(worker.Executor()([] { throw 1; }));
+		Drain(worker);
+	}
+	printf("worker survives exceptions: ok\n");
 
 	// Join moq-ffi's runtime threads as obs_module_unload does, or one that exited idle is
 	// still unjoined at exit, which ThreadSanitizer reports as a leak.

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <variant>
 #include <vector>
@@ -60,6 +61,10 @@ long long obs_data_get_int(obs_data_t *settings, const char *name)
 
 const char *obs_data_get_string(obs_data_t *settings, const char *name)
 {
+	if (settings->preset == "missing")
+		return nullptr;
+	if (settings->preset == "throws")
+		throw std::runtime_error("preset");
 	return strcmp(name, "preset") == 0 ? settings->preset.c_str() : "";
 }
 
@@ -361,7 +366,24 @@ int main()
 		Encoder encoder(settings);
 		CHECK(encoder.data == nullptr);
 	}
-	printf("refuses an unknown preset: ok\n");
+	for (const char *preset : {"missing", "throws"}) {
+		obs_data settings;
+		settings.preset = preset;
+		Encoder encoder(settings);
+		CHECK(!encoder.data);
+	}
+	{
+		Encoder encoder;
+		encoder_frame frame{};
+		frame.frames = encoder.frame_size;
+		encoder_packet packet{};
+		bool received = true;
+		CHECK(!g_info.encode(encoder.data, nullptr, &packet, &received));
+		CHECK(!received);
+		CHECK(!g_info.encode(encoder.data, &frame, &packet, &received));
+		CHECK(!g_info.get_frame_size(nullptr));
+	}
+	printf("refuses invalid presets and missing frames: ok\n");
 
 	// OBS always hands over a whole frame; a short one means the layouts disagree.
 	{

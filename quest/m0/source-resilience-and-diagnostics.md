@@ -42,6 +42,5 @@ Public API: changes `moq_source` default `url` from `"http://localhost:4443"` to
 
 ## Related
 
-- [Eliminate C/Rust FFI crash hazards, OBS lock inversions, and teardown UAFs in obs-moq](/quest/m0/plugin-ffi-crash-and-lock-safety.md) - fixes `moq_source` timestamp overflow, FFmpeg padding, and video output lock release
 - [Replace OBS source FFmpeg video decoding with moq-video](/quest/m1/obs-moq-video/source.md) - replaces FFmpeg decode in `moq-source.cpp`
 - [Replace moq-source.cpp catalog ranking and audio-switch trimming with moq-ffi](/quest/m1/simplify/source-selection-upstream.md) - simplifies catalog ranking and audio overlap trimming in `moq-source.cpp`

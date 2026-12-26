@@ -46,5 +46,4 @@ Public API: `Obs.configure()` in `@moq/obs` now throws on `moq` destinations tha
 
 ## Related
 
-- [Eliminate C/Rust FFI crash hazards, OBS lock inversions, and teardown UAFs in obs-moq](/quest/m0/plugin-ffi-crash-and-lock-safety.md) - also touches `plugin/src/moq-output.cpp`
 - [Replace MoQDock's parallel streaming engine with OBS's native streaming service](/quest/m1/simplify/thin-moq-dock.md) - removes `moq-error.h` and surfaces `moq::Error::to_string()` verbatim

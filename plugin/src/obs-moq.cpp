@@ -21,7 +21,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <moq/moq.hpp>
 
-#include "logger.h"
+#include "moq-guard.h"
 #include "moq-audio-encoder.h"
 #include "moq-output.h"
 #include "moq-service.h"
@@ -29,13 +29,6 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #ifdef MOQ_FRONTEND_ENABLED
 #include "moq-dock.h"
-#endif
-
-#ifdef _WIN64
-#include <windows.h>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #endif
 
 OBS_DECLARE_MODULE()
@@ -47,33 +40,22 @@ MODULE_EXPORT const char *obs_module_description(void)
 
 bool obs_module_load(void)
 {
-	// On Windows, allocate a console when RUST_LOG=debug *before* initializing
-	// the Rust logger below, so its output binds to a valid stderr. AllocConsole
-	// sets the process std handles, but the C runtime streams must be reopened
-	// onto the console device for that output to be visible.
-#ifdef _WIN64
-	const char *logLevel = std::getenv("RUST_LOG");
-	if (logLevel && strcmp(logLevel, "debug") == 0) {
-		AllocConsole();
-		freopen("CONOUT$", "w", stdout);
-		freopen("CONOUT$", "w", stderr);
-	}
-#endif
+	return MoQGuard([] {
+		// Use RUST_LOG env var for more verbose output
+		if (auto logging = moq::log_level("info"); !logging)
+			LOG_WARNING("MoQ logging unavailable: %s", logging.error().to_string().c_str());
 
-	// Use RUST_LOG env var for more verbose output
-	if (auto logging = moq::log_level("info"); !logging)
-		LOG_WARNING("MoQ logging unavailable: %s", logging.error().to_string().c_str());
-
-	register_moq_audio_encoder();
-	register_moq_output();
-	register_moq_service();
-	register_moq_source();
+		register_moq_audio_encoder();
+		register_moq_output();
+		register_moq_service();
+		register_moq_source();
 
 #ifdef MOQ_FRONTEND_ENABLED
-	register_moq_dock();
+		register_moq_dock();
 #endif
 
-	return true;
+		return true;
+	});
 }
 
 // OBS unloads modules after it has destroyed every output and source, so none of
@@ -83,6 +65,6 @@ bool obs_module_load(void)
 void obs_module_unload(void)
 {
 	LOG_INFO("Stopping the MoQ runtime");
-	moq::shutdown();
+	MoQGuard([] { moq::shutdown(); });
 	LOG_INFO("MoQ runtime stopped");
 }

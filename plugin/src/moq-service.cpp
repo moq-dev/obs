@@ -2,7 +2,7 @@
 #include "moq-service.h"
 #include "moq-encoder-latency.h"
 #include "moq-settings.h"
-#include "logger.h"
+#include "moq-guard.h"
 
 #ifdef MOQ_FRONTEND_API
 #include <obs-frontend-api.h>
@@ -23,9 +23,9 @@ void MoQService::Update(obs_data_t *settings)
 {
 	// Show the effective idle timeout mode in the properties page.
 	MoQSettings::Migrate(settings);
-	server = obs_data_get_string(settings, "server");
-	path = obs_data_get_string(settings, "key");
-	token = obs_data_get_string(settings, "bearer_token");
+	server = MoQString(settings, "server");
+	path = MoQString(settings, "key");
+	token = MoQString(settings, "bearer_token");
 }
 
 obs_properties_t *MoQService::Properties()
@@ -108,31 +108,31 @@ void register_moq_service()
 		return "MoQ (Debug)";
 	};
 	info.create = [](obs_data_t *settings, obs_service_t *service) -> void * {
-		return new MoQService(settings, service);
+		return settings && service ? MoQGuard([&] { return new MoQService(settings, service); }) : nullptr;
 	};
 	info.destroy = [](void *priv_data) {
-		delete static_cast<MoQService *>(priv_data);
+		MoQGuard([&] { delete static_cast<MoQService *>(priv_data); });
 	};
 	info.update = [](void *priv_data, obs_data_t *settings) {
-		static_cast<MoQService *>(priv_data)->Update(settings);
+		if (priv_data && settings)
+			MoQGuard([&] { static_cast<MoQService *>(priv_data)->Update(settings); });
 	};
 	info.get_properties = [](void *) -> obs_properties_t * {
-		return MoQService::Properties();
+		return MoQGuard(MoQService::Properties);
 	};
-	info.get_defaults = [](obs_data_t *settings) {
-		MoQService::Defaults(settings);
-	};
+	info.get_defaults = MoQCallback<MoQService::Defaults>;
 	info.get_protocol = [](void *) -> const char * {
 		return "MoQ";
 	};
 	info.get_url = [](void *priv_data) -> const char * {
-		return static_cast<MoQService *>(priv_data)->server.c_str();
+		return priv_data ? MoQGuard([&] { return static_cast<MoQService *>(priv_data)->server.c_str(); })
+				 : nullptr;
 	};
 	info.get_output_type = [](void *) -> const char * {
 		return "moq_output";
 	};
 	info.apply_encoder_settings = [](void *, obs_data_t *video_settings, obs_data_t *audio_settings) {
-		MoQService::ApplyEncoderSettings(video_settings, audio_settings);
+		MoQGuard([&] { MoQService::ApplyEncoderSettings(video_settings, audio_settings); });
 	};
 	info.get_supported_video_codecs = [](void *) -> const char ** {
 		return video_codecs;
@@ -141,10 +141,15 @@ void register_moq_service()
 		return audio_codecs;
 	};
 	info.can_try_to_connect = [](void *priv_data) -> bool {
-		return static_cast<MoQService *>(priv_data)->CanTryToConnect();
+		return priv_data ? MoQGuard([&] { return static_cast<MoQService *>(priv_data)->CanTryToConnect(); })
+				 : false;
 	};
 	info.get_connect_info = [](void *priv_data, uint32_t type) -> const char * {
-		return static_cast<MoQService *>(priv_data)->GetConnectInfo((enum obs_service_connect_info)type);
+		return priv_data ? MoQGuard([&] {
+			return static_cast<MoQService *>(priv_data)->GetConnectInfo(
+				(enum obs_service_connect_info)type);
+		})
+				 : nullptr;
 	};
 	obs_register_service(&info);
 }

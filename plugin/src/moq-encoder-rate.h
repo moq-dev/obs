@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
-#include <obs-data.h>
+#include "moq-guard.h"
 #include <cctype>
 #include <cstdlib>
 #include <sstream>
@@ -48,7 +48,7 @@ struct MoQPeak {
 // The peak these encoder settings configure, with a null key when they configure none.
 inline MoQPeak EncoderPeak(const std::string &id, obs_data_t *settings)
 {
-	const std::string rate_control = obs_data_get_string(settings, "rate_control");
+	const std::string rate_control = MoQString(settings, "rate_control");
 	const char *key = EncoderPeakKey(id, rate_control);
 	if (!key)
 		return {};
@@ -73,7 +73,7 @@ inline bool IsNvenc(const std::string &id)
 inline long long ConfiguredCapKbps(const std::string &id, obs_data_t *settings)
 {
 	if (IsNvenc(id)) {
-		const std::string rate_control = Upper(obs_data_get_string(settings, "rate_control"));
+		const std::string rate_control = Upper(MoQString(settings, "rate_control"));
 		const long long peak = obs_data_get_int(settings, "max_bitrate");
 		if ((rate_control == "VBR" || rate_control == "CQVBR") && peak > 0)
 			return peak;
@@ -94,8 +94,7 @@ inline long long RunningCapKbps(const std::string &id, obs_data_t *settings)
 		if (obs_data_get_bool(settings, "use_bufsize") && obs_data_get_int(settings, "buffer_size") <= 0)
 			return 0;
 		// Only VBR reads the CRF: ABR and CBR zero it.
-		if (Upper(obs_data_get_string(settings, "rate_control")) == "VBR" &&
-		    obs_data_get_int(settings, "crf") <= 0)
+		if (Upper(MoQString(settings, "rate_control")) == "VBR" && obs_data_get_int(settings, "crf") <= 0)
 			return 0;
 	}
 	return peak.kbps;
@@ -132,7 +131,7 @@ inline std::vector<std::string> RateOptions(const std::string &id, obs_data_t *s
 		return found;
 	const bool x264 = id == "obs_x264";
 	const bool vaapi = IsVaapi(id);
-	std::istringstream input(obs_data_get_string(settings, key));
+	std::istringstream input(MoQString(settings, key));
 	std::string option;
 	while (input >> option) {
 		std::string name = option.substr(0, option.find('='));
@@ -183,7 +182,7 @@ struct MoQCap {
 inline MoQCap EnforceCap(const std::string &id, obs_data_t *read, obs_data_t *write, long long cap_kbps)
 {
 	MoQCap result;
-	const std::string before = obs_data_get_string(read, "rate_control");
+	const std::string before = MoQString(read, "rate_control");
 	const std::string mode = Upper(before);
 	const long long average = obs_data_get_int(read, "bitrate");
 	const bool use_bufsize = obs_data_get_bool(read, "use_bufsize");
@@ -245,6 +244,6 @@ inline bool ApplyEncoderRate(const std::string &id, obs_data_t *settings, long l
 {
 	obs_data_set_string(settings, "rate_control", "");
 	EnforceCap(id, settings, settings, cap_kbps);
-	return EncoderPeakKey(id, obs_data_get_string(settings, "rate_control")) != nullptr &&
-	       Upper(obs_data_get_string(settings, "rate_control")) != "CBR";
+	return EncoderPeakKey(id, MoQString(settings, "rate_control")) != nullptr &&
+	       Upper(MoQString(settings, "rate_control")) != "CBR";
 }

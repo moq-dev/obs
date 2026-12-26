@@ -4,11 +4,11 @@
 #include <util/platform.h>
 #include <util/darray.h>
 #include <util/dstr.h>
-#include <util/util_uint64.h>
 
 #include <moq/moq.hpp>
 
 #include <algorithm>
+#include <climits>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -85,14 +85,45 @@ namespace {
 
 struct moq_source;
 
-// A track timestamp in the nanoseconds OBS stamps media with, floored when the scale does not
-// divide a second evenly into nanoseconds. Decoded media is always scaled; an unscaled group
-// key has no time, so it maps to zero rather than dividing by a missing scale.
-static uint64_t moq_source_nanoseconds(const moq::Timestamp &timestamp)
+// Floor to OBS nanoseconds, which must also fit a signed FFmpeg PTS. Unscaled
+// group keys have no media time. Avoid even intermediate overflow on every ABI.
+static std::optional<uint64_t> moq_source_nanoseconds(const moq::Timestamp &timestamp)
 {
-	if (!timestamp.scale)
-		return 0;
-	return util_mul_div64(timestamp.value, 1'000'000'000, *timestamp.scale);
+	constexpr uint64_t ns = 1'000'000'000;
+	if (!timestamp.scale || !*timestamp.scale)
+		return std::nullopt;
+	const uint64_t scale = *timestamp.scale;
+	const uint64_t whole = timestamp.value / scale;
+	if (whole > INT64_MAX / ns)
+		return std::nullopt;
+	const uint64_t rem = timestamp.value % scale;
+	uint64_t fraction = 0;
+	if (rem <= UINT64_MAX / ns) {
+		fraction = rem * ns / scale;
+	} else {
+		// Long multiplication of rem * ns, keeping the quotient and the
+		// remainder separately. Both addends are below scale, so at most
+		// one carry is needed, even when scale itself is UINT64_MAX.
+		uint64_t rest = 0;
+		auto add = [&](uint64_t value) {
+			if (rest >= scale - value) {
+				rest -= scale - value;
+				++fraction;
+			} else {
+				rest += value;
+			}
+		};
+		for (uint64_t bit = 1ULL << 29; bit; bit >>= 1) {
+			fraction *= 2;
+			add(rest);
+			if (ns & bit)
+				add(rem);
+		}
+	}
+	const uint64_t result = whole * ns + fraction;
+	if (result > INT64_MAX)
+		return std::nullopt;
+	return result;
 }
 
 enum class Decoded { Pending, Ready, Failed };
@@ -111,6 +142,7 @@ struct VideoDecoder {
 	uint32_t consecutive_decode_errors = 0;
 	obs_source_frame frame = {};
 	uint8_t *frame_buffer = nullptr;
+	std::vector<uint8_t> packet_buffer;
 
 	~VideoDecoder()
 	{
@@ -270,7 +302,7 @@ static void moq_source_subscribe_audio(struct moq_source *ctx, const std::shared
 				       const moq::Catalog &catalog);
 static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				 const std::shared_ptr<AudioSelection> &selection);
-static Sent moq_source_send_packet(VideoDecoder &decoder, const moq::MediaFrame &frame_data);
+static Sent moq_source_send_packet(VideoDecoder &decoder, const moq::MediaFrame &frame_data, uint64_t pts);
 static Decoded moq_source_receive_frame(VideoDecoder &decoder);
 
 // Wraps a continuation so it runs under ctx->mutex, and only while `conn` is still
@@ -307,7 +339,9 @@ moq_source_identity_current(struct moq_source *ctx, const std::shared_ptr<Connec
 
 static void *moq_source_create(obs_data_t *settings, obs_source_t *source)
 {
-	auto *ctx = new moq_source();
+	if (!source)
+		return nullptr;
+	auto ctx = std::make_unique<moq_source>();
 	ctx->source = source;
 	obs_audio_info audio = {};
 	if (obs_get_audio_info(&audio))
@@ -317,9 +351,9 @@ static void *moq_source_create(obs_data_t *settings, obs_source_t *source)
 
 	// Load settings from OBS - this will auto-connect if settings are valid
 	// (moq_source_update detects settings changed from empty and reconnects)
-	moq_source_update(ctx, settings);
+	moq_source_update(ctx.get(), settings);
 
-	return ctx;
+	return ctx.release();
 }
 
 static void moq_source_destroy(void *data)
@@ -347,6 +381,8 @@ static void moq_source_update(void *data, obs_data_t *settings)
 {
 	auto *ctx = static_cast<struct moq_source *>(data);
 
+	if (!settings)
+		return;
 	const char *url_value = obs_data_get_string(settings, "url");
 	const char *broadcast_value = obs_data_get_string(settings, "broadcast");
 	const std::string url = url_value ? url_value : "";
@@ -382,10 +418,8 @@ static void moq_source_update(void *data, obs_data_t *settings)
 		moq_source_reconnect(ctx);
 	} else if (settings_changed && !valid) {
 		LOG_INFO("Settings changed but invalid - disconnecting");
-		{
-			std::lock_guard<std::mutex> lock(ctx->mutex);
-			moq_source_disconnect_locked(ctx);
-		}
+		std::lock_guard<std::mutex> lock(ctx->mutex);
+		moq_source_disconnect_locked(ctx);
 		moq_source_blank_video(ctx);
 	}
 }
@@ -441,6 +475,8 @@ static void moq_source_reconnect(struct moq_source *ctx)
 
 	// Blank video while reconnecting to avoid showing stale frames
 	moq_source_blank_video(ctx);
+	if (ctx->connection || ctx->url.empty())
+		return; // An update re-entered while blanking.
 
 	if (!ctx->token.empty()) {
 		const auto scheme = ctx->url.substr(0, ctx->url.find(':'));
@@ -642,6 +678,8 @@ static void moq_source_on_catalog(struct moq_source *ctx, const std::shared_ptr<
 	// Audio and video are independent catalog sections. Attempt both from this
 	// update, even when either rendition is absent or unsupported.
 	moq_source_subscribe_video(ctx, conn, **result);
+	if (conn != ctx->connection)
+		return;
 	moq_source_subscribe_audio(ctx, conn, **result);
 	moq_source_next_catalog(ctx, conn);
 }
@@ -766,6 +804,15 @@ static void moq_source_read_track(struct moq_source *ctx, const std::shared_ptr<
 						ctx, conn, track, moq_source_on_frame));
 }
 
+// The caller holds the source mutex. OBS can re-enter update while copying
+// a picture or clearing the preview. Reacquire even if a callback throws.
+static void moq_source_present_locked(moq_source *ctx, const obs_source_frame *frame)
+{
+	ctx->mutex.unlock();
+	MoQGuard([&] { obs_source_output_video(ctx->source, frame); });
+	ctx->mutex.lock();
+}
+
 // Hands OBS every picture the decoder has ready, in presentation order. False when a
 // picture failed to decode or convert.
 static bool moq_source_output_video(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
@@ -778,10 +825,18 @@ static bool moq_source_output_video(struct moq_source *ctx, const std::shared_pt
 		case Decoded::Failed:
 			return false;
 		case Decoded::Ready:
-			// Commit only after decode and conversion succeed, under the same lock as output.
+			// The continuation owns the track and its pixels until OBS returns.
 			if (track == conn->pending_video)
 				conn->video = std::move(conn->pending_video);
-			obs_source_output_video(ctx->source, &track->video_decoder->frame);
+			moq_source_present_locked(ctx, &track->video_decoder->frame);
+			if (ctx->connection != conn) {
+				// An update could have blanked before OBS copied this last
+				// picture. The replacement cannot output until this worker returns.
+				moq_source_blank_video(ctx);
+				return false;
+			}
+			if (conn->video != track)
+				return false;
 			break;
 		}
 	}
@@ -795,6 +850,8 @@ static void moq_source_drain_video(struct moq_source *ctx, const std::shared_ptr
 	int ended = avcodec_send_packet(codec, nullptr);
 	if (ended == AVERROR(EAGAIN)) {
 		moq_source_output_video(ctx, conn, track);
+		if (ctx->connection != conn)
+			return;
 		ended = avcodec_send_packet(codec, nullptr);
 	}
 	if (ended == 0)
@@ -836,10 +893,18 @@ static void moq_source_on_frame(struct moq_source *ctx, const std::shared_ptr<Co
 		return;
 	}
 	const auto *read = std::get_if<moq::MediaRead::kFrame>(&variant);
-	if (!read || (decoder.end_ns && moq_source_nanoseconds(read->frame.timestamp) >= *decoder.end_ns)) {
+	const auto frame_ns = read ? moq_source_nanoseconds(read->frame.timestamp) : std::nullopt;
+	if (read && !frame_ns) {
+		LOG_WARNING("Dropping video frame with invalid timestamp");
+		moq_source_read_track(ctx, conn, track);
+		return;
+	}
+	if (!read || (decoder.end_ns && *frame_ns >= *decoder.end_ns)) {
 		// A gap loses references immediately. An end does so only at the fresh encoder,
 		// after all old tail packets below its endpoint have entered the decoder.
 		moq_source_drain_video(ctx, conn, track);
+		if (ctx->connection != conn)
+			return;
 		avcodec_flush_buffers(decoder.codec_ctx);
 		decoder.got_keyframe = false;
 		decoder.end_ns.reset();
@@ -848,14 +913,18 @@ static void moq_source_on_frame(struct moq_source *ctx, const std::shared_ptr<Co
 		moq_source_read_track(ctx, conn, track);
 		return;
 	}
-	Sent sent = moq_source_send_packet(*track->video_decoder, read->frame);
+	Sent sent = moq_source_send_packet(decoder, read->frame, *frame_ns);
 	bool drained = true;
 	if (sent == Sent::Full) {
 		// A drain that failed partway left pictures behind; take them so the packet fits.
 		drained = moq_source_output_video(ctx, conn, track);
-		sent = moq_source_send_packet(*track->video_decoder, read->frame);
+		if (ctx->connection != conn)
+			return;
+		sent = moq_source_send_packet(decoder, read->frame, *frame_ns);
 	}
 	const bool decoded = sent == Sent::Accepted && moq_source_output_video(ctx, conn, track) && drained;
+	if (ctx->connection != conn)
+		return;
 	if (!decoded && track == conn->pending_video) {
 		moq_source_discard_candidate(conn, track);
 		return;
@@ -933,7 +1002,13 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 	}
 	const uint64_t frames = plane / sizeof(float);
 	// The same broadcast timeline video stamps, in the nanoseconds OBS expects.
-	const uint64_t timestamp = moq_source_nanoseconds(frame.timestamp);
+	const auto ns = moq_source_nanoseconds(frame.timestamp);
+	if (!ns) {
+		LOG_WARNING("Dropping audio frame with invalid timestamp");
+		moq_source_read_audio(ctx, conn, track);
+		return false;
+	}
+	const uint64_t timestamp = *ns;
 	// A candidate's Latest join reaches back over audio the rendition it replaces already
 	// output, so it resumes where that ended, fixed at its first decoded frame: the old one holds
 	// its output from then, or a candidate trailing it would never catch up. Only the same
@@ -1263,8 +1338,7 @@ static void moq_source_disconnect_locked(struct moq_source *ctx)
 // Blanks the video preview by outputting a NULL frame
 static void moq_source_blank_video(struct moq_source *ctx)
 {
-	// Passing NULL to obs_source_output_video clears the current frame
-	obs_source_output_video(ctx->source, NULL);
+	moq_source_present_locked(ctx, nullptr);
 	LOG_DEBUG("Video preview blanked");
 }
 
@@ -1303,12 +1377,18 @@ static std::unique_ptr<VideoDecoder> moq_source_prepare_decoder(const moq::Video
 	// Use codec description as extradata (contains SPS/PPS for H.264, VPS/SPS/PPS for HEVC, etc.)
 	if (config.description && !config.description->empty()) {
 		const auto &description = *config.description;
+		if (description.size() > static_cast<size_t>(INT_MAX) - AV_INPUT_BUFFER_PADDING_SIZE) {
+			LOG_ERROR("Codec description is too large");
+			return nullptr;
+		}
 		decoder->codec_ctx->extradata =
 			(uint8_t *)av_mallocz(description.size() + AV_INPUT_BUFFER_PADDING_SIZE);
-		if (decoder->codec_ctx->extradata) {
-			memcpy(decoder->codec_ctx->extradata, description.data(), description.size());
-			decoder->codec_ctx->extradata_size = static_cast<int>(description.size());
+		if (!decoder->codec_ctx->extradata) {
+			LOG_ERROR("Failed to allocate codec description");
+			return nullptr;
 		}
+		memcpy(decoder->codec_ctx->extradata, description.data(), description.size());
+		decoder->codec_ctx->extradata_size = static_cast<int>(description.size());
 	}
 
 	// Packets carry the frame's timestamp in OBS's nanoseconds, which the decoder hands back
@@ -1327,7 +1407,7 @@ static std::unique_ptr<VideoDecoder> moq_source_prepare_decoder(const moq::Video
 // Feeds one frame to the decoder.
 //
 // NOTE: Caller must hold ctx->mutex when calling this function.
-static Sent moq_source_send_packet(VideoDecoder &decoder, const moq::MediaFrame &frame_data)
+static Sent moq_source_send_packet(VideoDecoder &decoder, const moq::MediaFrame &frame_data, uint64_t pts)
 {
 	if (!decoder.codec_ctx)
 		return Sent::Failed;
@@ -1335,6 +1415,11 @@ static Sent moq_source_send_packet(VideoDecoder &decoder, const moq::MediaFrame 
 	// FFmpeg reads an empty packet as end of stream and would drain the decoder.
 	if (frame_data.payload.empty())
 		return Sent::Accepted;
+
+	if (frame_data.payload.size() > static_cast<size_t>(INT_MAX) - AV_INPUT_BUFFER_PADDING_SIZE) {
+		LOG_ERROR("Dropping oversized video packet: %zu bytes", frame_data.payload.size());
+		return Sent::Failed;
+	}
 
 	// Skip non-keyframes until we get the first one
 	if (!decoder.got_keyframe && !frame_data.keyframe) {
@@ -1359,17 +1444,21 @@ static Sent moq_source_send_packet(VideoDecoder &decoder, const moq::MediaFrame 
 		decoder.consecutive_decode_errors = 0;
 	}
 
+	decoder.packet_buffer.resize(frame_data.payload.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+	memcpy(decoder.packet_buffer.data(), frame_data.payload.data(), frame_data.payload.size());
+	memset(decoder.packet_buffer.data() + frame_data.payload.size(), 0, AV_INPUT_BUFFER_PADDING_SIZE);
+
 	// Create AVPacket from frame data
 	AVPacket *packet = av_packet_alloc();
 	if (!packet) {
 		return Sent::Failed;
 	}
 
-	packet->data = const_cast<uint8_t *>(frame_data.payload.data());
+	packet->data = decoder.packet_buffer.data();
 	packet->size = static_cast<int>(frame_data.payload.size());
 	// The decoder hands this back on the picture it belongs to. Decode order has no
 	// timestamp of its own here, so dts stays unset.
-	packet->pts = static_cast<int64_t>(moq_source_nanoseconds(frame_data.timestamp));
+	packet->pts = static_cast<int64_t>(pts);
 
 	// Send packet to decoder
 	int ret = avcodec_send_packet(decoder.codec_ctx, packet);
@@ -1437,7 +1526,7 @@ static Decoded moq_source_receive_frame(VideoDecoder &decoder)
 	// Successfully decoded a frame - reset error counter
 	decoder.consecutive_decode_errors = 0;
 
-	if (frame->best_effort_timestamp == AV_NOPTS_VALUE) {
+	if (frame->best_effort_timestamp < 0) {
 		LOG_ERROR("Decoded video frame has no timestamp");
 		av_frame_free(&frame);
 		return Decoded::Failed;
@@ -1561,11 +1650,13 @@ void register_moq_source()
 	info.get_name = [](void *) -> const char * {
 		return "MoQ Source";
 	};
-	info.create = moq_source_create;
-	info.destroy = moq_source_destroy;
-	info.update = moq_source_update;
-	info.get_defaults = moq_source_get_defaults;
-	info.get_properties = moq_source_properties;
+	info.create = MoQCallback<moq_source_create>;
+	info.destroy = MoQCallback<moq_source_destroy>;
+	info.update = MoQCallback<moq_source_update>;
+	info.get_defaults = MoQCallback<moq_source_get_defaults>;
+	info.get_properties = [](void *data) {
+		return MoQGuard([&] { return moq_source_properties(data); });
+	};
 
 	obs_register_source(&info);
 }

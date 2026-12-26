@@ -131,7 +131,7 @@ std::string CapEncoders(obs_output_t *output)
 			if (running <= 0)
 				return std::string("Video encoder ") + id +
 				       " is already running without a bitrate cap (rate control " +
-				       obs_data_get_string(settings, "rate_control") +
+				       MoQString(settings, "rate_control") +
 				       "). Stop the recording first, or give it its own encoder.";
 			for (const std::string &option : RateOptions(id, settings))
 				LOG_WARNING("Video encoder %s: %s %s can override its %lld kbps cap", id,
@@ -167,23 +167,21 @@ bool BitrateDriven(const std::string &rate_control)
 
 } // namespace
 
-MoQOutput::MoQOutput(obs_data_t *, obs_output_t *output) : output(output), path(), total_bytes_sent(0) {}
+MoQOutput::MoQOutput(obs_data_t *, obs_output_t *output) : output(output), total_bytes_sent(0) {}
 
 MoQOutput::~MoQOutput()
 {
 	// Retires the attempt, so a continuation that is already queued won't signal a
 	// stop on an output that is going away.
-	Stop();
+	MoQGuard([&] { Stop(false); });
 
-	// Wait out the drains: OBS unloads the module, stopping the runtime, right
-	// after destroying its outputs on exit. moq-ffi bounds each drain to about a second.
-	std::vector<moq::Future<void>> drains;
-	{
-		std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
-		drains.swap(draining);
+	// Allow twice moq-ffi's usual one-second drain for all sessions together.
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	for (auto &drain : draining) {
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= deadline || drain.closed.wait_for(deadline - now) != std::future_status::ready)
+			MoQGuard([&] { drain.session->cancel(0); });
 	}
-	for (auto &drain : drains)
-		drain.wait();
 
 	// Drops whatever is still queued and waits out a continuation in flight, which
 	// may be parked on signal_mutex; so this must not hold it. Nothing touches this
@@ -191,17 +189,16 @@ MoQOutput::~MoQOutput()
 	worker.Stop();
 }
 
-template<typename Output, typename Callback>
-std::function<void(Output)> MoQOutput::Current(const std::shared_ptr<Attempt> &current, Callback callback)
+template<typename Callback> auto MoQOutput::Current(std::weak_ptr<Attempt> weak, Callback callback)
 {
-	return [this, weak = std::weak_ptr<Attempt>(current), callback = std::move(callback)](Output output) {
-		// Held across the check and whatever the callback reports, so a Stop() can't
-		// retire the attempt in between.
-		std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
+	return [this, weak, callback = std::move(callback)](auto... args) {
+		// A failing callback pins OBS in the retired attempt. Release it after
+		// unlocking, so synchronous destruction cannot free a held mutex.
 		auto current = weak.lock();
+		std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
 		if (!current || current != attempt)
 			return;
-		callback(current, std::move(output));
+		callback(current, std::move(args)...);
 	};
 }
 
@@ -225,21 +222,8 @@ bool MoQOutput::Start()
 		return false;
 	}
 
-	// The cap goes on before initialization, which reads the settings it builds the encoder from.
-	const std::string uncapped = CapEncoders(output);
-	if (!uncapped.empty()) {
-		LOG_ERROR("%s", uncapped.c_str());
-		obs_output_set_last_error(output, uncapped.c_str());
-		return false;
-	}
-
-	if (!obs_output_initialize_encoders(output, 0)) {
-		LOG_ERROR("Failed to initialize encoders");
-		return false;
-	}
-
 	const char *server_value = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_SERVER_URL);
-	const std::string server = server_value ? server_value : "";
+	std::string server = server_value ? server_value : "";
 	if (server.empty()) {
 		LOG_ERROR("Server URL is empty");
 		std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
@@ -249,7 +233,7 @@ bool MoQOutput::Start()
 
 	// Path (broadcast name) is optional; an empty string publishes to the unnamed broadcast.
 	const char *path_value = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_STREAM_KEY);
-	path = path_value ? path_value : "";
+	const std::string path = path_value ? path_value : "";
 
 	bool found_encoder = false;
 	for (uint32_t idx = 0; idx < MAX_OUTPUT_VIDEO_ENCODERS; idx++) {
@@ -306,9 +290,23 @@ bool MoQOutput::Start()
 		return false;
 	}
 
+	// The cap goes on before initialization, which reads the settings it builds the encoder from.
+	const std::string uncapped = CapEncoders(output);
+	if (!uncapped.empty()) {
+		LOG_ERROR("%s", uncapped.c_str());
+		obs_output_set_last_error(output, uncapped.c_str());
+		return false;
+	}
+
+	if (!obs_output_initialize_encoders(output, 0)) {
+		LOG_ERROR("Failed to initialize encoders");
+		return false;
+	}
+
 	auto next = std::make_shared<Attempt>();
 	next->client = client;
 	next->url = server;
+	auto next_identity = (*next_route)->identity()->text();
 
 	LOG_INFO("Connecting to MoQ server: %s", MoQRedactUrl(server).c_str());
 
@@ -319,28 +317,34 @@ bool MoQOutput::Start()
 	// normal active-output path.
 	std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
 
+	// Finish allocating the connection and its callback before publishing the
+	// attempt. A setup exception then leaves only local state to release.
+	next->started = std::chrono::steady_clock::now();
+	next->pending = next->client->connect(server).then(
+		worker.Executor(), Current(next, [this](const std::shared_ptr<Attempt> &current, auto result) {
+			OnConnect(current, std::move(result));
+		}));
+
 	attempt = next;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		url = server;
-		identity = (*next_route)->identity()->text();
+		url = std::move(server);
+		identity = std::move(next_identity);
 	}
 	{
 		std::lock_guard<std::mutex> lock(media_mutex);
+		publishing = next;
+		encode_error = false;
 		origin = next_origin;
 		route = *next_route;
 		broadcast = next_broadcast;
 	}
 
-	// NOTE: You could publish the same broadcasts to multiple sessions if you want (redundant ingest).
-	next->started = std::chrono::steady_clock::now();
-	next->pending = next->client->connect(server).then(
-		worker.Executor(), Current<moq::expected<std::shared_ptr<moq::Session>>>(
-					   next, [this](const std::shared_ptr<Attempt> &current, auto result) {
-						   OnConnect(current, std::move(result));
-					   }));
-
-	obs_output_begin_data_capture(output, 0);
+	if (!obs_output_begin_data_capture(output, 0)) {
+		LOG_ERROR("Failed to begin data capture");
+		Reset();
+		return false;
+	}
 
 	return true;
 }
@@ -369,10 +373,9 @@ void MoQOutput::WatchState(const std::shared_ptr<Attempt> &current)
 {
 	current->pending = current->session->state_changed(current->revision)
 				   .then(worker.Executor(),
-					 Current<moq::expected<moq::ConnectionState>>(
-						 current, [this](const std::shared_ptr<Attempt> &current, auto result) {
-							 OnState(current, std::move(result));
-						 }));
+					 Current(current, [this](const std::shared_ptr<Attempt> &current, auto result) {
+						 OnState(current, std::move(result));
+					 }));
 }
 
 void MoQOutput::OnState(const std::shared_ptr<Attempt> &current, moq::expected<moq::ConnectionState> result)
@@ -411,6 +414,14 @@ void MoQOutput::OnState(const std::shared_ptr<Attempt> &current, moq::expected<m
 
 void MoQOutput::Fail(const std::shared_ptr<Attempt> &current, const moq::Error &error)
 {
+	current->signalling = output;
+	if (!current->signalling)
+		return;
+	{
+		std::lock_guard<std::mutex> lock(media_mutex);
+		++encode_generation;
+		encode_error = true;
+	}
 	const std::string reason = error.to_string();
 	bool was_connected = false;
 
@@ -442,13 +453,13 @@ void MoQOutput::Stop(bool signal)
 {
 	std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
 
-	Reset();
+	Reset(signal);
 
 	if (signal)
 		obs_output_signal_stop(output, OBS_OUTPUT_SUCCESS);
 }
 
-void MoQOutput::Reset()
+void MoQOutput::Reset(bool preserve_encode_error)
 {
 	// Excludes a continuation's report: retiring the attempt and signalling a
 	// failure must not interleave, or a stop that already happened gets followed by
@@ -476,7 +487,7 @@ void MoQOutput::Reset()
 	// reads back as the configured rate. Restored after media_mutex is released:
 	// an idle encoder applies the update inline.
 	struct Restore {
-		OBSEncoder encoder;
+		OBSWeakEncoder encoder;
 		const char *key;
 		uint64_t bitrate_bps;
 		long long average_kbps;
@@ -484,14 +495,16 @@ void MoQOutput::Reset()
 	std::vector<Restore> restore;
 
 	std::unique_lock<std::mutex> lock(media_mutex);
+	publishing.reset();
+	if (!preserve_encode_error) {
+		++encode_generation;
+		encode_error = true;
+	}
 	for (auto &[encoder, track] : video_tracks) {
 		if (track.producer)
 			track.producer->finish();
-		if (track.rate && track.applied_bps != track.bitrate_bps) {
-			if (OBSEncoder strong = OBSGetStrongRef(track.encoder))
-				restore.push_back(
-					{std::move(strong), track.rate_key, track.bitrate_bps, track.average_kbps});
-		}
+		if (track.retuned)
+			restore.push_back({track.encoder, track.rate_key, track.bitrate_bps, track.average_kbps});
 	}
 	video_tracks.clear();
 
@@ -509,6 +522,7 @@ void MoQOutput::Reset()
 	broadcast.reset();
 	route.reset();
 	origin.reset();
+	lock.unlock();
 
 	// The session owns the drain after this request, even if the output dies now.
 	// Keep a waiter only so the destructor can hold off module unload, which
@@ -516,18 +530,18 @@ void MoQOutput::Reset()
 	if (retired) {
 		retired->shutdown();
 		draining.erase(std::remove_if(draining.begin(), draining.end(),
-					      [](const moq::Future<void> &drain) {
-						      return drain.wait_for(std::chrono::seconds(0)) ==
+					      [](const Drain &drain) {
+						      return drain.closed.wait_for(std::chrono::seconds(0)) ==
 							     std::future_status::ready;
 					      }),
 			       draining.end());
-		draining.push_back(retired->closed());
+		draining.push_back({retired, retired->closed()});
 	}
 
-	lock.unlock();
-
-	for (auto &r : restore)
-		SetBitrate(r.encoder, r.key, r.bitrate_bps, r.average_kbps);
+	for (auto &r : restore) {
+		if (OBSEncoder strong = OBSGetStrongRef(r.encoder))
+			SetBitrate(strong, r.key, r.bitrate_bps, r.average_kbps);
+	}
 }
 
 std::string MoQOutput::GetIdentity()
@@ -662,8 +676,7 @@ bool MoQOutput::PresentToken(const std::string &token)
 
 	// Replacing `presenting` drops the wait on a token this one replaced.
 	attempt->presenting = tokens->answered().then(
-		worker.Executor(),
-		Current<moq::expected<void>>(attempt, [refused](const std::shared_ptr<Attempt> &current, auto result) {
+		worker.Executor(), Current(attempt, [refused](const std::shared_ptr<Attempt> &current, auto result) {
 			if (!result) {
 				refused(result.error().to_string());
 				return;
@@ -694,14 +707,29 @@ bool MoQOutput::TryGetVideoRate(VideoRate *out)
 
 void MoQOutput::Data(struct encoder_packet *packet)
 {
+	// libobs holds callbacks_mutex. Never wait for the signalling thread or
+	// an encoder update here, even on an encode failure.
 	if (!packet) {
-		// One report for the pair, so a session failure can't slip between the
-		// teardown and the encode error and report a second time.
-		std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
-		Stop(false);
-		obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
+		std::lock_guard<std::mutex> lock(media_mutex);
+		if (encode_error.exchange(true))
+			return;
+		// OBS 32.2.2 full_stop force-stops before delivering the null packet.
+		// Report even after Stop, unless a failure or another Start superseded it.
+		worker.Executor()([this, generation = encode_generation] {
+			OBSOutput keep_alive;
+			std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
+			if (generation != encode_generation)
+				return;
+			keep_alive = output;
+			if (!keep_alive)
+				return;
+			Reset();
+			obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
+		});
 		return;
 	}
+	if (encode_error || !packet->data)
+		return;
 
 	if (packet->type == OBS_ENCODER_AUDIO) {
 		AudioData(packet);
@@ -777,8 +805,7 @@ void MoQOutput::VideoData(struct encoder_packet *packet)
 	auto &track = it->second;
 	Reserve(track);
 
-	// Read before the frame is written, so a retune lands on the encoder's next
-	// frame. obs_encoder_update only flags an active encoder for its own thread.
+	// Apply the sending decision here. The worker retunes the encoder separately.
 	if (track.rate && track.reservation) {
 		if (auto next = track.rate->update(track.reservation))
 			Retarget(encoder, track, *next);
@@ -826,9 +853,26 @@ void MoQOutput::VideoData(struct encoder_packet *packet)
 void MoQOutput::Retarget(obs_encoder_t *encoder, Track &track, const moq::RateTarget &target)
 {
 	if (const auto *enabled = std::get_if<moq::RateTarget::kEnabled>(&target.get_variant())) {
-		SetBitrate(encoder, track.rate_key, enabled->bitrate_bps, track.average_kbps);
 		track.applied_bps = enabled->bitrate_bps;
 		track.enabled = true;
+		// Coalesce grants while OBS is busy. Current holds signal_mutex from
+		// checking the attempt through the update, so Reset always restores last.
+		if (track.retune_pending || !track.encoder)
+			return;
+		track.retune_pending = worker.Executor()(
+			Current(publishing, [this, encoder, weak = track.encoder, key = track.rate_key,
+					     average = track.average_kbps](const auto &) {
+				uint64_t bps;
+				{
+					std::lock_guard<std::mutex> lock(media_mutex);
+					auto &track = video_tracks.at(encoder);
+					track.retune_pending = false;
+					track.retuned = true;
+					bps = track.applied_bps;
+				}
+				if (OBSEncoder strong = OBSGetStrongRef(weak))
+					SetBitrate(strong, key, bps, average);
+			}));
 		return;
 	}
 
@@ -889,6 +933,10 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 	}
 
 	const char *codec = obs_encoder_get_codec(encoder);
+	if (!codec) {
+		LOG_ERROR("Missing encoder codec");
+		return;
+	}
 
 	// Map the OBS codec name onto a MoQ format. Both H.26x entries are the Annex-B framing
 	// with inline parameter sets, which is what OBS hands us.
@@ -915,7 +963,7 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 	moq::VideoHint hint{};
 	if (video_width > 0 && video_height > 0)
 		hint.coded = moq::Dimensions{video_width, video_height};
-	const std::string rate_control = settings ? obs_data_get_string(settings, "rate_control") : "";
+	const std::string rate_control = settings ? MoQString(settings, "rate_control") : "";
 	if (peak.key)
 		hint.bitrate = (uint64_t)video_bitrate_kbps * 1000ULL;
 	hint.optimize_for_latency = true;
@@ -1023,6 +1071,10 @@ void MoQOutput::AudioInit(obs_encoder_t *encoder)
 	}
 
 	const char *codec = obs_encoder_get_codec(encoder);
+	if (!codec) {
+		LOG_ERROR("Missing encoder codec");
+		return;
+	}
 
 	// Mapping the codec here means OBS says which one it was, rather than the importer
 	// failing on it deep inside.
@@ -1068,25 +1120,27 @@ void register_moq_output()
 		return "MoQ Output";
 	};
 	info.create = [](obs_data_t *settings, obs_output_t *output) -> void * {
-		return new MoQOutput(settings, output);
+		return output ? MoQGuard([&] { return new MoQOutput(settings, output); }) : nullptr;
 	};
 	info.destroy = [](void *priv_data) {
-		delete static_cast<MoQOutput *>(priv_data);
+		MoQGuard([&] { delete static_cast<MoQOutput *>(priv_data); });
 	};
 	info.start = [](void *priv_data) -> bool {
-		return static_cast<MoQOutput *>(priv_data)->Start();
+		return priv_data ? MoQGuard([&] { return static_cast<MoQOutput *>(priv_data)->Start(); }) : false;
 	};
 	info.stop = [](void *priv_data, uint64_t) {
-		static_cast<MoQOutput *>(priv_data)->Stop();
+		if (priv_data)
+			MoQGuard([&] { static_cast<MoQOutput *>(priv_data)->Stop(); });
 	};
 	info.encoded_packet = [](void *priv_data, struct encoder_packet *packet) {
-		static_cast<MoQOutput *>(priv_data)->Data(packet);
+		if (priv_data)
+			MoQGuard([&] { static_cast<MoQOutput *>(priv_data)->Data(packet); });
 	};
 	info.get_total_bytes = [](void *priv_data) -> uint64_t {
-		return (uint64_t)static_cast<MoQOutput *>(priv_data)->GetTotalBytes();
+		return priv_data ? MoQGuard([&] { return static_cast<MoQOutput *>(priv_data)->GetTotalBytes(); }) : 0;
 	};
 	info.get_connect_time_ms = [](void *priv_data) -> int {
-		return static_cast<MoQOutput *>(priv_data)->GetConnectTime();
+		return priv_data ? MoQGuard([&] { return static_cast<MoQOutput *>(priv_data)->GetConnectTime(); }) : 0;
 	};
 	info.encoded_video_codecs = "h264;hevc;av1";
 	info.encoded_audio_codecs = "aac;opus";

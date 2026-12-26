@@ -103,6 +103,9 @@ private:
 		uint64_t revision = 0;
 		// The wait for the relay's answer to the token PresentToken() set last.
 		std::optional<moq::Continuation> presenting;
+		// Only a terminal failure pins the OBS output. Current releases the
+		// retired attempt after unlocking, even if the frontend drops its ref.
+		OBSOutput signalling;
 	};
 
 	void OnConnect(const std::shared_ptr<Attempt> &attempt, moq::expected<std::shared_ptr<moq::Session>> result);
@@ -113,11 +116,10 @@ private:
 	// Runs `callback` on the worker if `attempt` is still the current one once it
 	// holds signal_mutex. Cancelling the call on Stop() is not enough on its own: a
 	// result that already completed may be queued on the worker by then.
-	template<typename Output, typename Callback>
-	std::function<void(Output)> Current(const std::shared_ptr<Attempt> &attempt, Callback callback);
+	template<typename Callback> auto Current(std::weak_ptr<Attempt> weak, Callback callback);
 
 	// Tear down the publish state without telling OBS.
-	void Reset();
+	void Reset(bool preserve_encode_error = false);
 
 	// One encoder's track. A null producer means its init failed, so it isn't retried.
 	struct Track {
@@ -136,7 +138,9 @@ private:
 		// The average NVENC's plain VBR holds beside its peak, or 0: following lowers it
 		// with the peak and Reset() restores it.
 		long long average_kbps = 0;
-		// The bitrate the encoder was last told, which Reset() restores when it moved.
+		// The latest requested target. Even a return to the cap may still be queued.
+		bool retuned = false;
+		bool retune_pending = false;
 		uint64_t applied_bps = 0;
 		// Whether the last target enabled this rendition.
 		bool enabled = true;
@@ -209,6 +213,14 @@ private:
 	// Guards the publishing side, which the encoder threads write through Data().
 	// Never held across an OBS call that can wait on an encoder thread.
 	std::mutex media_mutex;
+	// The attempt doubles as the generation for encoder work. Only the worker
+	// takes signal_mutex to validate it against attempt before applying it.
+	std::weak_ptr<Attempt> publishing;
+	// OBS full_stop calls Stop before the null packet. Unlike publishing,
+	// this generation survives a normal stop. Written under both locks,
+	// read under either signal_mutex or media_mutex.
+	uint64_t encode_generation = 0;
+	std::atomic<bool> encode_error{true};
 	std::shared_ptr<moq::OriginProducer> origin;
 	// Keeps the broadcast announced; the broadcast closing retracts it.
 	std::shared_ptr<moq::Route> route;
@@ -221,9 +233,11 @@ private:
 
 	// `closed()` of retired sessions still draining, which the destructor waits
 	// out. Guarded by signal_mutex.
-	std::vector<moq::Future<void>> draining;
-
-	std::string path;
+	struct Drain {
+		std::shared_ptr<moq::Session> session;
+		moq::Future<void> closed;
+	};
+	std::vector<Drain> draining;
 
 	// Bytes handed to MoQ since the last Start. Written by the encoder thread,
 	// read by OBS's stats.

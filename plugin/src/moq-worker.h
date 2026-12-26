@@ -2,6 +2,7 @@
 #pragma once
 
 #include <moq/moq.hpp>
+#include "moq-guard.h"
 
 #include <condition_variable>
 #include <deque>
@@ -29,12 +30,14 @@ public:
 	moq::Executor Executor() const
 	{
 		return [state = state](moq::Task task) {
-			std::lock_guard<std::mutex> lock(state->mutex);
-			if (!state->accepting)
-				return false;
-			state->tasks.push_back(std::move(task));
-			state->ready.notify_one();
-			return true;
+			return MoQGuard([&] {
+				std::lock_guard<std::mutex> lock(state->mutex);
+				if (!state->accepting || !task)
+					return false;
+				state->tasks.push_back(std::move(task));
+				state->ready.notify_one();
+				return true;
+			});
 		};
 	}
 
@@ -80,7 +83,7 @@ private:
 				task = std::move(state.tasks.front());
 				state.tasks.pop_front();
 			}
-			task();
+			MoQGuard(task);
 		}
 	}
 

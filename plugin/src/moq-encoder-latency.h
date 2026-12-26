@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
-#include <obs-data.h>
+#include "moq-guard.h"
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -67,7 +67,7 @@ inline const char *ApplyEncoderLatency(const std::string &id, obs_data_t *settin
 	if (id == "obs_x264") {
 		// OBS applies x264opts after its tune. Append the latency constraints so
 		// saved advanced options cannot silently restore lookahead or B-frames.
-		std::string options = obs_data_get_string(settings, "x264opts");
+		std::string options = MoQString(settings, "x264opts");
 		options += " tune=zerolatency bframes=0 rc-lookahead=0 sync-lookahead=0 sliced-threads=1 mbtree=0";
 		// x264 reads these after keyint_sec too, so a longer saved keyint would win.
 		const long long cap = std::llround(kMoQKeyintSec * fps);

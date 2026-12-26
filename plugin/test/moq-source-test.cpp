@@ -25,6 +25,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -77,6 +78,7 @@ bool g_registered = false;
 // Written from the source's worker (the decode path outputs frames) and read from
 // the test thread.
 std::atomic<int> g_output_frames{0};
+moq_source *g_reenter = nullptr;
 std::atomic<int> g_blank_calls{0};
 std::atomic<uint64_t> g_last_timestamp{0};
 // Every video timestamp OBS was handed, in output order.
@@ -232,6 +234,12 @@ obs_property_t *obs_properties_add_text(obs_properties_t *, const char *, const 
 
 void obs_source_output_video(obs_source_t *, const struct obs_source_frame *frame)
 {
+	if (g_reenter) {
+		// Re-enter the source while OBS copies the frame or clears the preview.
+		std::lock_guard<std::mutex> lock(g_reenter->mutex);
+		if (frame)
+			moq_source_disconnect_locked(g_reenter);
+	}
 	if (!frame) {
 		g_blank_calls++;
 		return;
@@ -301,6 +309,7 @@ std::atomic<long> g_av_allocs{0};
 
 // Decode knobs. Only the failure and reordering scenarios move them.
 std::atomic<bool> g_find_decoder_ok{true};
+bool g_fail_extradata = false;
 // How many pictures the decoder holds back to reorder, as H.264 does for B-frames.
 std::atomic<size_t> g_reorder_delay{0};
 // How many decoded pictures the decoder buffers before refusing input with EAGAIN.
@@ -386,6 +395,9 @@ int avcodec_send_packet(AVCodecContext *ctx, const AVPacket *packet)
 		state.held.clear();
 		return 0;
 	}
+	// FFmpeg may read this entire tail, even after a shorter packet reused the buffer.
+	const auto *tail = packet->data + packet->size;
+	CHECK(std::all_of(tail, tail + AV_INPUT_BUFFER_PADDING_SIZE, [](uint8_t b) { return b == 0; }));
 	if (state.ready.size() >= g_decoder_capacity)
 		return AVERROR(EAGAIN);
 	state.last_pts = packet->pts;
@@ -460,6 +472,8 @@ void av_frame_free(AVFrame **frame)
 
 void *av_mallocz(size_t size)
 {
+	if (g_fail_extradata)
+		return nullptr;
 	g_av_allocs++;
 	return calloc(1, size ? size : 1);
 }
@@ -780,6 +794,52 @@ int main()
 {
 	register_moq_source();
 	CHECK(g_registered);
+
+	CHECK(!moq_source_nanoseconds({1, 0}));
+	CHECK(!moq_source_nanoseconds({1, std::nullopt}));
+	CHECK(!moq_source_nanoseconds({UINT64_MAX, 1}));
+	CHECK(moq_source_nanoseconds({INT64_MAX, 1'000'000'000}) == INT64_MAX);
+	CHECK(!moq_source_nanoseconds({uint64_t(INT64_MAX) + 1, 1'000'000'000}));
+	CHECK(moq_source_nanoseconds({UINT64_MAX - 1, UINT64_MAX}) == 999'999'999);
+#ifdef __SIZEOF_INT128__
+	// Independent wide arithmetic oracle, including ordinary media timebases.
+	std::mt19937_64 rng(42);
+	for (int i = 0; i < 10000; ++i) {
+		const uint64_t value = rng(), scale = (i % 2 ? rng() : rng() >> 32) | 1;
+		const auto expected = static_cast<__uint128_t>(value) * 1'000'000'000 / scale;
+		const auto actual = moq_source_nanoseconds({value, scale});
+		CHECK(expected > INT64_MAX ? !actual : actual && *actual == expected);
+	}
+#endif
+	report("media timestamps fit signed nanoseconds");
+
+	{
+		moq_source ctx;
+		ctx.source = fakeSource();
+		auto conn = std::make_shared<Connection>();
+		auto track = std::make_shared<Track>("Video", "test");
+		moq::Video config{{}, {}, {}, "h264", TestH264Init(), {}, {}, {}, true, 0, {}, moq::Container::kRaw{}};
+		g_fail_extradata = true;
+		CHECK(!moq_source_prepare_decoder(config));
+		g_fail_extradata = false;
+		track->video_decoder = moq_source_prepare_decoder(config);
+		auto &decoder = *track->video_decoder;
+		std::lock_guard<std::mutex> lock(ctx.mutex);
+		ctx.connection = conn;
+		conn->video = track;
+		for (size_t size : {128, 1}) {
+			moq::MediaFrame frame{std::vector<uint8_t>(size, 0xff), Micros(1), true};
+			CHECK(moq_source_send_packet(decoder, frame, 1000) == Sent::Accepted);
+		}
+		g_reenter = &ctx;
+		CHECK(!moq_source_output_video(&ctx, conn, track));
+		CHECK(!ctx.connection && g_output_frames == 1);
+		// The worker clears the stale frame even if disconnect raced its copy.
+		CHECK(g_blank_calls == 1);
+		g_reenter = nullptr;
+	}
+	CHECK(g_av_allocs == 0);
+	report("padded decoder input and reentrant video output");
 
 	// The TLS key log is off unless the toggle asks for it, and reaches the dial's QUIC config.
 	{
@@ -1359,22 +1419,28 @@ int main()
 		auto write = [&] {
 			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
 			       "write pcm");
+			CHECK(WaitFor([&] {
+				auto audio = lastAudio();
+				return audio.speakers == SPEAKERS_5POINT1 && audio.timestamp == timestamp_us * 1000;
+			}));
 			timestamp_us += 20'000;
-			std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		};
+		std::shared_ptr<moq::Following> announced;
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
+			announced = TestOk(ctx->connection->session->consume()->follow("obs/sibling", nullptr),
+					   "follow sibling");
 			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
 		}
-		CHECK(WaitFor([&] {
-			write();
-			return lastAudio().speakers == SPEAKERS_5POINT1;
-		}));
+		auto online = announced->available();
+		CHECK(online.wait_for(std::chrono::seconds(10)) == std::future_status::ready &&
+		      TestOk(online.get(), "sibling online"));
+		write();
 		const int output = g_output_audio;
-		CHECK(WaitFor([&] {
+		for (int i = 0; i < 3; i++)
 			write();
-			return g_output_audio >= output + 3;
-		}));
+		Drain(ctx->worker);
+		CHECK(g_output_audio >= output + 3);
 		// The sibling's publisher restarts on its own timeline, half a second behind what OBS holds.
 		g_audio_rewound = false;
 		{
@@ -1388,6 +1454,11 @@ int main()
 		}
 		pcm.reset();
 		sibling.reset();
+		// Closing the relay's publisher doesn't synchronously withdraw its route at the source.
+		// Rejoining too early can replay cached audio from the old sibling or hit its track error.
+		auto offline = announced->available();
+		CHECK(offline.wait_for(std::chrono::seconds(10)) == std::future_status::ready &&
+		      !TestOk(offline.get(), "sibling offline"));
 		sibling = std::make_unique<Publisher>(relay, "obs/sibling", false, false);
 		pcm = TestOk(sibling->broadcast->publish_track("pcm", timed), "restarted pcm track");
 		const uint64_t held_us = g_audio_end / 1000;
@@ -1396,15 +1467,11 @@ int main()
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
 		}
-		// Its audio plays whole from where the subscription joins, behind the end of what OBS
-		// held. Each frame is its own group and writing stops one frame short of that end, so a
-		// Latest join lands behind it however late the subscription arrives.
-		CHECK(WaitFor([&] {
-			if (timestamp_us + 20'000 <= held_us)
-				write();
-			return g_audio_rewound.load();
-		}));
+		// A single group gives even a late Latest join exactly one full frame to play.
+		write();
 		destroySource(source);
+		CHECK(g_audio_rewound);
+		CHECK(lastAudio().frames == 960);
 	}
 	report("restarted sibling rendition plays its audio whole");
 

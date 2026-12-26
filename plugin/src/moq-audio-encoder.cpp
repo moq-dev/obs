@@ -11,7 +11,7 @@
 #include <optional>
 #include <vector>
 
-#include "logger.h"
+#include "moq-guard.h"
 
 namespace {
 
@@ -52,7 +52,9 @@ struct MoQAudioEncoder {
 
 void *Create(obs_data_t *settings, obs_encoder_t *encoder)
 {
-	const char *preset_name = obs_data_get_string(settings, "preset");
+	if (!encoder)
+		return nullptr;
+	const char *preset_name = MoQString(settings, "preset");
 	const auto frame_duration = ParsePreset(preset_name);
 	if (!frame_duration) {
 		LOG_ERROR("Unknown MoQ audio preset: %s", preset_name);
@@ -98,6 +100,11 @@ void Destroy(void *data)
 
 bool Encode(void *data, struct encoder_frame *frame, struct encoder_packet *packet, bool *received_packet)
 {
+	if (!received_packet)
+		return false;
+	*received_packet = false;
+	if (!frame || !frame->data[0] || !packet)
+		return false;
 	auto enc = static_cast<MoQAudioEncoder *>(data);
 
 	// OBS hands over exactly get_frame_size() samples per call, so anything else
@@ -163,6 +170,8 @@ void GetDefaults(obs_data_t *settings)
 bool Update(void *data, obs_data_t *settings)
 {
 	auto enc = static_cast<MoQAudioEncoder *>(data);
+	if (!settings)
+		return false;
 	const auto bitrate = Bitrate(settings);
 	if (!bitrate)
 		return true;
@@ -176,6 +185,8 @@ bool Update(void *data, obs_data_t *settings)
 bool GetExtraData(void *data, uint8_t **extra_data, size_t *size)
 {
 	auto enc = static_cast<MoQAudioEncoder *>(data);
+	if (!extra_data || !size)
+		return false;
 	*extra_data = enc->header.data();
 	*size = enc->header.size();
 	return true;
@@ -184,6 +195,8 @@ bool GetExtraData(void *data, uint8_t **extra_data, size_t *size)
 void GetAudioInfo(void *data, struct audio_convert_info *info)
 {
 	auto enc = static_cast<MoQAudioEncoder *>(data);
+	if (!info)
+		return;
 	info->format = AUDIO_FORMAT_FLOAT;
 	info->samples_per_sec = SAMPLE_RATE;
 	info->speakers = enc->channels == 1 ? SPEAKERS_MONO : SPEAKERS_STEREO;
@@ -202,14 +215,14 @@ void register_moq_audio_encoder()
 	info.get_name = [](void *) -> const char * {
 		return "MoQ Opus";
 	};
-	info.create = Create;
-	info.destroy = Destroy;
-	info.encode = Encode;
-	info.get_frame_size = GetFrameSize;
-	info.get_defaults = GetDefaults;
-	info.update = Update;
-	info.get_extra_data = GetExtraData;
-	info.get_audio_info = GetAudioInfo;
+	info.create = MoQCallback<Create>;
+	info.destroy = MoQCallback<Destroy>;
+	info.encode = MoQCallback<Encode>;
+	info.get_frame_size = MoQCallback<GetFrameSize>;
+	info.get_defaults = MoQCallback<GetDefaults>;
+	info.update = MoQCallback<Update>;
+	info.get_extra_data = MoQCallback<GetExtraData>;
+	info.get_audio_info = MoQCallback<GetAudioInfo>;
 
 	obs_register_encoder(&info);
 }

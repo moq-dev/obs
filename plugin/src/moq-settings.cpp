@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "moq-settings.h"
-#include "logger.h"
+#include "moq-guard.h"
 
 #include <chrono>
 #include <cstring>
@@ -95,7 +95,7 @@ constexpr long long LEGACY_IDLE_TIMEOUT_DEFAULT_MS = 10000;
 const char *IdleTimeoutMode(obs_data_t *settings)
 {
 	if (obs_data_has_user_value(settings, QUIC_IDLE_TIMEOUT_MODE))
-		return obs_data_get_string(settings, QUIC_IDLE_TIMEOUT_MODE);
+		return MoQString(settings, QUIC_IDLE_TIMEOUT_MODE);
 	if (obs_data_has_user_value(settings, QUIC_IDLE_TIMEOUT) &&
 	    obs_data_get_int(settings, QUIC_IDLE_TIMEOUT) != LEGACY_IDLE_TIMEOUT_DEFAULT_MS)
 		return IDLE_TIMEOUT_CUSTOM;
