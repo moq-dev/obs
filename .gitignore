@@ -11,4 +11,5 @@ plugin/build*/
 plugin/.deps/
 ingest/config.toml
 ingest/deploy/docker/config.toml
+ingest/deploy/docker/certs/
 js/LICENSE-*
