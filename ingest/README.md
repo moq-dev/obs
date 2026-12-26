@@ -76,6 +76,80 @@ Then confirm that media arrives, not only that the encoder connected:
 
 If something fails, see [Troubleshooting](../docs/troubleshooting.md#moq-ingest-problems).
 
+## Deployment quickstarts
+
+### Prebuilt binary
+
+Each `ingest-v*` release includes a binary archive and `SHA256SUMS` for Linux x86_64,
+Linux ARM64, and macOS ARM64. Download the archive for the host and install the
+`moq-ingest` executable wherever services on that host can read it.
+
+```bash
+VERSION=0.1.0
+TARGET=x86_64-unknown-linux-gnu
+BASE=https://github.com/moq-dev/obs/releases/download/ingest-v${VERSION}
+curl -fLO "$BASE/moq-ingest-${VERSION}-${TARGET}.tar.gz"
+curl -fLO "$BASE/SHA256SUMS"
+grep "moq-ingest-${VERSION}-${TARGET}.tar.gz$" SHA256SUMS | sha256sum -c -
+sudo install -Dm755 "moq-ingest-${VERSION}-${TARGET}.tar.gz" /tmp/moq-ingest.archive
+mkdir -p /tmp/moq-ingest
+tar -xzf /tmp/moq-ingest.archive -C /tmp/moq-ingest
+sudo install -Dm755 /tmp/moq-ingest/moq-ingest /usr/local/bin/moq-ingest
+rm -rf /tmp/moq-ingest /tmp/moq-ingest.archive
+```
+
+The archive contains one executable at its root. Keep `config.toml` outside the
+release archive so credentials can be rotated without replacing the binary.
+
+### Docker and Compose
+
+The published image supports `linux/amd64` and `linux/arm64`. The Compose file
+mounts a read-only configuration, binds the admin API to all container interfaces
+for the host port mapping, and passes the admin token through an environment
+variable.
+
+```bash
+cd ingest/deploy/docker
+cp ../../config.example.toml config.toml
+MOQ_INGEST_ADMIN_TOKEN="$(openssl rand -hex 32)" \
+  docker compose -f docker-compose.yml up -d
+```
+
+For direct RTMPS termination in Compose, set `[rtmp].bind` to `0.0.0.0:443`,
+configure `[rtmp.tls]` with paths under `/etc/moq-ingest/certs`, then uncomment
+the `443:443` port, certificate mount, and either `NET_BIND_SERVICE` or the
+`net.ipv4.ip_unprivileged_port_start=0` sysctl in the Compose file. The container
+already runs as the unprivileged `moq` user.
+
+Set `MOQ_INGEST_CONFIG`, `MOQ_INGEST_RTMP_PORT`, and `MOQ_INGEST_ADMIN_PORT` to
+override the mounted file or host ports. The container listens on RTMP `1935`
+and the admin API `8080` by default. Put a TLS terminator in front of it for
+RTMPS, or use the systemd setup below when `moq-ingest` should terminate TLS
+itself.
+
+### systemd
+
+Create the service account and install the configuration and unit on a Linux host.
+
+```bash
+cd ingest
+sudo useradd --system --user-group --no-create-home moq
+sudo install -d -o root -g moq -m 0750 /etc/moq-ingest
+sudo install -o root -g moq -m 0640 config.toml /etc/moq-ingest/config.toml
+sudo install -m 0644 deploy/systemd/moq-ingest.service \
+  /etc/systemd/system/moq-ingest.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now moq-ingest.service
+```
+
+The unit runs as the unprivileged `moq` user, keeps the configuration read-only,
+and applies a strict systemd filesystem sandbox. For direct RTMPS on port `443`,
+set `[rtmp].bind` and `[rtmp.tls]` in `config.toml`, then uncomment the
+`CAP_NET_BIND_SERVICE` lines in the unit. On distributions that allow unprivileged
+low ports, `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0` is an alternative.
+The certificate and key paths must be readable by the `moq` group.
+
+
 ## Command Line
 
 Flags override the config file. [`config.example.toml`](config.example.toml) lists the config keys, and an unknown key is an error.
