@@ -18,7 +18,7 @@ Steps:
    - Update `libobs-headers` in `flake.nix` to `version = "33.0.3"` with its new `fetchzip` SRI hash.
    - Update `plugin/buildspec.json`:
      - `obs-studio`: `33.0.3` with the official `.tar.gz` (`macos`) and `.zip` (`windows-x64`) SHA-256 hashes.
-     - `prebuilt` and `qt6`: `2026-10-23` with the matching official `obsproject/obs-deps` SHA-256 hashes (matching whichever macOS slice — `universal` or `arm64` — is active on `main` if [Skip redundant obs-studio rebuilds, use arm64 macOS obs-deps, and parallelize plugin/build.sh](/quest/m1/plugin-buildspec-speed.md) has landed).
+     - `prebuilt` and `qt6`: `2026-10-23` with the matching official `obsproject/obs-deps` SHA-256 hashes (the `arm64` slice for macOS).
      - Delete the unread `qt6.debugSymbols` block (`plugin/buildspec.json:29-31`, never referenced by `buildspec_common.cmake`).
    - Update `PLUGIN_OBS = "33.0.3"` in `js/src/obs.ts` (and any unit test fixtures referencing `32.2.2` in `js/src/obs.test.ts` if affected).
 
@@ -39,5 +39,4 @@ Public API: updates `@moq/obs`'s `PLUGIN_OBS` diagnostic string from `32.2.2` to
 
 ## Related
 
-- [Skip redundant obs-studio rebuilds, use arm64 macOS obs-deps, and parallelize plugin/build.sh](/quest/m1/plugin-buildspec-speed.md) - also edits `plugin/buildspec.json` macOS hashes
 - [Collapse vendored obs-plugintemplate CMake boilerplate and update buildspec metadata](/quest/m1/simplify/cmake-collapse.md) - also edits `plugin/buildspec.json` metadata and `plugin/CMakeLists.txt`
