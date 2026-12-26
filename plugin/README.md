@@ -7,6 +7,30 @@ the `moq-cpp` C++ package from [`moq-dev/moq`](https://github.com/moq-dev/moq)
 (`cpp/moq` over `rs/moq-ffi`). Usage, feature details, and prebuilt install
 links live in the [OBS plugin documentation](https://doc.moq.dev/bin/obs).
 
+## Install with Nix on Linux
+
+Add `inputs.obs.url = "github:moq-dev/obs";` to your flake. In your
+`outputs = inputs@{ ... }: ...` function, include this module in the `modules`
+list for your NixOS system.
+
+```nix
+({ pkgs, ... }: {
+  nixpkgs.overlays = [ inputs.obs.overlays.default ];
+  programs.obs-studio = {
+    enable = true;
+    plugins = [ pkgs.obs-moq ];
+  };
+})
+```
+
+The overlay builds the plugin with your nixpkgs versions of OBS, Qt, FFmpeg,
+and glibc. Outside NixOS, apply the same overlay when importing nixpkgs and
+install `pkgs.wrapOBS { plugins = [ pkgs.obs-moq ]; }`.
+
+To build just the plugin, run `nix build github:moq-dev/obs#obs-moq`.
+Mixing `packages.${system}.obs-moq` with OBS from a different nixpkgs
+channel can cause ABI mismatches that prevent the plugin from loading.
+
 ## Install
 
 This repository has not published a plugin build yet. Until one appears on its [releases page](https://github.com/moq-dev/obs/releases), build and package the plugin yourself. An older build, [0.6.28](https://github.com/moq-dev/moq/releases/tag/obs-moq-v0.6.28) for Windows x64 and Apple silicon, predates this repository: it behaves differently from these docs, as [MIGRATE.md](MIGRATE.md) lists.

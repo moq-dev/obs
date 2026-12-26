@@ -1138,11 +1138,13 @@ async fn insecure_moq_still_verifies_webhook_and_rtmps_certificates() {
 async fn healthcheck_cli_reports_healthy_and_unhealthy_admin_endpoints() {
 	let probe = async |bind: String| {
 		tokio::task::spawn_blocking(move || {
-			Command::new(env!("CARGO_BIN_EXE_moq-ingest"))
-				.env_clear()
-				.args(["--healthcheck", "--admin-bind", &bind])
-				.output()
-				.unwrap()
+			let mut cmd = Command::new(env!("CARGO_BIN_EXE_moq-ingest"));
+			cmd.env_clear();
+			// The HTTP client initializes TLS even on loopback. Sandboxes supply the CA bundle here.
+			if let Some(certs) = std::env::var_os("SSL_CERT_FILE") {
+				cmd.env("SSL_CERT_FILE", certs);
+			}
+			cmd.args(["--healthcheck", "--admin-bind", &bind]).output().unwrap()
 		})
 		.await
 		.unwrap()
