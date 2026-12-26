@@ -32,4 +32,3 @@ Public API: adds `overlays.default`, `packages.moq-ingest`, and Linux `packages.
 
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - will switch `packages.obs-moq` from `MOQ_LOCAL` + `MOQ_FFI_DIR` to the pinned `moq-cpp` archive once `cpp-v*` publishes
 - [Replace OBS source FFmpeg video decoding with moq-video](/quest/m1/obs-moq-video/source.md) - will drop `ffmpeg-headless` from `packages.obs-moq`
-- [Ship <2-minute cross-platform install quickstarts, troubleshooting runbook, and agent-first llms.txt](/quest/m1/install-troubleshooting-and-agent-docs.md) - cross-links Linux/Nix installation options

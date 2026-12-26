@@ -10,6 +10,16 @@ Set up the OBS Studio on the user's own machine from a web page, through OBS's b
 obs-websocket server (OBS 28 or newer), so a page that hands out a
 [Media over QUIC](https://moq.dev/) relay URL configures OBS in one click.
 
+## Set up OBS
+
+The user does this once:
+
+1. In OBS, open **Tools → WebSocket Server Settings** and check **Enable WebSocket server**. Keep **Server Port** at 4455, or pass `port` to `connect`.
+2. Keep **Enable Authentication** on. Click **Show Connect Info** and copy **Server Password** into your page.
+3. For MoQ destinations and sources, [install the MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install). RTMP(S) destinations work with a stock OBS.
+
+## Use it
+
 ```ts
 import * as Obs from "@moq/obs";
 
@@ -38,10 +48,17 @@ obs.close();
 `connect` fails with a `ConnectError` whose `reason` tells the page what to say:
 
 - `denied`: the browser was not allowed to reach apps on this device. Chrome 147+ and Firefox ask
-  first when a public page opens a WebSocket to loopback.
+  first when a public page opens a WebSocket to loopback. [How to allow it](https://github.com/moq-dev/obs/blob/main/docs/troubleshooting.md#a-web-page-cannot-connect-to-obs).
 - `unreachable`: OBS is not running, or its WebSocket server is off.
 - `refused`: the password is wrong, or OBS needs one.
 - `blocked` or `unsupported`: the browser refused the socket, or the server is not obs-websocket 5.
+
+A rejected OBS request throws a `RequestError` with the obs-websocket `request` and `code`. Code 601 from
+`addSource` means the source name is taken.
+
+`start` resolves once OBS starts its output, which for MoQ can be before the relay accepts it. If the relay is
+unreachable or refuses the token, `obs.stream` returns to `stopped` shortly after. Watch it, and
+[check playback](https://github.com/moq-dev/obs/blob/main/README.md#check-playback) before telling the user they are live.
 
 Safari cannot reach OBS from an HTTPS page: it blocks `ws://` to loopback as mixed content.
 
