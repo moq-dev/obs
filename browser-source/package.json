@@ -11,10 +11,10 @@
 		"test": "bun test --only-failures"
 	},
 	"dependencies": {
-		"@moq/watch": "^0.22.0"
+		"@moq/watch": "^0.22.1"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.5",
+		"@types/bun": "^1.5.0",
 		"typescript": "7.0.2"
 	}
 }

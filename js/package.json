@@ -31,13 +31,11 @@
 		"test": "bun test --only-failures"
 	},
 	"dependencies": {
-		"@moq/clock": "^0.22.0",
-		"@moq/signals": "^0.22.0",
+		"@moq/clock": "^0.22.1",
+		"@moq/signals": "^0.22.1",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.5",
-		"publint": "^0.3.25",
-		"typescript": "7.0.2"
+		"publint": "^0.3.25"
 	}
 }
