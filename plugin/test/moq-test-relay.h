@@ -83,7 +83,7 @@ class TestRelay {
 public:
 	// With `accept` false the relay listens but never completes a handshake, so a
 	// connect to it stays pending.
-	explicit TestRelay(bool accept = true, const std::vector<std::string> &versions = {})
+	explicit TestRelay(bool accept = true, const std::vector<std::string> &versions = {}, bool bootstrap = true)
 	{
 		origin = moq::OriginProducer::init(moq::OriginConfig{});
 		// The fingerprint needs the TCP port matching the UDP one the server drew, which
@@ -107,7 +107,8 @@ public:
 		}
 		fingerprint = TestOk(server->cert_fingerprints(), "cert_fingerprints").at(0);
 
-		ServeFingerprint();
+		if (bootstrap)
+			ServeFingerprint();
 		if (accept)
 			sessions_thread = std::thread([this] { AcceptLoop(); });
 	}
@@ -124,7 +125,8 @@ public:
 
 		::shutdown(http_fd, SHUT_RDWR);
 		::close(http_fd);
-		http_thread.join();
+		if (http_thread.joinable())
+			http_thread.join();
 	}
 
 	TestRelay(const TestRelay &) = delete;
@@ -196,15 +198,19 @@ private:
 		sin.sin_family = AF_INET;
 		sin.sin_port = htons(static_cast<uint16_t>(port));
 		sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-		if (::bind(fd, reinterpret_cast<sockaddr *>(&sin), sizeof(sin)) != 0 || ::listen(fd, 16) != 0) {
+		if (::bind(fd, reinterpret_cast<sockaddr *>(&sin), sizeof(sin)) != 0) {
 			::close(fd);
 			return -1;
 		}
 		return fd;
 	}
 
+public:
+	// A bound TCP port refuses the initial dial until the relay is ready.
 	void ServeFingerprint()
 	{
+		if (::listen(http_fd, 16) != 0)
+			std::abort();
 		http_thread = std::thread([this] {
 			for (;;) {
 				const int client = ::accept(http_fd, nullptr, nullptr);
@@ -221,6 +227,7 @@ private:
 		});
 	}
 
+private:
 	std::shared_ptr<moq::Server> server;
 	std::string addr;
 	std::string fingerprint;

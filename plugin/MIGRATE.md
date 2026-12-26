@@ -4,6 +4,10 @@ How to update your OBS setup for each breaking change, newest first.
 
 ## 0.6 -> 0.22
 
+### MoQ Sources start disconnected
+
+The default **URL** is now empty. If your source relied on the old default, enter `http://localhost:4443` in its properties. Saved URLs keep working and **Broadcast name** still defaults to `obs/test`. Sources retry connection failures automatically. Check **Status** for errors or click **Reconnect** to try immediately.
+
 ### Going live fails at once when the relay is unreachable ([#8478](https://github.com/moq-dev/moq/pull/8478))
 
 When the first connection reaches no server, Start Streaming fails right away with a connect failure instead of retrying for up to **Give up after (ms)**, which now applies only to reconnecting after a drop. Start again once the relay is reachable.

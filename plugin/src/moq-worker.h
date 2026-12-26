@@ -4,6 +4,7 @@
 #include <moq/moq.hpp>
 #include "moq-guard.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -41,6 +42,16 @@ public:
 		};
 	}
 
+	// A single replaceable alarm on the continuation thread. A task already
+	// running may outlive cancellation, just like a completed continuation.
+	void WakeAt(std::chrono::steady_clock::time_point when, moq::Task task)
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		state->when = when;
+		state->alarm = std::move(task);
+		state->ready.notify_one();
+	}
+
 	// Drops the queued tasks and waits out a running one. Called from a continuation it
 	// cannot wait for itself, so it only stops accepting and lets the thread finish.
 	void Stop()
@@ -68,6 +79,8 @@ private:
 		std::mutex mutex;
 		std::condition_variable ready;
 		std::deque<moq::Task> tasks;
+		std::chrono::steady_clock::time_point when;
+		moq::Task alarm;
 		bool accepting = true;
 	};
 
@@ -77,11 +90,25 @@ private:
 			moq::Task task;
 			{
 				std::unique_lock<std::mutex> lock(state.mutex);
-				state.ready.wait(lock, [&] { return !state.tasks.empty() || !state.accepting; });
-				if (!state.accepting)
-					return;
-				task = std::move(state.tasks.front());
-				state.tasks.pop_front();
+				for (;;) {
+					if (!state.accepting)
+						return;
+					if (state.alarm && state.when <= std::chrono::steady_clock::now()) {
+						task = std::exchange(state.alarm, {});
+						break;
+					}
+					if (!state.tasks.empty()) {
+						task = std::move(state.tasks.front());
+						state.tasks.pop_front();
+						break;
+					}
+					if (state.alarm) {
+						const auto when = state.when;
+						state.ready.wait_until(lock, when);
+					} else {
+						state.ready.wait(lock);
+					}
+				}
 			}
 			MoQGuard(task);
 		}

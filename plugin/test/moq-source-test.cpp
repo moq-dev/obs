@@ -113,7 +113,11 @@ AudioOut lastAudio()
 }
 
 // The mixer rate obs_get_audio_info reports.
-uint32_t g_obs_sample_rate = 48000;
+std::atomic<uint32_t> g_obs_sample_rate{48000};
+std::atomic<int> g_refreshes{0};
+std::string g_status;
+obs_property_clicked_t g_reconnect = nullptr;
+void *g_reconnect_data = nullptr;
 
 // The bmalloc/bfree balance, so a frame buffer that outlives its decoder shows up
 // as a leak.
@@ -227,8 +231,26 @@ obs_properties_t *obs_properties_create(void)
 	return reinterpret_cast<obs_properties_t *>(0x11);
 }
 
-obs_property_t *obs_properties_add_text(obs_properties_t *, const char *, const char *, enum obs_text_type)
+void obs_property_set_long_description(obs_property_t *, const char *) {}
+void obs_property_set_enabled(obs_property_t *, bool) {}
+void obs_source_update_properties(obs_source_t *)
 {
+	g_refreshes++;
+}
+
+obs_property_t *obs_properties_add_button2(obs_properties_t *, const char *, const char *,
+					   obs_property_clicked_t clicked, void *data)
+{
+	g_reconnect = clicked;
+	g_reconnect_data = data;
+	return reinterpret_cast<obs_property_t *>(0x14);
+}
+
+obs_property_t *obs_properties_add_text(obs_properties_t *, const char *name, const char *label,
+					enum obs_text_type type)
+{
+	if (strcmp(name, "status") == 0 && type == OBS_TEXT_INFO)
+		g_status = label;
 	return reinterpret_cast<obs_property_t *>(0x12);
 }
 
@@ -505,6 +527,17 @@ void sws_freeContext(struct SwsContext *ctx)
 	free(ctx);
 }
 
+const int *sws_getCoefficients(int matrix)
+{
+	static const int bt709[] = {709}, bt601[] = {601};
+	return matrix == SWS_CS_ITU709 ? bt709 : bt601;
+}
+
+int sws_setColorspaceDetails(SwsContext *, const int *, int, const int *, int, int, int, int)
+{
+	return 0;
+}
+
 int sws_scale(struct SwsContext *, const uint8_t *const[], const int[], int, int srcSliceH, uint8_t *const[],
 	      const int[])
 {
@@ -686,10 +719,15 @@ private:
 	uint64_t timestamp_us;
 };
 
-// Whether OBS has been handed video and audio from a publisher that started at `start_us`.
-bool PlaysFrom(uint64_t start_us)
+// A publisher's timestamps are rebased at output. Check the media clock
+// of the two tracks that actually committed to identify the publisher.
+bool PlaysFrom(void *source, uint64_t start_us)
 {
-	return g_last_timestamp > start_us * 1000 && g_last_audio_timestamp > start_us * 1000;
+	auto *ctx = static_cast<moq_source *>(source);
+	std::lock_guard lock(ctx->mutex);
+	const auto &conn = ctx->connection;
+	return conn && conn->video && conn->audio && conn->video->timeline == conn->audio->timeline &&
+	       conn->video->timeline->video > start_us * 1000 && conn->audio->timeline->audio > start_us * 1000;
 }
 
 // A URL moq-ffi rejects as soon as the connect runs, for a failure with no network in it.
@@ -822,6 +860,7 @@ int main()
 		g_fail_extradata = true;
 		CHECK(!moq_source_prepare_decoder(config));
 		g_fail_extradata = false;
+		track->timeline = std::make_shared<Timeline>();
 		track->video_decoder = moq_source_prepare_decoder(config);
 		auto &decoder = *track->video_decoder;
 		std::lock_guard<std::mutex> lock(ctx.mutex);
@@ -840,6 +879,173 @@ int main()
 	}
 	CHECK(g_av_allocs == 0);
 	report("padded decoder input and reentrant video output");
+
+	{
+		moq_source source;
+		Timeline first, restarted;
+		const auto now = Clock::now();
+		const auto later = now + std::chrono::seconds(10);
+		CHECK(moq_source_pts(&source, first, 100'000'000'000, 0, now) == 100'000'000'000);
+		CHECK(moq_source_pts(&source, first, 100'000'000'000, 20'000'000, now) == 100'000'000'000);
+		CHECK(moq_source_pts(&source, restarted, 2'000'000'000, 20'000'000, later) == 110'020'000'000);
+		CHECK(moq_source_pts(&source, restarted, 0, 0, later) >= 100'000'000'001);
+		CHECK(moq_source_pts(&source, restarted, 2'020'000'000, 20'000'000, later) == 110'040'000'000);
+		CHECK(moq_source_pts(&source, restarted, 40'000'000'000, 0, later) == 148'020'000'000);
+		CHECK(moq_source_pts(&source, restarted, 0, 0, later) > 148'020'000'000);
+	}
+	report("timestamps account for downtime, staggered starts and a media clock reset");
+
+	for (uint64_t duration : {0, 20'000'000}) {
+		moq_source source;
+		Timeline clock;
+		const auto now = Clock::now();
+		CHECK(moq_source_pts(&source, clock, 10'000'000'000, duration, now) == 10'000'000'000);
+		CHECK(moq_source_pts(&source, clock, 8'000'000'000, duration, now) == 8'000'000'000);
+		const uint64_t rebased = duration ? 8'020'000'000 : 8'000'000'001;
+		CHECK(moq_source_pts(&source, clock, 5'999'999'999, duration, now) == rebased);
+	}
+	report("OBS timestamp variance rebases only beyond its strict two-second threshold");
+
+	{
+		TestRelay relay;
+		reset("moqz://localhost");
+		auto *ctx = static_cast<moq_source *>(createSource());
+		g_info.get_properties(ctx);
+		CHECK(g_status.find("Unsupported") != std::string::npos && !ctx->connection);
+		g_settings.url = relay.Url();
+		g_settings.broadcast = "room//cam";
+		g_info.update(ctx, settingsData());
+		CHECK(WaitFor([&] {
+			std::lock_guard lock(ctx->mutex);
+			return !ctx->connection && ctx->reconnect.due == Clock::time_point::max();
+		}));
+		destroySource(ctx);
+	}
+	report("unsupported schemes and invalid broadcast names stop retrying");
+
+	{
+		reset("old", "other");
+		g_info.get_defaults(settingsData());
+		CHECK(g_settings.url.empty() && g_settings.broadcast == "obs/test");
+		auto *ctx = static_cast<moq_source *>(createSource());
+		g_info.get_properties(ctx);
+		CHECK(g_status == "Status: Disconnected");
+		CHECK(!ctx->connection);
+		g_settings.url = "http://localhost";
+		g_settings.token = "secret";
+		g_info.update(ctx, settingsData());
+		g_info.get_properties(ctx);
+		CHECK(g_status.find("secure relay URL") != std::string::npos);
+		g_settings.url = "https://localhost/?jwt=other";
+		g_info.update(ctx, settingsData());
+		Drain(ctx->worker);
+		g_info.get_properties(ctx);
+		CHECK(g_refreshes >= 2 && g_status.find("jwt") != std::string::npos);
+		CHECK(!ctx->connection && ctx->reconnect.due == Clock::time_point::max());
+		destroySource(ctx);
+	}
+	report("empty URL and token validation in properties");
+
+	{
+		TestRelay relay(true, {}, false);
+		reset(relay.Url());
+		auto *ctx = static_cast<moq_source *>(createSource());
+		CHECK(WaitFor([&] {
+			std::lock_guard lock(ctx->mutex);
+			return ctx->reconnect.due != Clock::time_point::max();
+		}));
+		relay.ServeFingerprint();
+		Publisher publisher(relay, "obs/test");
+		CHECK(publisher.WriteUntil([] { return g_output_audio && g_output_frames; }));
+		g_info.get_properties(ctx);
+		CHECK(g_status == "Status: Playing");
+		CHECK(g_reconnect && g_reconnect_data == ctx);
+		g_reconnect(nullptr, nullptr, g_reconnect_data);
+		CHECK(WaitFor([&] { return relay.Accepted() == 2; }));
+		{
+			std::lock_guard lock(ctx->mutex);
+			auto conn = ctx->connection;
+			moq_source_on_state(ctx, conn, moq::unexpected(moq::Error(moq::Error::kForbidden{})));
+			CHECK(!ctx->connection && ctx->reconnect.due == Clock::time_point::max());
+		}
+		g_info.get_properties(ctx);
+		CHECK(g_status == "Status: " + moq::Error(moq::Error::kForbidden{}).to_string());
+		destroySource(ctx);
+	}
+	report("late relay, manual reconnect and terminal auth refusal");
+
+	{
+		TestRelay relay(true, {}, false);
+		reset(relay.Url());
+		auto *ctx = static_cast<moq_source *>(createSource());
+		CHECK(WaitFor([&] {
+			std::lock_guard lock(ctx->mutex);
+			return ctx->reconnect.due != Clock::time_point::max();
+		}));
+		destroySource(ctx);
+	}
+	report("destroy while backing off");
+
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		auto *ctx = static_cast<moq_source *>(createSource());
+		CHECK(publisher.WriteUntil([] { return g_output_frames && g_output_audio; }));
+		g_obs_sample_rate = 44100;
+		CHECK(publisher.WriteUntil([] { return lastAudio().samples_per_sec == 44100; }));
+		auto error = moq::Error(moq::Error::kTransport{"interrupted"});
+		const int blanks = g_blank_calls;
+		{
+			std::lock_guard lock(ctx->mutex);
+			auto conn = ctx->connection;
+			moq_source_on_frame(ctx, conn, conn->video, moq::unexpected(error));
+			CHECK(!conn->video && conn->audio && g_blank_calls > blanks);
+			obs_source_audio audio{};
+			CHECK(!moq_source_on_audio_read(ctx, conn, conn->audio, moq::unexpected(error), audio));
+			CHECK(!conn->audio);
+		}
+		g_obs_sample_rate = 48000;
+		const int frames = g_output_frames;
+		CHECK(publisher.WriteUntil(
+			[&] { return g_output_frames > frames && lastAudio().samples_per_sec == 48000; }));
+		{
+			std::lock_guard lock(ctx->mutex);
+			auto conn = ctx->connection;
+			moq_source_on_catalog(ctx, conn, std::optional<moq::Catalog>{});
+			CHECK(conn->video && conn->audio && conn->catalog_snapshot && !conn->catalog);
+			moq_source_on_catalog(ctx, conn, moq::unexpected(error));
+			CHECK(!conn->video && !conn->audio && !conn->pending_audio && !conn->pending_video);
+			CHECK(!conn->catalog_snapshot && !conn->catalog && !conn->viewer);
+		}
+		const int after = g_output_frames;
+		const int audio = g_output_audio;
+		CHECK(publisher.WriteUntil([&] { return g_output_frames > after && g_output_audio > audio; }));
+		CHECK(relay.Accepted() == 1);
+		destroySource(ctx);
+	}
+	report("active tracks recover at the new mixer rate and catalog resubscribes");
+
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		void *source = createSource();
+		{
+			Publisher first(relay, "obs/test", true, true, 100'000'000);
+			CHECK(first.WriteUntil([] { return g_output_frames && g_output_audio; }));
+		}
+		const uint64_t video = g_last_timestamp;
+		const uint64_t audio = g_audio_end;
+		const int frames = g_output_frames;
+		const int buffers = g_output_audio;
+		Publisher restarted(relay, "obs/test");
+		CHECK(restarted.WriteUntil(
+			[&] { return g_output_frames > frames + 10 && g_output_audio > buffers + 10; }));
+		destroySource(source);
+		CHECK(g_last_timestamp > video && g_last_audio_timestamp >= audio);
+		CHECK(!g_audio_rewound && std::is_sorted(g_video_timestamps.begin(), g_video_timestamps.end()));
+	}
+	report("publisher restarting its clock keeps OBS output monotonic");
 
 	// The TLS key log is off unless the toggle asks for it, and reaches the dial's QUIC config.
 	{
@@ -1772,6 +1978,50 @@ int main()
 	}
 	report("replacement waits for first frame");
 
+	// A same-publisher rendition can join with media that overlaps the old video by more than
+	// OBS's resync threshold, including after a failed track. Keep the shared publisher clock.
+	for (bool failed : {false, true}) {
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test", true, true, 6'000'000);
+		auto *ctx = static_cast<moq_source *>(createSource());
+		CHECK(publisher.WriteUntil([] { return g_output_frames && g_output_audio; }));
+		FreezeCatalog(ctx, publisher);
+		moq::VideoInit init{};
+		init.format = moq::VideoFormat::h264();
+		init.data = TestH264Init();
+		auto replacement =
+			TestOk(moq::MediaTrackProducer::video(publisher.broadcast,
+							      moq::MediaTarget::kNamed{std::string("!overlap")}, init),
+			       "overlap replacement");
+		if (failed) {
+			std::lock_guard lock(ctx->mutex);
+			auto conn = ctx->connection;
+			moq_source_track_failed(ctx, conn, conn->video, moq::Error::kTransport{"interrupted"});
+			CHECK(!conn->video && conn->audio);
+		}
+		DeliverCatalog(ctx, CatalogPreferring(publisher, "!overlap"));
+		CHECK(WaitFor([&] {
+			std::lock_guard lock(ctx->mutex);
+			const auto &pending = ctx->connection->pending_video;
+			return pending && pending->consumer;
+		}));
+		const uint64_t before = g_last_timestamp;
+		const uint64_t live = before / 1000 + 1'000'000;
+		TestOk(replacement->write_frame(moq::Frame{TestH264Keyframe(), Micros(live - 4'000'000)}),
+		       "overlap replacement frame");
+		CHECK(WaitFor([&] {
+			std::lock_guard lock(ctx->mutex);
+			return ctx->connection->video && ctx->connection->video->id == "!overlap";
+		}));
+		CHECK(g_last_timestamp > before);
+		TestOk(replacement->write_frame(moq::Frame{TestH264Keyframe(), Micros(live)}),
+		       "live replacement frame");
+		CHECK(WaitFor([&] { return g_last_timestamp == live * 1000; }));
+		destroySource(ctx);
+	}
+	report("same-publisher video overlap keeps the shared clock through replacement and recovery");
+
 	// A keyframe flag or accepted packet is not proof that the replacement decodes.
 	for (int failure : {2, 3}) {
 		TestRelay relay;
@@ -2097,8 +2347,8 @@ int main()
 		int audio = g_output_audio;
 		CHECK(first->WriteUntil(
 			[&] { return g_output_frames >= frames + 10 && g_output_audio >= audio + 10; }));
-		CHECK(!PlaysFrom(1'000'000'000));
-		CHECK(second.WriteUntil([] { return PlaysFrom(1'000'000'000); }));
+		CHECK(!PlaysFrom(source, 1'000'000'000));
+		CHECK(second.WriteUntil([&] { return PlaysFrom(source, 1'000'000'000); }));
 		first.reset();
 		frames = g_output_frames;
 		audio = g_output_audio;
@@ -2136,7 +2386,7 @@ int main()
 		}
 		CHECK(g_blank_calls > blanks);
 		Publisher third(relay, "obs/test", true, true, 1'000'000'000);
-		CHECK(third.WriteUntil([] { return PlaysFrom(1'000'000'000); }));
+		CHECK(third.WriteUntil([&] { return PlaysFrom(source, 1'000'000'000); }));
 		destroySource(source);
 	}
 	report("failed replacement catalog waits for the next identity");
@@ -2152,7 +2402,7 @@ int main()
 			CHECK(first.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
 		}
 		Publisher second(relay, "obs/test", true, true, 1'000'000'000);
-		CHECK(second.WriteUntil([] { return PlaysFrom(1'000'000'000); }));
+		CHECK(second.WriteUntil([&] { return PlaysFrom(source, 1'000'000'000); }));
 		destroySource(source);
 	}
 	report("follows a publisher restart");

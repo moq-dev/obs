@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -44,6 +45,9 @@ extern "C" {
 static constexpr uint64_t kDelayMax = 10'000'000'000;
 // The furthest any Latest join reaches back: the longest playout delay plus the longest warmup.
 static constexpr uint64_t kResumeReach = 2 * kDelayMax;
+// Match libobs's strict MAX_TS_VAR check for out-of-bounds timestamps (nanoseconds).
+// https://github.com/obsproject/obs-studio/blob/32.2.2/libobs/obs-internal.h#L1059-L1067
+static constexpr uint64_t kObsTimestampVariance = 2'000'000'000;
 
 // Map a catalog video codec string to an FFmpeg codec ID
 static AVCodecID codec_string_to_id(const char *codec, size_t len)
@@ -168,6 +172,15 @@ struct AudioSelection {
 	size_t next = 0;
 };
 
+// Both tracks of a publisher share an origin, even while the previous
+// publisher is draining. Overlap trimming stays in the media clock.
+struct Timeline {
+	std::optional<uint64_t> origin;
+	uint64_t base = 0;
+	std::optional<uint64_t> video, audio;
+	uint64_t audio_floor = 0, video_floor = 0;
+};
+
 // One subscribed track: what it is, the consumer once subscribed, and the pending
 // call that subscribes or reads its next frame. Dropping it cancels that call.
 struct Track {
@@ -179,6 +192,7 @@ struct Track {
 	std::string id;
 	// The publisher identity the track reads, so a newer one resubscribes even an unchanged rendition.
 	uint64_t identity = 0;
+	std::shared_ptr<Timeline> timeline;
 	// The rendition the decoder was built from.
 	std::optional<moq::Video> video_config;
 	std::optional<moq::Audio> audio_config;
@@ -203,6 +217,30 @@ struct Track {
 	std::optional<moq::Continuation> call;
 };
 
+using Clock = std::chrono::steady_clock;
+
+struct Backoff {
+	Clock::time_point due = Clock::time_point::max();
+	int delay_ms = 1000;
+
+	void schedule()
+	{
+		static thread_local std::mt19937 rng(std::random_device{}());
+		const int jitter = delay_ms * 15 / 100;
+		const int ms = std::uniform_int_distribution<int>(delay_ms - jitter, delay_ms + jitter)(rng);
+		due = Clock::now() + std::chrono::milliseconds(std::min(ms, 15000));
+		delay_ms = std::min(delay_ms * 2, 15000);
+	}
+
+	bool take(Clock::time_point now)
+	{
+		if (due > now)
+			return false;
+		due = Clock::time_point::max();
+		return true;
+	}
+};
+
 // Everything one connect owns, from the client to the tracks. A reconnect, a
 // settings change, a terminal failure, or destroy drops it whole, which cancels
 // every pending call it holds.
@@ -217,8 +255,12 @@ struct Connection {
 
 	// How many publisher identities `announced` has handed out; the newest is the one read.
 	uint64_t identity = 0;
+	std::shared_ptr<Timeline> timeline;
 	std::shared_ptr<moq::BroadcastConsumer> consumer;
 	std::shared_ptr<moq::MediaCatalogConsumer> catalog;
+	std::optional<moq::Catalog> catalog_snapshot;
+	std::shared_ptr<moq::Viewer> viewer;
+	Backoff retry_catalog, retry_video, retry_audio;
 
 	// The connect, then the session's lifecycle revisions.
 	std::optional<moq::Continuation> session_call;
@@ -255,14 +297,15 @@ struct moq_source {
 	std::string broadcast;
 	std::string token;
 	bool keylog = false;
+	std::string status = "Disconnected";
+	Backoff reconnect;
+	// End of the last output of each kind and when the newest one was sent.
+	uint64_t next_audio = 0, next_video = 0;
+	std::optional<Clock::time_point> last_output;
 
 	// The current connection, or null while disconnected. A continuation for any
 	// other connection is stale and returns without touching anything.
 	std::shared_ptr<Connection> connection;
-
-	// The OBS mixer's rate, which audio is resampled to so OBS need not resample it
-	// again. Zero when OBS has no audio output. Set once at create.
-	uint32_t sample_rate = 0;
 
 	// Runs every continuation; destroy stops it before freeing the source.
 	MoQWorker worker;
@@ -332,7 +375,7 @@ moq_source_identity_current(struct moq_source *ctx, const std::shared_ptr<Connec
 					  [identity = conn->identity, callback](struct moq_source *ctx,
 										const std::shared_ptr<Connection> &conn,
 										Output output) {
-						  if (conn->identity == identity)
+						  if (conn->consumer && conn->identity == identity)
 							  callback(ctx, conn, std::move(output));
 					  });
 }
@@ -343,12 +386,6 @@ static void *moq_source_create(obs_data_t *settings, obs_source_t *source)
 		return nullptr;
 	auto ctx = std::make_unique<moq_source>();
 	ctx->source = source;
-	obs_audio_info audio = {};
-	if (obs_get_audio_info(&audio))
-		ctx->sample_rate = audio.samples_per_sec;
-
-	// Dimensions will be set dynamically from the stream.
-
 	// Load settings from OBS - this will auto-connect if settings are valid
 	// (moq_source_update detects settings changed from empty and reconnects)
 	moq_source_update(ctx.get(), settings);
@@ -365,7 +402,6 @@ static void moq_source_destroy(void *data)
 		std::lock_guard<std::mutex> lock(ctx->mutex);
 		moq_source_disconnect_locked(ctx);
 	}
-
 	// Drops whatever is still queued and waits out a continuation in flight, which
 	// may be parked on ctx->mutex; so this must not hold it. Nothing touches ctx
 	// once it returns.
@@ -396,37 +432,19 @@ static void moq_source_update(void *data, obs_data_t *settings)
 			: token.substr(token_start, token.find_last_not_of(" \t\r\n") - token_start + 1);
 	const bool keylog = obs_data_get_bool(settings, "quic_keylog");
 
-	bool settings_changed;
-	{
-		std::lock_guard<std::mutex> lock(ctx->mutex);
-		settings_changed = url != ctx->url || broadcast != ctx->broadcast || token != ctx->token ||
-				   keylog != ctx->keylog;
-		ctx->url = url;
-		ctx->broadcast = broadcast;
-		ctx->token = token;
-		ctx->keylog = keylog;
-	}
-
-	// Check if new settings are valid for connection
-	// An empty broadcast name follows the unnamed broadcast at the URL path, like the dock and output.
-	const bool valid = !url.empty();
-
-	// If settings changed and are valid, reconnect
-	if (settings_changed && valid) {
-		LOG_INFO("Settings changed, reconnecting (url=%s, broadcast=%s)", MoQRedactUrl(url).c_str(),
-			 broadcast.c_str());
-		moq_source_reconnect(ctx);
-	} else if (settings_changed && !valid) {
-		LOG_INFO("Settings changed but invalid - disconnecting");
-		std::lock_guard<std::mutex> lock(ctx->mutex);
-		moq_source_disconnect_locked(ctx);
-		moq_source_blank_video(ctx);
-	}
+	std::lock_guard<std::mutex> lock(ctx->mutex);
+	if (url == ctx->url && broadcast == ctx->broadcast && token == ctx->token && keylog == ctx->keylog)
+		return;
+	ctx->url = url;
+	ctx->broadcast = broadcast;
+	ctx->token = token;
+	ctx->keylog = keylog;
+	moq_source_reconnect(ctx);
 }
 
 static void moq_source_get_defaults(obs_data_t *settings)
 {
-	obs_data_set_default_string(settings, "url", "http://localhost:4443");
+	obs_data_set_default_string(settings, "url", "");
 	obs_data_set_default_string(settings, "bearer_token", "");
 	obs_data_set_default_string(settings, "broadcast", "obs/test");
 	obs_data_set_default_bool(settings, "quic_keylog", false);
@@ -434,28 +452,106 @@ static void moq_source_get_defaults(obs_data_t *settings)
 
 static obs_properties_t *moq_source_properties(void *data)
 {
-	UNUSED_PARAMETER(data);
-
 	obs_properties_t *props = obs_properties_create();
 
-	obs_properties_add_text(props, "url", "URL", OBS_TEXT_DEFAULT);
-	obs_properties_add_text(props, "bearer_token", "Bearer token", OBS_TEXT_PASSWORD);
-	obs_properties_add_text(props, "broadcast", "Broadcast name (optional)", OBS_TEXT_DEFAULT);
+	auto *url = obs_properties_add_text(props, "url", "URL", OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(url, "Relay URL. Leave empty to keep this source disconnected.");
+	auto *token = obs_properties_add_text(props, "bearer_token", "Bearer token", OBS_TEXT_PASSWORD);
+	obs_property_set_long_description(token,
+					  "Bearer token. Use HTTPS or another secure relay URL when a token is set.");
+	auto *broadcast = obs_properties_add_text(props, "broadcast", "Broadcast name (optional)", OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(broadcast,
+					  "Broadcast to follow. Empty follows the unnamed broadcast at the URL path.");
 	// Writes TLS session secrets to the file SSLKEYLOGFILE names, to decrypt a packet
 	// capture; without SSLKEYLOGFILE the dial fails.
-	obs_properties_add_bool(props, "quic_keylog", "TLS key log");
+	auto *keylog = obs_properties_add_bool(props, "quic_keylog", "TLS key log");
+	obs_property_set_long_description(
+		keylog, "Writes TLS secrets to SSLKEYLOGFILE. Enabling this fails unless OBS has SSLKEYLOGFILE set.");
+	auto *ctx = static_cast<moq_source *>(data);
+	std::string label = "Status: ";
+	if (ctx) {
+		std::lock_guard<std::mutex> lock(ctx->mutex);
+		label += ctx->status;
+	} else {
+		label += "Disconnected";
+	}
+	auto *status = obs_properties_add_text(props, "status", label.c_str(), OBS_TEXT_INFO);
+	obs_property_set_enabled(status, false);
+	auto *button = obs_properties_add_button2(
+		props, "reconnect", "Reconnect",
+		[](obs_properties_t *, obs_property_t *, void *data) {
+			if (auto *ctx = static_cast<moq_source *>(data)) {
+				std::lock_guard<std::mutex> lock(ctx->mutex);
+				moq_source_reconnect(ctx);
+			}
+			return false;
+		},
+		ctx);
+	obs_property_set_enabled(button, ctx != nullptr);
 
 	return props;
 }
 
-// Tear down the connection after a failure to reach playable media, leaving the
-// source disconnected so the next update/reconnect starts clean.
-//
-// NOTE: Caller must hold ctx->mutex.
-static void moq_source_fail_locked(struct moq_source *ctx)
+// Called under the source lock. OBS may synchronously ask for properties again.
+static void moq_source_status(moq_source *ctx, const std::string &status)
 {
+	if (ctx->status == status)
+		return;
+	ctx->status = status;
+	ctx->worker.Executor()([ctx] { obs_source_update_properties(ctx->source); });
+}
+
+static void moq_source_dial(moq_source *ctx);
+static void moq_source_subscribe_catalog(moq_source *ctx, const std::shared_ptr<Connection> &conn);
+
+// Recheck deadlines under the lock. A wake racing a settings or identity
+// change can never run an old request or retain a stale connection.
+static void moq_source_arm(moq_source *ctx)
+{
+	auto due = ctx->reconnect.due;
+	if (auto conn = ctx->connection)
+		due = std::min({due, conn->retry_catalog.due, conn->retry_video.due, conn->retry_audio.due});
+	if (due == Clock::time_point::max()) {
+		ctx->worker.WakeAt(due, {});
+		return;
+	}
+	ctx->worker.WakeAt(due, [ctx] {
+		std::lock_guard<std::mutex> lock(ctx->mutex);
+		const auto now = Clock::now();
+		if (ctx->reconnect.take(now))
+			moq_source_dial(ctx);
+		if (auto conn = ctx->connection) {
+			if (conn->retry_catalog.take(now))
+				moq_source_subscribe_catalog(ctx, conn);
+			if (conn->catalog_snapshot) {
+				if (conn->retry_video.take(now)) {
+					conn->pending_video.reset();
+					moq_source_subscribe_video(ctx, conn, *conn->catalog_snapshot);
+				}
+				if (conn->retry_audio.take(now)) {
+					conn->pending_audio.reset();
+					moq_source_subscribe_audio(ctx, conn, *conn->catalog_snapshot);
+				}
+			}
+		}
+		moq_source_arm(ctx);
+	});
+}
+
+static void moq_source_fail_locked(moq_source *ctx, const moq::Error &error, bool local = false)
+{
+	const auto &kind = error.get_variant();
+	const bool retry = !local && !moq::error_is_auth(error) && !std::holds_alternative<moq::Error::kUrl>(kind) &&
+			   !std::holds_alternative<moq::Error::kConfig>(kind) &&
+			   !std::holds_alternative<moq::Error::kInvalidPrefix>(kind) &&
+			   !std::holds_alternative<moq::Error::kInvalidIdentity>(kind);
 	moq_source_disconnect_locked(ctx);
 	moq_source_blank_video(ctx);
+	moq_source_status(ctx, error.to_string() + (retry ? " (retrying…)" : ""));
+	if (retry) {
+		ctx->reconnect.schedule();
+		moq_source_arm(ctx);
+	}
 }
 
 static moq::ClientConfig moq_source_client_config(const moq_source &ctx)
@@ -468,23 +564,42 @@ static moq::ClientConfig moq_source_client_config(const moq_source &ctx)
 	return config;
 }
 
+// An explicit reconnect starts a new retry sequence under the source lock.
 static void moq_source_reconnect(struct moq_source *ctx)
 {
-	std::lock_guard<std::mutex> lock(ctx->mutex);
 	moq_source_disconnect_locked(ctx);
-
-	// Blank video while reconnecting to avoid showing stale frames
+	ctx->reconnect = {};
 	moq_source_blank_video(ctx);
-	if (ctx->connection || ctx->url.empty())
+	if (ctx->connection)
 		return; // An update re-entered while blanking.
+	if (ctx->url.empty()) {
+		moq_source_status(ctx, "Disconnected");
+		return;
+	}
+	moq_source_dial(ctx);
+}
 
+static void moq_source_dial(moq_source *ctx)
+{
+	// moq-tokio Client::supports. Unsupported schemes surface as Connect,
+	// indistinguishable from transient dial failures once handed to the FFI.
+	auto scheme = ctx->url.substr(0, ctx->url.find(':'));
+	for (auto &c : scheme)
+		if (c >= 'A' && c <= 'Z')
+			c += 'a' - 'A';
+	if (ctx->url.find(':') != std::string::npos && scheme != "http" && scheme != "https" && scheme != "ws" &&
+	    scheme != "wss" && scheme != "moqt" && scheme != "moql" && scheme != "tcp" && scheme != "tls" &&
+	    scheme != "unix") {
+		moq_source_status(ctx, "Unsupported relay URL scheme");
+		return;
+	}
 	if (!ctx->token.empty()) {
-		const auto scheme = ctx->url.substr(0, ctx->url.find(':'));
 		if (scheme.empty() ||
 		    scheme.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") !=
 			    std::string::npos ||
 		    MoQDial::IsCleartext(scheme)) {
-			LOG_ERROR("Bearer token requires a secure relay URL");
+			moq_source_status(ctx, "Bearer token requires a secure relay URL");
+			LOG_ERROR("%s", ctx->status.c_str());
 			return;
 		}
 		// Unix dials carry the request target in the URL's path query parameter.
@@ -493,7 +608,8 @@ static void moq_source_reconnect(struct moq_source *ctx)
 		if (unix_socket)
 			target = MoQQueryValue(target, "path").value_or("");
 		if (MoQQueryValue(target, "jwt")) {
-			LOG_ERROR("Remove the URL's jwt parameter before setting a bearer token");
+			moq_source_status(ctx, "Remove the URL's jwt parameter before setting a bearer token");
+			LOG_ERROR("%s", ctx->status.c_str());
 			return;
 		}
 	}
@@ -505,12 +621,14 @@ static void moq_source_reconnect(struct moq_source *ctx)
 	// remote's announcements.
 	auto client = moq::Client::init(moq_source_client_config(*ctx));
 	if (!client) {
-		// Already disconnected and blanked above.
+		moq_source_status(ctx, client.error().to_string());
 		LOG_ERROR("Failed to create MoQ client: %s", client.error().to_string().c_str());
 		return;
 	}
 	conn->client = *client;
 	ctx->connection = conn;
+	if (ctx->reconnect.delay_ms == 1000)
+		moq_source_status(ctx, "Connecting…");
 
 	LOG_INFO("Connecting to MoQ server: %s", MoQRedactUrl(conn->url).c_str());
 
@@ -524,7 +642,7 @@ static void moq_source_on_connect(struct moq_source *ctx, const std::shared_ptr<
 {
 	if (!result) {
 		LOG_ERROR("MoQ session error: %s", result.error().to_string().c_str());
-		moq_source_fail_locked(ctx);
+		moq_source_fail_locked(ctx, result.error());
 		return;
 	}
 
@@ -540,7 +658,7 @@ static void moq_source_on_connect(struct moq_source *ctx, const std::shared_ptr<
 	if (!announced) {
 		LOG_ERROR("Failed to request broadcast '%s': %s", conn->broadcast.c_str(),
 			  announced.error().to_string().c_str());
-		moq_source_fail_locked(ctx);
+		moq_source_fail_locked(ctx, announced.error(), true);
 		return;
 	}
 	conn->announced = *announced;
@@ -564,45 +682,49 @@ static void moq_source_on_broadcast(struct moq_source *ctx, const std::shared_pt
 	if (!result) {
 		LOG_ERROR("Failed to resolve broadcast '%s': %s", conn->broadcast.c_str(),
 			  result.error().to_string().c_str());
-		moq_source_fail_locked(ctx);
+		moq_source_fail_locked(ctx, result.error());
 		return;
 	}
 
-	// The offline identity's tracks end on their own once its route dies, holding the last
-	// frame, so only wait for whatever serves the path next.
-	if (!*result) {
-		LOG_INFO("Broadcast went offline: %s", conn->broadcast.c_str());
-		moq_source_next_broadcast(ctx, conn);
-		return;
-	}
-
-	// Another identity took over, or the broadcast came back. The previous one's active tracks
-	// keep playing until the new catalog's renditions commit, or until they end once its
-	// route dies, holding the last frame.
-	if (conn->identity++ > 0)
-		LOG_INFO("Following a new publisher identity of broadcast: %s", conn->broadcast.c_str());
-	conn->consumer = *result;
+	// A new announcement supersedes catalog work, including retries. Keep
+	// playing the old tracks until the replacements commit.
+	conn->catalog_call.reset();
 	conn->catalog.reset();
+	conn->catalog_snapshot.reset();
+	conn->viewer.reset();
 	conn->pending_video.reset();
 	conn->pending_audio.reset();
+	conn->retry_catalog = {};
+	conn->retry_video = {};
+	conn->retry_audio = {};
+	moq_source_arm(ctx);
+	conn->consumer = *result;
+	if (!conn->consumer) {
+		LOG_INFO("Broadcast went offline: %s", conn->broadcast.c_str());
+		moq_source_status(ctx, "Connected (waiting for broadcast)");
+	} else {
+		if (conn->identity++ > 0)
+			LOG_INFO("Following a new publisher identity of broadcast: %s", conn->broadcast.c_str());
+		conn->timeline = std::make_shared<Timeline>();
+		moq_source_subscribe_catalog(ctx, conn);
+	}
+	moq_source_next_broadcast(ctx, conn);
+}
 
+static void moq_source_subscribe_catalog(moq_source *ctx, const std::shared_ptr<Connection> &conn)
+{
 	conn->catalog_call =
 		moq::MediaCatalogConsumer::subscribe(conn->consumer, {})
 			.then(ctx->worker.Executor(),
 			      moq_source_identity_current<moq::expected<std::shared_ptr<moq::MediaCatalogConsumer>>>(
 				      ctx, conn, moq_source_on_catalogs));
-	moq_source_next_broadcast(ctx, conn);
 }
 
 static void moq_source_on_catalogs(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				   moq::expected<std::shared_ptr<moq::MediaCatalogConsumer>> result)
 {
 	if (!result) {
-		// Stop the identity this one replaced too, and wait for the next one.
-		LOG_ERROR("Failed to subscribe to catalog: %s", result.error().to_string().c_str());
-		moq_source_clear_video_locked(ctx);
-		moq_source_clear_audio_locked(ctx);
-		moq_source_blank_video(ctx);
+		moq_source_on_catalog(ctx, conn, moq::unexpected(result.error()));
 		return;
 	}
 
@@ -627,7 +749,7 @@ static void moq_source_on_state(struct moq_source *ctx, const std::shared_ptr<Co
 		// Reconnecting gave up (or the relay refused us). Tear down every
 		// subscription, not just the session, and blank to show the error.
 		LOG_ERROR("MoQ session error: %s", result.error().to_string().c_str());
-		moq_source_fail_locked(ctx);
+		moq_source_fail_locked(ctx, result.error());
 		return;
 	}
 
@@ -644,12 +766,20 @@ static void moq_source_on_state(struct moq_source *ctx, const std::shared_ptr<Co
 			}
 		},
 		phase);
-	if (std::holds_alternative<moq::ConnectionPhase::kClosed>(phase)) {
-		moq_source_fail_locked(ctx);
+	if (const auto *closed = std::get_if<moq::ConnectionPhase::kClosed>(&phase)) {
+		moq_source_fail_locked(ctx, closed->failure.value_or(moq::Error::kClosed{}));
 		return;
 	}
-	if (std::holds_alternative<moq::ConnectionPhase::kConnected>(phase))
+	if (std::holds_alternative<moq::ConnectionPhase::kConnected>(phase)) {
 		LOG_INFO("MoQ session connected (connect %llu)", (unsigned long long)result->connects);
+		ctx->reconnect = {};
+		moq_source_status(ctx, conn->consumer && (conn->audio || conn->video)
+					       ? "Playing"
+					       : "Connected (waiting for broadcast)");
+	} else if (std::holds_alternative<moq::ConnectionPhase::kDisconnected>(phase) ||
+		   std::holds_alternative<moq::ConnectionPhase::kConnecting>(phase)) {
+		moq_source_status(ctx, "Connecting…");
+	}
 
 	moq_source_watch_state(ctx, conn);
 }
@@ -664,23 +794,68 @@ static void moq_source_next_catalog(struct moq_source *ctx, const std::shared_pt
 static void moq_source_on_catalog(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				  moq::expected<std::optional<moq::Catalog>> result)
 {
-	if (!result) {
-		LOG_ERROR("Catalog subscription error: %s", result.error().to_string().c_str());
-		moq_source_blank_video(ctx);
+	if (result && !*result) {
+		// A static catalog may finish while its tracks keep playing.
+		conn->catalog_call.reset();
+		conn->catalog.reset();
 		return;
 	}
-	if (!*result) {
-		LOG_DEBUG("Catalog subscription closed cleanly");
+	if (!result) {
+		const auto &error = result.error();
+		LOG_ERROR("Catalog subscription error: %s", error.to_string().c_str());
+		conn->catalog_call.reset();
+		conn->catalog.reset();
+		conn->catalog_snapshot.reset();
+		conn->viewer.reset();
+		conn->retry_audio = {};
+		conn->retry_video = {};
+		moq_source_clear_video_locked(ctx);
+		moq_source_clear_audio_locked(ctx);
+		moq_source_blank_video(ctx);
+		moq_source_status(ctx, "Catalog: " + error.to_string());
+		if (!moq::error_is_auth(error))
+			conn->retry_catalog.schedule();
+		moq_source_arm(ctx);
 		return;
 	}
 
 	LOG_INFO("Catalog update received");
-	// Audio and video are independent catalog sections. Attempt both from this
-	// update, even when either rendition is absent or unsupported.
-	moq_source_subscribe_video(ctx, conn, **result);
+	conn->retry_catalog = {};
+	conn->catalog_snapshot = std::move(**result);
+	const auto &catalog = *conn->catalog_snapshot;
+
+	// The largest enabled rendition of each kind is the ceiling, even when
+	// the currently selected rendition uses less. PROBE carries 53 bits.
+	const auto ceiling = [](const auto &renditions) {
+		uint64_t rate = 0;
+		for (const auto &entry : renditions)
+			if (entry.second.enabled)
+				rate = std::max(rate, entry.second.bitrate.value_or(0));
+		return rate;
+	};
+	constexpr uint64_t max_target = (uint64_t{1} << 53) - 1;
+	const auto video = std::min(ceiling(catalog.video), max_target);
+	const auto demand = video + std::min(ceiling(catalog.audio), max_target - video);
+	if (!demand) {
+		conn->viewer.reset();
+	} else if (conn->viewer) {
+		if (auto updated = conn->viewer->update(demand); !updated)
+			LOG_WARNING("Updating viewer demand: %s", updated.error().to_string().c_str());
+	} else {
+		auto viewer = conn->session->viewers()->watch(demand);
+		if (viewer)
+			conn->viewer = *viewer;
+		else
+			LOG_WARNING("Registering viewer demand: %s", viewer.error().to_string().c_str());
+	}
+
+	// Catalog refreshes must not bypass the backoff for a failing track.
+	if (conn->retry_video.due == Clock::time_point::max())
+		moq_source_subscribe_video(ctx, conn, catalog);
 	if (conn != ctx->connection)
 		return;
-	moq_source_subscribe_audio(ctx, conn, **result);
+	if (conn->retry_audio.due == Clock::time_point::max())
+		moq_source_subscribe_audio(ctx, conn, catalog);
 	moq_source_next_catalog(ctx, conn);
 }
 
@@ -781,13 +956,40 @@ static void moq_source_discard_candidate(const std::shared_ptr<Connection> &conn
 		conn->pending_audio.reset();
 }
 
+// A replacement already reading takes precedence over a fresh subscription.
+// If that attempt also fails, the same backoff continues until a frame commits.
+static void moq_source_track_failed(moq_source *ctx, const std::shared_ptr<Connection> &conn,
+				    const std::shared_ptr<Track> &track, const moq::Error &error)
+{
+	const bool video = track == conn->video || track == conn->pending_video;
+	auto &active = video ? conn->video : conn->audio;
+	auto &pending = video ? conn->pending_video : conn->pending_audio;
+	if (track == active) {
+		active.reset();
+		if (video)
+			moq_source_blank_video(ctx);
+	} else {
+		pending.reset();
+	}
+	// A finished track holds the last frame but no longer has a read.
+	if (!conn->catalog_snapshot || (active && active->identity == conn->identity && active->call))
+		return;
+	moq_source_status(ctx, std::string(video ? "Video: " : "Audio: ") + error.to_string());
+	if (pending || !moq::error_is_auth(error)) {
+		// Give an in-flight replacement the backoff interval to commit.
+		// Once it commits it cancels this retry.
+		(video ? conn->retry_video : conn->retry_audio).schedule();
+		moq_source_arm(ctx);
+	}
+}
+
 static void moq_source_on_subscribed(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				     const std::shared_ptr<Track> &track,
 				     moq::expected<std::shared_ptr<moq::MediaTrackConsumer>> result)
 {
 	if (!result) {
 		LOG_ERROR("Failed to subscribe to %s track: %s", track->kind, result.error().to_string().c_str());
-		moq_source_discard_candidate(conn, track);
+		moq_source_track_failed(ctx, conn, track, result.error());
 		return;
 	}
 	track->consumer = *result;
@@ -813,6 +1015,43 @@ static void moq_source_present_locked(moq_source *ctx, const obs_source_frame *f
 	ctx->mutex.lock();
 }
 
+static uint64_t moq_source_pts(moq_source *ctx, Timeline &clock, uint64_t pts, uint64_t duration = 0,
+			       Clock::time_point now = Clock::now())
+{
+	const auto add = [](uint64_t a, uint64_t b) {
+		return a + std::min(b, UINT64_MAX - a);
+	};
+	auto &last = duration ? clock.audio : clock.video;
+	auto &next = duration ? ctx->next_audio : ctx->next_video;
+	auto &floor = duration ? clock.audio_floor : clock.video_floor;
+	if (!clock.origin || (last && *last > pts && *last - pts > kObsTimestampVariance)) {
+		clock.origin = pts;
+		clock.base = pts;
+		if (ctx->last_output) {
+			// Preserve elapsed silence. Otherwise libobs can place audio in the
+			// past with its old timing adjustment and grow global buffering.
+			auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - *ctx->last_output);
+			clock.base = add(std::max(ctx->next_audio, ctx->next_video), elapsed.count());
+		}
+		clock.video.reset();
+		clock.audio.reset();
+	}
+	// The second track can join earlier in media time, or after more frames
+	// of the previous publisher. Keep its entire preroll above the old end.
+	if (!last)
+		floor = next;
+	last = pts;
+	const uint64_t origin = *clock.origin;
+	const uint64_t mapped = pts >= origin ? add(clock.base, pts - origin)
+					      : clock.base - std::min(origin - pts, clock.base);
+	const auto output = std::max(floor, mapped);
+	next = add(output, std::max<uint64_t>(1, duration));
+	if (floor)
+		floor = next;
+	ctx->last_output = now;
+	return output;
+}
+
 // Hands OBS every picture the decoder has ready, in presentation order. False when a
 // picture failed to decode or convert.
 static bool moq_source_output_video(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
@@ -825,10 +1064,21 @@ static bool moq_source_output_video(struct moq_source *ctx, const std::shared_pt
 		case Decoded::Failed:
 			return false;
 		case Decoded::Ready:
-			// The continuation owns the track and its pixels until OBS returns.
-			if (track == conn->pending_video)
+			auto &frame = track->video_decoder->frame;
+			// Commit before releasing the lock for OBS. The continuation owns the pixels.
+			if (track == conn->pending_video) {
+				// A Latest join on this publisher can overlap by more than OBS's tolerance,
+				// even after the old video failed. Floor that preroll at the old video end
+				// and keep the A/V origin. Each publisher identity owns its own timeline.
+				auto &last = track->timeline->video;
+				if (last && *last > frame.timestamp && *last - frame.timestamp <= kResumeReach)
+					last.reset();
 				conn->video = std::move(conn->pending_video);
-			moq_source_present_locked(ctx, &track->video_decoder->frame);
+				conn->retry_video = {};
+				moq_source_status(ctx, "Playing");
+			}
+			frame.timestamp = moq_source_pts(ctx, *track->timeline, frame.timestamp);
+			moq_source_present_locked(ctx, &frame);
 			if (ctx->connection != conn) {
 				// An update could have blanked before OBS copied this last
 				// picture. The replacement cannot output until this worker returns.
@@ -864,20 +1114,23 @@ static void moq_source_on_frame(struct moq_source *ctx, const std::shared_ptr<Co
 {
 	if (!result) {
 		LOG_ERROR("%s track error: %s", track->kind, result.error().to_string().c_str());
-		moq_source_discard_candidate(conn, track);
+		moq_source_track_failed(ctx, conn, track, result.error());
 		return;
 	}
 	if (!*result) {
 		LOG_DEBUG("%s track closed cleanly", track->kind);
 		// An ended candidate must not replace playback that may still be live.
 		if (track == conn->pending_video && conn->video) {
-			moq_source_discard_candidate(conn, track);
+			moq_source_track_failed(ctx, conn, track, moq::Error::kClosed{});
 			return;
 		}
 		// The decoder holds reordered pictures back until it learns the stream ended. Like a
 		// packet, the end is refused while pictures are pending, so take them first.
 		moq_source_drain_video(ctx, conn, track);
-		moq_source_discard_candidate(conn, track);
+		if (track == conn->pending_video)
+			moq_source_track_failed(ctx, conn, track, moq::Error::kClosed{});
+		else
+			track->call.reset();
 		return;
 	}
 	auto &decoder = *track->video_decoder;
@@ -926,18 +1179,10 @@ static void moq_source_on_frame(struct moq_source *ctx, const std::shared_ptr<Co
 	if (ctx->connection != conn)
 		return;
 	if (!decoded && track == conn->pending_video) {
-		moq_source_discard_candidate(conn, track);
+		moq_source_track_failed(ctx, conn, track, moq::Error::kInternal{"Video decode failed"});
 		return;
 	}
 	moq_source_read_track(ctx, conn, track);
-}
-
-// Stops a failed audio track, leaving a pending replacement to take over.
-static void moq_source_stop_audio(const std::shared_ptr<Connection> &conn, const std::shared_ptr<Track> &track)
-{
-	moq_source_discard_candidate(conn, track);
-	if (track == conn->audio)
-		conn->audio.reset();
 }
 
 static void moq_source_read_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
@@ -975,12 +1220,15 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 {
 	if (!result) {
 		LOG_ERROR("Audio track error: %s", result.error().to_string().c_str());
-		moq_source_stop_audio(conn, track);
+		moq_source_track_failed(ctx, conn, track, result.error());
 		return false;
 	}
 	if (!*result) {
 		LOG_DEBUG("Audio track closed cleanly");
-		moq_source_discard_candidate(conn, track);
+		if (track == conn->pending_audio)
+			moq_source_track_failed(ctx, conn, track, moq::Error::kClosed{});
+		else
+			track->call.reset();
 		return false;
 	}
 
@@ -993,11 +1241,22 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 	// moq-audio delivers whole planar float samples in the layout the track asked for.
 	const auto &frame = read->frame;
 	const auto &layout = track->audio_layout;
+	// The mixer can change without any catalog traffic. Keep playing into
+	// OBS until the new-rate decoder delivers its first buffer.
+	if (track == conn->audio && !conn->pending_audio && conn->catalog_snapshot &&
+	    conn->retry_audio.due == Clock::time_point::max()) {
+		obs_audio_info mixer = {};
+		if (!obs_get_audio_info(&mixer) || mixer.samples_per_sec != layout.sample_rate) {
+			moq_source_subscribe_audio(ctx, conn, *conn->catalog_snapshot);
+			if (!conn->audio)
+				return false;
+		}
+	}
 	const size_t plane = frame.data.size() / layout.channels;
 	if (plane == 0 || plane % sizeof(float) != 0 || plane * layout.channels != frame.data.size()) {
 		LOG_ERROR("Decoded audio frame of %zu bytes is not whole %u-channel samples", frame.data.size(),
 			  layout.channels);
-		moq_source_stop_audio(conn, track);
+		moq_source_track_failed(ctx, conn, track, moq::Error::kInternal{"Misaligned audio frame"});
 		return false;
 	}
 	const uint64_t frames = plane / sizeof(float);
@@ -1063,8 +1322,13 @@ static bool moq_source_on_audio_read(struct moq_source *ctx, const std::shared_p
 	else
 		conn->audio_end.reset();
 
-	if (track == conn->pending_audio)
+	audio.timestamp = moq_source_pts(ctx, *track->timeline, audio.timestamp,
+					 uint64_t(audio.frames) * 1'000'000'000 / layout.sample_rate);
+	if (track == conn->pending_audio) {
 		conn->audio = std::move(conn->pending_audio);
+		conn->retry_audio = {};
+		moq_source_status(ctx, "Playing");
+	}
 	if (++track->audio_frames == 1)
 		LOG_INFO("First audio frame output: %u samples, %u Hz, %u ch", audio.frames, layout.sample_rate,
 			 layout.channels);
@@ -1103,9 +1367,12 @@ static void moq_source_on_audio_subscribed(struct moq_source *ctx, const std::sh
 {
 	if (!result) {
 		LOG_ERROR("Failed to subscribe to Audio track: %s", result.error().to_string().c_str());
-		moq_source_discard_candidate(conn, track);
-		if (std::holds_alternative<moq::Error::kUnsupportedConfig>(result.error().get_variant()))
+		if (std::holds_alternative<moq::Error::kUnsupportedConfig>(result.error().get_variant())) {
+			moq_source_discard_candidate(conn, track);
 			moq_source_try_audio(ctx, conn, track->audio_selection);
+		} else {
+			moq_source_track_failed(ctx, conn, track, result.error());
+		}
 		return;
 	}
 	track->audio_selection.reset();
@@ -1208,7 +1475,7 @@ static void moq_source_subscribe_video(struct moq_source *ctx, const std::shared
 	for (const auto *rendition : candidates) {
 		const auto &id = rendition->first;
 		if (moq_source_same_video(conn->video.get(), id, rendition->second) &&
-		    conn->video->identity == conn->identity) {
+		    conn->video->identity == conn->identity && conn->video->call) {
 			conn->pending_video.reset();
 			return;
 		}
@@ -1224,6 +1491,7 @@ static void moq_source_subscribe_video(struct moq_source *ctx, const std::shared
 
 		auto track = std::make_shared<Track>("Video", id);
 		track->identity = conn->identity;
+		track->timeline = conn->timeline;
 		track->video_config = rendition->second;
 		track->video_decoder = std::move(decoder);
 		conn->pending_video = track;
@@ -1256,15 +1524,27 @@ static void moq_source_subscribe_audio(struct moq_source *ctx, const std::shared
 static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				 const std::shared_ptr<AudioSelection> &selection)
 {
+	obs_audio_info audio = {};
+	if (!obs_get_audio_info(&audio) || !audio.samples_per_sec) {
+		moq_source_clear_audio_locked(ctx);
+		moq_source_status(ctx, "OBS has no audio output");
+		if (conn->catalog_snapshot) {
+			conn->retry_audio.schedule();
+			moq_source_arm(ctx);
+		}
+		return;
+	}
 	while (selection->next < selection->candidates.size()) {
 		const auto *rendition = &selection->candidates[selection->next++];
 		const auto &id = rendition->first;
 		const auto &config = rendition->second;
-		if (moq_source_same_audio(conn->audio.get(), id, config) && conn->audio->identity == conn->identity) {
+		if (moq_source_same_audio(conn->audio.get(), id, config) && conn->audio->identity == conn->identity &&
+		    conn->audio->call && conn->audio->audio_layout.sample_rate == audio.samples_per_sec) {
 			conn->pending_audio.reset();
 			return;
 		}
-		if (moq_source_same_audio(conn->pending_audio.get(), id, config)) {
+		if (moq_source_same_audio(conn->pending_audio.get(), id, config) &&
+		    conn->pending_audio->audio_layout.sample_rate == audio.samples_per_sec) {
 			// Keep the in-flight setup, but fall through against the newest catalog if it refuses.
 			if (!conn->pending_audio->audio_consumer)
 				conn->pending_audio->audio_selection = selection;
@@ -1278,16 +1558,13 @@ static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<C
 				  config.channel_count, id.c_str());
 			continue;
 		}
-		if (!ctx->sample_rate) {
-			LOG_ERROR("OBS has no audio output to play into");
-			break;
-		}
-		layout->sample_rate = ctx->sample_rate;
+		layout->sample_rate = audio.samples_per_sec;
 
 		LOG_INFO("Subscribing to audio track (%s, %u Hz, %u ch)", config.codec.c_str(), config.sample_rate,
 			 config.channel_count);
 		auto track = std::make_shared<Track>("Audio", id);
 		track->identity = conn->identity;
+		track->timeline = conn->timeline;
 		track->audio_config = config;
 		track->audio_layout = *layout;
 		track->audio_selection = selection;
@@ -1324,6 +1601,8 @@ static void moq_source_clear_video_locked(struct moq_source *ctx)
 // NOTE: Caller must hold ctx->mutex.
 static void moq_source_disconnect_locked(struct moq_source *ctx)
 {
+	ctx->reconnect.due = Clock::time_point::max();
+	ctx->worker.WakeAt({}, {});
 	moq_source_clear_video_locked(ctx);
 	moq_source_clear_audio_locked(ctx);
 
@@ -1611,6 +1890,15 @@ static Decoded moq_source_receive_frame(VideoDecoder &decoder)
 
 		LOG_INFO("Scaler initialized for %dx%d pix_fmt=%s", frame->width, frame->height,
 			 av_get_pix_fmt_name(decoded_pix_fmt) ? av_get_pix_fmt_name(decoded_pix_fmt) : "unknown");
+	}
+
+	// Use the decoded matrix and range even when they change without a resize.
+	const int *matrix = sws_getCoefficients(frame->colorspace == AVCOL_SPC_BT709 ? SWS_CS_ITU709 : SWS_CS_ITU601);
+	if (sws_setColorspaceDetails(decoder.sws_ctx, matrix, frame->color_range == AVCOL_RANGE_JPEG, matrix, 1, 0,
+				     1 << 16, 1 << 16) < 0) {
+		LOG_ERROR("Failed to set video colorspace");
+		av_frame_free(&frame);
+		return Decoded::Failed;
 	}
 
 	// Convert YUV420P to RGBA
