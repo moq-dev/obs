@@ -11,15 +11,11 @@ Done 2026-12-26 (agent, with the maintainer's npm login):
 - Added the trusted publisher `moq-dev/obs` / `release-js.yml` / `npm` (npm publish allowed) on npmjs.com and deleted the `moq-dev/moq` one. npm locks the repository on an existing connection, so changing it means adding a new one.
 - `release-js.yml`'s `workflow_dispatch` [dry run](https://github.com/moq-dev/obs/actions/runs/51993400348) passed on `main`.
 
+Decided 2026-12-26 (`quest-plan/w8-p7-prune-and-decide`):
+- ✅ Publish `@moq/obs@0.23.0` directly from `main` now (minor bump on `0.x` covering `#80`'s changed `addSource()` defaults — `enabled` defaults to `false` and Studio Mode targets the preview scene — plus `#125`'s first-run setup fixes and `#135`'s `@moq/* 0.22.1` sync) so the pending npm OIDC trusted publisher validates immediately with >40 hours of margin before `2026-12-28 18:56 UTC` without shipping breaking defaults under `0.22.1` or blocking on [PR #130](https://github.com/moq-dev/obs/pull/130) (rejected: letting the trusted publisher lapse; publishing `main` as `0.22.1`; holding validation behind `#130`). Ship `#130`'s breaking `Obs.configure()` token check in `@moq/obs@0.24.0` once it lands.
+
 Remaining:
-- npm shows the new publisher as "Pending validation" and requires one publish before 2026-12-28 18:56 UTC to keep it. If that passes unused, add it again.
-- `@moq/obs@0.22.0` is already on npm, so bump `js/package.json` first; `js/release.sh` skips a version that is already published.
-- Confirm the publish carries provenance and the publisher's status turns valid, then delete this quest.
+- Bump `version` in `js/package.json` from `0.22.0` to `0.23.0`, merge to `main`, and push the matching `js-v0.23.0` tag (`@moq/obs@0.22.0` is already on npm, and `js/release.sh` skips already-published versions).
+- Confirm `.github/workflows/release-js.yml` publishes with provenance and the npm trusted publisher status switches from "Pending validation" to valid, then delete this quest.
 
 Public API: none. Wire: none.
-
-## Waiting
-
-- Maintainer: publish the next `@moq/obs` version from `moq-dev/obs` before 2026-12-28 18:56 UTC?
-  - Release after https://github.com/moq-dev/obs/pull/125 and https://github.com/moq-dev/obs/pull/130 land (Recommended) - validates the publisher in time and ships the setup fixes; falls back to releasing `main` as it is if they are late
-  - Let the publisher lapse - no release now, but the npm setup must be repeated, which needs an npm one-time code

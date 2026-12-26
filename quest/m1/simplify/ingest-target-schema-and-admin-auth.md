@@ -23,13 +23,13 @@ Steps:
 
 2. **Enforce admin bearer auth structurally via Axum router middleware (`ingest/src/admin.rs`).**
    - Split `admin::router(state)` into:
-     - Public routes: `/healthz` (and `/readyz` once [Add live RTMPS TLS certificate reload (SIGHUP) and graceful /readyz drain mode to moq-ingest](/quest/m1/ingest-tls-reload-and-drain.md) lands).
-     - Protected routes: `/metrics`, `/v1/streams`, `/v1/streams/{id}/targets`, `/v1/streams/{id}`, `/v1/break-glass` (and `/v1/drain` if present), wrapped with `.route_layer(axum::middleware::from_fn_with_state(state.clone(), require_bearer_auth))`.
+     - Public routes: `/healthz`.
+     - Protected routes: `/metrics`, `/v1/streams`, `/v1/streams/{id}/targets`, `/v1/streams/{id}`, `/v1/break-glass`, wrapped with `.route_layer(axum::middleware::from_fn_with_state(state.clone(), require_bearer_auth))`.
    - Remove `headers: HeaderMap` and the repeated `if let Err(resp) = check_auth(...)` blocks from every protected handler, and deduplicate the shared metric-increment + registry-notify + JSON response tail of `set_break_glass` / `clear_break_glass`.
 
 3. **Validation.**
    - Extend `ingest/src/config/test.rs` and `ingest/tests/startup.rs` to verify `kind = "moq"` rejects `stream_key`, `kind = "rtmp"` rejects `broadcast` (including `broadcast = ""`), unknown `kind` fails cleanly, a typo in a second `[[routes.targets]]` entry still reports that key's exact line, and all shipped configs (`ingest/config.example.toml`, `ingest/examples/*.toml`) pass `ingest/tests/examples.rs`.
-   - Verify bearer auth middleware rejects missing/wrong tokens with `401 Unauthorized` across `/metrics` and all `/v1/*` routes while keeping `/healthz` (and `/readyz` if present) accessible without a token.
+   - Verify bearer auth middleware rejects missing/wrong tokens with `401 Unauthorized` across `/metrics` and all `/v1/*` routes while keeping `/healthz` accessible without a token.
    - Run `just ci` (`rust-clippy`, `rust-test`, `rust-lint`).
 
 Public API: `Config::validate()` rejects cross-protocol keys (`stream_key` on `kind = "moq"`, `broadcast` on `kind = "rtmp"`) on TOML `[[routes.targets]]` instead of silently ignoring them (`moq-ingest` is `publish = false`). Wire: none.
@@ -37,4 +37,3 @@ Public API: `Config::validate()` rejects cross-protocol keys (`stream_key` on `k
 ## Related
 
 - [Delete dead ingest sink wrappers, unimplemented required flag, and hand-rolled TestEncoder](/quest/m1/simplify/dead-code-and-test-encoder.md) - removes unused `required: bool` from `StaticTarget` and `TargetSpec`
-- [Add live RTMPS TLS certificate reload (SIGHUP) and graceful /readyz drain mode to moq-ingest](/quest/m1/ingest-tls-reload-and-drain.md) - adds `/readyz` (public) and `/v1/drain` (protected) in `ingest/src/admin.rs`
