@@ -12,6 +12,12 @@
 race:^_R
 race:.rs$
 
+# In uninstrumented libmoq_ffi.a, uniffi_core::Scheduler's Mutex protects the
+# callback handoff from poll to cancel or free. RustFuture's own Mutex guards
+# the future during poll, complete and free. Inlining can leave only an
+# unmangled extern "C" wrapper with no .rs location.
+race:^ffi_moq_ffi_rust_future_
+
 # aws-lc is C built inside moq-ffi without the sanitizer too. A TLS connection's
 # state moves between moq-ffi's worker threads through tokio's handoffs, so its
 # buffer copies can report with only aws-lc frames left on the stack and no _R
