@@ -1519,10 +1519,15 @@ int main()
 		snapshot.audio.clear();
 		snapshot.audio.emplace("pcm", rendition);
 		// A live edge for the join to wait on, wholly behind what OBS already holds.
-		for (uint64_t timestamp_us = g_audio_end / 1000 - 300'000; timestamp_us < g_audio_end / 1000 - 200'000;
-		     timestamp_us += 20'000)
+		const uint64_t old_end_us = g_audio_end / 1000;
+		uint64_t timestamp_us = old_end_us - 300'000;
+		auto write = [&] {
 			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
 			       "write pcm");
+			timestamp_us += 20'000;
+		};
+		while (timestamp_us < old_end_us - 200'000)
+			write();
 		auto *ctx = static_cast<moq_source *>(source);
 		std::shared_ptr<Track> old;
 		{
@@ -1532,11 +1537,24 @@ int main()
 		}
 		// The replacement decodes the trailing frames, all of them audio OBS already holds.
 		std::shared_ptr<Track> pending;
-		CHECK(publisher.WriteUntil([&] {
+		const bool decoded = publisher.WriteUntil([&] {
+			if (timestamp_us < old_end_us)
+				write();
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			pending = ctx->connection->pending_audio;
 			return pending && pending->decoding;
-		}));
+		});
+		if (!decoded) {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto candidate = ctx->connection->pending_audio;
+			fprintf(stderr,
+				"failed replacement audio warmup: pending=%d audio_consumer=%d decoding=%d "
+				"old_latest=%llu pending_deadline=%llu\n",
+				candidate != nullptr, candidate && candidate->audio_consumer != nullptr,
+				candidate && candidate->decoding, static_cast<unsigned long long>(old->latest),
+				static_cast<unsigned long long>(candidate ? candidate->deadline : 0));
+		}
+		CHECK(decoded);
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			auto conn = ctx->connection;
@@ -1579,21 +1597,39 @@ int main()
 		// No catalog update, such as the new track's or a bitrate re-rank, drops the replacement.
 		auto *ctx = static_cast<moq_source *>(source);
 		FreezeCatalog(ctx, publisher);
-		for (uint64_t timestamp_us = g_audio_end / 1000 - 300'000; timestamp_us < g_audio_end / 1000 - 200'000;
-		     timestamp_us += 20'000)
+		const uint64_t old_end_us = g_audio_end / 1000;
+		uint64_t timestamp_us = old_end_us - 300'000;
+		auto write = [&] {
 			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
 			       "write pcm");
+			timestamp_us += 20'000;
+		};
+		while (timestamp_us < old_end_us - 200'000)
+			write();
 		std::shared_ptr<Track> old;
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			old = ctx->connection->audio;
 			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
 		}
-		CHECK(publisher.WriteUntil([&] {
+		const bool decoded = publisher.WriteUntil([&] {
+			if (timestamp_us < old_end_us)
+				write();
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			auto pending = ctx->connection->pending_audio;
 			return pending && pending->decoding;
-		}));
+		});
+		if (!decoded) {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto candidate = ctx->connection->pending_audio;
+			fprintf(stderr,
+				"stalled replacement audio warmup: pending=%d audio_consumer=%d decoding=%d "
+				"old_latest=%llu pending_deadline=%llu\n",
+				candidate != nullptr, candidate && candidate->audio_consumer != nullptr,
+				candidate && candidate->decoding, static_cast<unsigned long long>(old->latest),
+				static_cast<unsigned long long>(candidate ? candidate->deadline : 0));
+		}
+		CHECK(decoded);
 		// The replacement gets nothing more while the old rendition runs on. The old one holds
 		// its output meanwhile, so the end of what OBS holds jumps by the wait once it hands back:
 		// the two playout delays a cold estimate starts at, far under the 20 s any join reaches.
