@@ -378,13 +378,25 @@ test("puts an RTMP destination in the profile with one rendition", async () => {
 	client.close();
 });
 
+test("switching from RTMP to MoQ refreshes the x264 keyframe interval", async () => {
+	obs();
+	const client = await connect();
+	await client.configure({ destination: RTMP, video: { fps: 60 } });
+	expect(fake.param("SimpleOutput", "x264Settings")).toContain("keyint=120");
+	const configured = await client.configure({ ...MOQ, video: { fps: 30 } });
+	expect(fake.param("SimpleOutput", "UseAdvanced")).toBe("true");
+	expect(fake.param("SimpleOutput", "x264Settings")).toContain("keyint=60");
+	expect(configured.ignored).toEqual([]);
+	client.close();
+});
+
 test("names the low-latency settings an encoder keeps", async () => {
 	const cases: [Config["destination"], string, Ignored[]][] = [
 		[MOQ.destination, "nvenc_hevc", []],
 		[MOQ.destination, "qsv_av1", []],
 		[MOQ.destination, "amd", []],
 		[MOQ.destination, "apple_h264", ["lookahead"]],
-		[MOQ.destination, "third_party", ["bframes", "keyint", "lookahead"]],
+		[MOQ.destination, "third_party", ["bframes", "lookahead"]],
 		[RTMP, "x264", []],
 		[RTMP, "nvenc", ["bframes", "keyint", "lookahead"]],
 	];

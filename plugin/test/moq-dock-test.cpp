@@ -260,6 +260,35 @@ int main(int argc, char **argv)
 	QTemporaryDir dir;
 	assert(dir.isValid());
 	assert(config_open_string(&profile, "[Stream1]\nEnableMultitrackVideo=true\n") == CONFIG_SUCCESS);
+	// Use the frontend profile and real libobs settings, as OBS does before capture.
+	{
+		OBSDataAutoRelease video = obs_data_create();
+		config_set_string(profile, "SimpleOutput", "StreamEncoder", "nvenc_hevc");
+		obs_data_set_bool(video, "lookahead", true);
+		obs_data_set_int(video, "bf", 3);
+		obs_data_set_int(video, "keyint_sec", 5);
+		MoQService::ApplyEncoderSettings(video, nullptr);
+		assert(obs_data_get_bool(video, "repeat_headers"));
+		assert(obs_data_get_int(video, "keyint_sec") == 2);
+		assert(strcmp(obs_data_get_string(video, "tune"), "ull") == 0);
+		assert(!obs_data_get_bool(video, "lookahead") && obs_data_get_int(video, "bf") == 0);
+
+		config_set_string(profile, "Output", "Mode", "Advanced");
+		config_set_string(profile, "AdvOut", "Encoder", "obs_x264");
+		obs_data_set_int(video, "keyint_sec", 1);
+		obs_data_set_int(video, "bf", 2);
+		obs_data_set_string(video, "x264opts", "keyint=90 crf=18");
+		obs_data_set_string(video, "rate_control", "CRF");
+		MoQService::ApplyEncoderSettings(video, nullptr);
+		assert(obs_data_get_int(video, "keyint_sec") == 1);
+		assert(obs_data_get_int(video, "bf") == 0);
+		assert(strcmp(obs_data_get_string(video, "tune"), "zerolatency") == 0);
+		assert(strcmp(obs_data_get_string(video, "x264opts"), "keyint=90 crf=18") == 0);
+		assert(strcmp(obs_data_get_string(video, "rate_control"), "CRF") == 0);
+		config_remove_value(profile, "Output", "Mode");
+		config_remove_value(profile, "AdvOut", "Encoder");
+		config_remove_value(profile, "SimpleOutput", "StreamEncoder");
+	}
 	filename = dir.filePath("dock.json").toStdString();
 	OBSDataAutoRelease initial = obs_data_create();
 	obs_data_set_string(initial, "server", "rtmp://other");

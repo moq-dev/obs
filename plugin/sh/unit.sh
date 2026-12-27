@@ -84,7 +84,7 @@ if [[ ${2:-} == dock && $status == 0 ]]; then
     "$moc" src/moq-dock.h -o "$out/moc-dock.cpp"
     "$moc" test/moq-dock-window.h -o "$out/moc-window.cpp"
     # shellcheck disable=SC2046,SC2086
-    QT_QPA_PLATFORM=offscreen run_test moq-dock src/moq-{dock,service,settings}.cpp "$out/moc-dock.cpp" "$out/moc-window.cpp" \
+    QT_QPA_PLATFORM=offscreen run_test moq-dock -DMOQ_FRONTEND_API src/moq-{dock,service,settings}.cpp "$out/moc-dock.cpp" "$out/moc-window.cpp" \
         "$obj" $moq_libs $(pkg-config --cflags --libs Qt6Widgets) $(pkg-config --libs libobs)
 fi
 exit "$status"

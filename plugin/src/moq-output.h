@@ -132,11 +132,6 @@ private:
 		// weak ref so Reset() can hand the configured bitrate back.
 		std::shared_ptr<moq::RateControl> rate;
 		OBSWeakEncoder encoder;
-		// The encoder setting that holds its peak, which following the grant retunes.
-		const char *rate_key = "bitrate";
-		// The average NVENC's plain VBR holds beside its peak, or 0: following lowers it
-		// with the peak and Reset() restores it.
-		long long average_kbps = 0;
 		// The latest requested target. Even a return to the cap may still be queued.
 		bool retuned = false;
 		bool retune_pending = false;
@@ -224,7 +219,8 @@ private:
 	// Guards the publishing side, which the encoder threads write through Data().
 	// Never held across an OBS call that can wait on an encoder thread.
 	std::mutex media_mutex;
-	obs_encoder_t *primary = nullptr;
+	// Lowest first. Count drops on its timeline alone, across all simulcast slots.
+	std::vector<obs_encoder_t *> video_ladder;
 	// Shared whole seconds preserve the exact tick spacing of every track.
 	std::optional<uint64_t> offset_seconds;
 	// The attempt doubles as the generation for encoder work. Only the worker

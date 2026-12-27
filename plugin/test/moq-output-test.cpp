@@ -70,19 +70,13 @@ std::string g_path;
 obs_output_info g_info{};
 const obs_encoder_t *g_unsupported = nullptr;
 std::string g_rate_control = "CBR";
-std::string g_encoder_id = "obs_x264";
+long long g_video_kbps = 8000, g_low_kbps = 2000, g_mid_kbps = 4000;
 uint32_t g_encoder_caps = OBS_ENCODER_CAP_DYN_BITRATE;
 // Every obs_encoder_update, as the encoder, the setting, and the kbps it was told.
 using Update = std::tuple<obs_encoder_t *, std::string, long long>;
 std::mutex g_updates_mutex;
 std::vector<Update> g_updates;
 std::atomic<bool> g_settings_ok{true};
-// The encoders are already running, as when a recording that started first shares them.
-std::atomic<bool> g_encoder_active{false};
-// The x264 CRF and "use_bufsize" the settings report; a negative CRF is the stub's default.
-std::atomic<long long> g_crf{-1};
-std::atomic<bool> g_use_bufsize{false};
-std::atomic<long long> g_buffer_size{-1};
 // How many times Start() or a retune rewrote an encoder's settings.
 std::atomic<int> g_update_calls{0};
 // A reason Configure reports itself, for a setting the config cannot express.
@@ -218,11 +212,6 @@ bool obs_encoder_get_extra_data(const obs_encoder_t *encoder, uint8_t **data, si
 	return true;
 }
 
-const char *obs_encoder_get_id(const obs_encoder_t *)
-{
-	return g_encoder_id.c_str();
-}
-
 const char *obs_encoder_get_codec(const obs_encoder_t *encoder)
 {
 	if (encoder == g_unsupported)
@@ -235,30 +224,20 @@ const char *obs_encoder_get_codec(const obs_encoder_t *encoder)
 // OBSDataAutoRelease owns each snapshot, including patches passed to obs_encoder_update.
 obs_data_t *obs_encoder_get_settings(const obs_encoder_t *encoder)
 {
-	const long long rate = encoder == LOW_ENCODER ? 2000 : encoder == MID_ENCODER ? 4000 : 8000;
 	auto *settings = obs_data_create();
-	settings->values = {{"rate_control", g_rate_control},
-			    {"bitrate", rate},
-			    {"max_bitrate", rate},
-			    {"crf", g_crf < 0 ? rate : g_crf.load()},
-			    {"buffer_size", g_buffer_size < 0 ? rate : g_buffer_size.load()},
-			    {"use_bufsize", g_use_bufsize.load()}};
+	const auto kbps = encoder == LOW_ENCODER ? g_low_kbps : encoder == MID_ENCODER ? g_mid_kbps : g_video_kbps;
+	settings->values = {{"rate_control", g_rate_control}, {"bitrate", encoder == AUDIO_ENCODER ? 128LL : kbps}};
 	return settings;
 }
 
-uint32_t obs_encoder_get_width(const obs_encoder_t *)
+uint32_t obs_encoder_get_width(const obs_encoder_t *encoder)
 {
-	return 1920;
+	return encoder == LOW_ENCODER ? 640 : encoder == MID_ENCODER ? 1280 : 1920;
 }
 
-uint32_t obs_encoder_get_height(const obs_encoder_t *)
+uint32_t obs_encoder_get_height(const obs_encoder_t *encoder)
 {
-	return 1080;
-}
-
-bool obs_encoder_active(const obs_encoder_t *)
-{
-	return g_encoder_active;
+	return encoder == LOW_ENCODER ? 360 : encoder == MID_ENCODER ? 720 : 1080;
 }
 
 uint32_t obs_encoder_get_caps(const obs_encoder_t *)
@@ -272,8 +251,6 @@ void obs_encoder_update(obs_encoder_t *encoder, obs_data_t *settings)
 	std::lock_guard<std::mutex> lock(g_updates_mutex);
 	for (const auto &[key, kbps] : settings->int_writes)
 		g_updates.emplace_back(encoder, key, kbps);
-	if (obs_data_has_user_value(settings, "rate_control"))
-		g_rate_control = obs_data_get_string(settings, "rate_control");
 }
 
 // Encoders outlive every test, so a weak ref is the encoder itself.
@@ -364,12 +341,10 @@ void reset(std::string url)
 	g_settings_ok = true;
 	g_settings_error.clear();
 	g_rate_control = "CBR";
-	g_encoder_active = false;
-	g_crf = -1;
-	g_use_bufsize = false;
-	g_buffer_size = -1;
+	g_video_kbps = 8000;
+	g_low_kbps = 2000;
+	g_mid_kbps = 4000;
 	g_update_calls = 0;
-	g_encoder_id = "obs_x264";
 	g_encoder_caps = OBS_ENCODER_CAP_DYN_BITRATE;
 	g_ladder = false;
 	g_mid = false;
@@ -552,19 +527,11 @@ struct MoQOutputStatsTest {
 		return output.link == MoQOutput::Link::kLost && output.GetConnectTime() > 0;
 	}
 
-	// Whether every audio and video track holds a reservation.
-	static bool Reserved(MoQOutput &output)
+	static bool Reserved(MoQOutput &output, obs_encoder_t *encoder)
 	{
 		std::lock_guard<std::mutex> lock(output.media_mutex);
-		for (const auto *tracks : {&output.video_tracks, &output.audio_tracks}) {
-			if (tracks->empty())
-				return false;
-			for (const auto &[encoder, track] : *tracks) {
-				if (!track.reservation)
-					return false;
-			}
-		}
-		return true;
+		auto &tracks = encoder == AUDIO_ENCODER ? output.audio_tracks : output.video_tracks;
+		return tracks.at(encoder).reservation != nullptr;
 	}
 	// Open `encoder`'s track from its extra data, as its first keyframe does just
 	// before the track's rate control is first read.
@@ -1033,30 +1000,28 @@ int main()
 	}
 	printf("retired stats never replace the accepted sample: ok\n");
 
-	// Publishes over a real session: connects, reports itself live, carries
-	// stats, and lands video and audio renditions in the relay's catalog. The output
-	// owns the cap: whatever rate control the user chose, it leaves the encoder holding a
-	// hard peak (x264's and NVENC's capped VBR, CBR elsewhere) and the catalog prices the
-	// rendition at that peak.
-	struct HintCase {
-		const char *id;
+	// Read the initial catalog from the relay, before measured rates arrive.
+	// Only CBR (including an unspecified mode) with a positive bitrate reserves
+	// video bandwidth. Following additionally requires live bitrate updates.
+	struct RateCase {
 		const char *mode;
-		const char *held;
+		bool reserves;
+		long long kbps = 8000;
+		uint32_t caps = OBS_ENCODER_CAP_DYN_BITRATE;
 	};
 	for (const auto &c :
-	     {HintCase{"obs_x264", "CBR", "CBR"}, HintCase{"obs_x264", "VBR", "VBR"},
-	      HintCase{"obs_x264", "CRF", "VBR"}, HintCase{"obs_x264", "ABR", "VBR"},
-	      HintCase{"obs_nvenc_h264_tex", "CQVBR", "CQVBR"}, HintCase{"obs_nvenc_h264_tex", "VBR", "VBR"},
-	      HintCase{"obs_nvenc_h264_tex", "CBR", "CBR"}, HintCase{"obs_nvenc_h264_tex", "CQP", "CQVBR"},
-	      HintCase{"obs_qsv11_v2", "VBR", "CBR"}, HintCase{"obs_qsv11_v2", "ICQ", "CBR"}}) {
+	     {RateCase{"CBR", true}, RateCase{"cBr", true}, RateCase{"", true}, RateCase{"CBR", true, 8000, 0},
+	      RateCase{"CBR", false, 0}, RateCase{"", false, -1}, RateCase{"VBR", false}, RateCase{"ABR", false},
+	      RateCase{"CQP", false}, RateCase{"CRF", false}, RateCase{"CQVBR", false}, RateCase{"ICQ", false}}) {
 		TestRelay relay;
 		reset(relay.Url());
-		g_encoder_id = c.id;
 		g_rate_control = c.mode;
+		g_video_kbps = c.kbps;
+		g_encoder_caps = c.caps;
 		{
 			MoQOutput o(nullptr, OUTPUT);
 			CHECK(o.Start());
-			CHECK(g_rate_control == c.held);
+			CHECK(g_update_calls == 0);
 			CHECK(WaitFor([&] { return o.IsLiveSession(); }));
 			CHECK(o.GetConnectTime() > 0);
 			CHECK(o.GetReconnectCount() == 0);
@@ -1083,12 +1048,25 @@ int main()
 				CHECK(catalog->audio.size() == 1);
 				for (const auto &[name, video] : catalog->video) {
 					CHECK(video.coded.has_value());
-					CHECK(video.bitrate.has_value());
-					CHECK(video.bitrate.value_or(0) == 8'000'000);
+					CHECK(video.bitrate.has_value() == c.reserves);
+					if (c.reserves)
+						CHECK(video.bitrate.value_or(0) == 8'000'000);
 				}
 			}
 
+			CHECK(MoQOutputStatsTest::Reserved(o, AUDIO_ENCODER));
+			CHECK(MoQOutputStatsTest::Reserved(o, VIDEO_ENCODER) == c.reserves);
+			MoQOutput::VideoRate rate;
+			const bool follows = c.reserves && c.caps != 0;
+			CHECK(o.TryGetVideoRate(&rate) == follows);
+			if (follows) {
+				CHECK(rate.configured_bps == 8'000'000);
+				CHECK(rate.target_bps <= rate.configured_bps);
+			}
+
 			o.Stop();
+			if (!follows)
+				CHECK(g_update_calls == 0);
 			CHECK(signalCount() == 1);
 			CHECK(signalAt(0).code == OBS_OUTPUT_SUCCESS);
 			CHECK(!o.IsLiveSession());
@@ -1097,7 +1075,7 @@ int main()
 		// The destructor does not signal an already stopped output.
 		CHECK(signalCount() == 1);
 	}
-	printf("publishes, and hints the cap it set on its encoder: ok\n");
+	printf("only positive CBR rates are advertised, reserved and eligible for updates: ok\n");
 
 	// OBS reads the byte total as this stream's, so a stopped output that starts
 	// again counts from zero.
@@ -1177,102 +1155,6 @@ int main()
 	}
 	printf("fractional frame rates keep their video timestamps: ok\n");
 
-	// Video follows the grant when the encoder retunes live: the output made every
-	// rate control one the bitrate drives. Every track reserves either way once the
-	// session connects.
-	struct FollowCase {
-		const char *id;
-		const char *rate_control;
-		uint32_t caps;
-		bool follows;
-	};
-	for (const auto &c : {FollowCase{"obs_x264", "CBR", OBS_ENCODER_CAP_DYN_BITRATE, true},
-			      FollowCase{"obs_x264", "vbr", OBS_ENCODER_CAP_DYN_BITRATE, true},
-			      FollowCase{"obs_nvenc_h264_tex", "CQVBR", OBS_ENCODER_CAP_DYN_BITRATE, true},
-			      FollowCase{"obs_qsv11_v2", "vbr", OBS_ENCODER_CAP_DYN_BITRATE, true},
-			      FollowCase{"obs_x264", "CQP", OBS_ENCODER_CAP_DYN_BITRATE, true},
-			      FollowCase{"obs_nvenc_h264_tex", "CQP", OBS_ENCODER_CAP_DYN_BITRATE, true},
-			      FollowCase{"obs_x264", "CBR", 0, false}}) {
-		TestRelay relay;
-		reset(relay.Url());
-		g_encoder_id = c.id;
-		g_rate_control = c.rate_control;
-		g_encoder_caps = c.caps;
-		MoQOutput o(nullptr, OUTPUT);
-		CHECK(o.Start());
-		CHECK(WaitFor([&] { return o.IsLiveSession(); }));
-
-		auto keyframe = TestH264Keyframe();
-		std::vector<uint8_t> opus = {0xfc, 0xff, 0xfe};
-		auto video = videoPacket(keyframe, 0);
-		o.Data(&video);
-		auto audio = audioPacket(opus, 0);
-		o.Data(&audio);
-		CHECK(MoQOutputStatsTest::Reserved(o));
-
-		MoQOutput::VideoRate rate;
-		CHECK(o.TryGetVideoRate(&rate) == c.follows);
-		if (c.follows) {
-			CHECK(rate.configured_bps == 8'000'000);
-			CHECK(rate.target_bps <= rate.configured_bps);
-		}
-		o.Stop();
-	}
-	printf("video follows only a live-retunable encoder: ok\n");
-
-	// An encoder already running (shared with a recording that started first) cannot switch
-	// rate control, so its settings are left as they are: a cap it runs with is advertised,
-	// and one it runs without refuses the output with a reason.
-	{
-		struct ActiveCase {
-			const char *id;
-			const char *rate_control;
-			long long crf;
-			bool use_bufsize;
-			// The custom buffer in kbit, or -1 for the stub's own.
-			long long buffer_size;
-			bool active;
-			bool starts;
-			// Whether Start() rewrites the encoder's settings.
-			bool rewrites;
-		};
-		for (const auto &c :
-		     {// Not running yet: today's behavior, the buffer and the lossless CRF are replaced.
-		      ActiveCase{"obs_x264", "VBR", 23, true, -1, false, true, true},
-		      ActiveCase{"obs_x264", "VBR", 0, false, -1, false, true, true},
-		      ActiveCase{"obs_x264", "CBR", 0, true, 0, false, true, true},
-		      // Running with a cap: kept as it is, even with a buffer of its own.
-		      ActiveCase{"obs_x264", "VBR", 23, true, -1, true, true, false},
-		      ActiveCase{"obs_x264", "ABR", 0, false, -1, true, true, false},
-		      ActiveCase{"obs_x264", "CBR", 0, false, -1, true, true, false},
-		      ActiveCase{"obs_nvenc_h264_tex", "CQVBR", -1, false, -1, true, true, false},
-		      // Running without one: refused.
-		      ActiveCase{"obs_x264", "CQP", -1, false, -1, true, false, false},
-		      ActiveCase{"obs_x264", "VBR", 0, false, -1, true, false, false},
-		      ActiveCase{"obs_x264", "VBR", 23, true, 0, true, false, false},
-		      ActiveCase{"obs_x264", "ABR", 0, true, 0, true, false, false},
-		      ActiveCase{"obs_x264", "CBR", 0, true, 0, true, false, false},
-		      ActiveCase{"obs_nvenc_h264_tex", "CQP", -1, false, -1, true, false, false}}) {
-			TestRelay relay;
-			reset(relay.Url());
-			g_encoder_id = c.id;
-			g_rate_control = c.rate_control;
-			g_crf = c.crf;
-			g_use_bufsize = c.use_bufsize;
-			g_buffer_size = c.buffer_size;
-			g_encoder_active = c.active;
-			MoQOutput o(nullptr, OUTPUT);
-			CHECK(o.Start() == c.starts);
-			CHECK((g_update_calls > 0) == c.rewrites);
-			{
-				std::lock_guard<std::mutex> lock(g_signals_mutex);
-				CHECK(g_last_error.empty() == c.starts);
-			}
-			o.Stop();
-		}
-	}
-	printf("a running encoder keeps its settings and must hold a cap: ok\n");
-
 	// Stopping hands the configured bitrate back to an encoder the grant lowered,
 	// so the next Start() reads the user's rate rather than the last grant.
 	{
@@ -1305,58 +1187,52 @@ int main()
 	}
 	printf("stop restores the configured bitrate: ok\n");
 
-	// Capped VBR moves its peak: NVENC's constant quality ignores "bitrate" and holds
-	// its ceiling in "max_bitrate", for the grant and for the restore alike.
-	{
+	// Slots are VIDEO, LOW, MID. A configured rate can reverse the size order.
+	// Missing rates use coded area for that rung. Equal rates keep output slot order.
+	struct LadderCase {
+		long long video, low, mid;
+		obs_encoder_t *first, *second, *third;
+	};
+	for (const auto &c : {LadderCase{4000, 8000, 2000, MID_ENCODER, VIDEO_ENCODER, LOW_ENCODER},
+			      LadderCase{0, 0, 0, LOW_ENCODER, MID_ENCODER, VIDEO_ENCODER},
+			      LadderCase{8000, 0, 4000, MID_ENCODER, VIDEO_ENCODER, LOW_ENCODER},
+			      LadderCase{1000, 0, 2000, VIDEO_ENCODER, MID_ENCODER, LOW_ENCODER},
+			      LadderCase{4000, 4000, 4000, VIDEO_ENCODER, LOW_ENCODER, MID_ENCODER}}) {
 		TestRelay relay;
 		reset(relay.Url());
-		g_encoder_id = "obs_nvenc_h264_tex";
-		g_rate_control = "CQVBR";
+		g_ladder = g_mid = true;
+		g_video_kbps = c.video;
+		g_low_kbps = c.low;
+		g_mid_kbps = c.mid;
+		g_rate_control = "CQP";
 		MoQOutput o(nullptr, OUTPUT);
 		CHECK(o.Start());
 		CHECK(WaitFor([&] { return o.IsLiveSession(); }));
-		auto keyframe = TestH264Keyframe();
-		auto video = videoPacket(keyframe, 0);
-		o.Data(&video);
-		MoQOutputStatsTest::Retarget(o, VIDEO_ENCODER, moq::RateTarget::kEnabled{800'000});
-		MoQOutputStatsTest::Drain(o);
-		o.Stop();
-		const auto applied = updates();
-		CHECK(applied.size() >= 2);
-		if (applied.size() >= 2) {
-			CHECK(applied[applied.size() - 2] == (Update{VIDEO_ENCODER, "max_bitrate", 800}));
-			CHECK(applied.back() == (Update{VIDEO_ENCODER, "max_bitrate", 8000}));
-		}
-	}
-	printf("capped VBR retunes its peak setting: ok\n");
 
-	// NVENC's plain VBR also averages at "bitrate", which must not exceed the lowered peak
-	// or the encoder rejects the pair, so the grant and the restore move both.
-	{
-		TestRelay relay;
-		reset(relay.Url());
-		g_encoder_id = "obs_nvenc_h264_tex";
-		g_rate_control = "VBR";
-		MoQOutput o(nullptr, OUTPUT);
-		CHECK(o.Start());
-		CHECK(WaitFor([&] { return o.IsLiveSession(); }));
 		auto keyframe = TestH264Keyframe();
-		auto video = videoPacket(keyframe, 0);
-		o.Data(&video);
-		MoQOutputStatsTest::Retarget(o, VIDEO_ENCODER, moq::RateTarget::kEnabled{800'000});
-		MoQOutputStatsTest::Drain(o);
-		o.Stop();
-		const auto applied = updates();
-		CHECK(applied.size() >= 4);
-		if (applied.size() >= 4) {
-			const auto tail = applied.size() - 4;
-			CHECK(applied[tail] == (Update{VIDEO_ENCODER, "max_bitrate", 800}));
-			CHECK(applied[tail + 1] == (Update{VIDEO_ENCODER, "bitrate", 800}));
-			CHECK(applied[tail + 2] == (Update{VIDEO_ENCODER, "max_bitrate", 8000}));
-			CHECK(applied[tail + 3] == (Update{VIDEO_ENCODER, "bitrate", 8000}));
+		auto packet = videoPacket(keyframe, 0);
+		packet.keyframe = false;
+		for (auto encoder : {c.third, c.second, c.first}) {
+			packet.encoder = encoder;
+			o.Data(&packet);
+			CHECK(o.GetDroppedFrames() == (encoder == c.first ? 1 : 0));
 		}
+		packet.keyframe = true;
+		for (auto encoder : {c.first, c.third, c.second}) {
+			packet.encoder = encoder;
+			o.Data(&packet);
+			CHECK(!MoQOutputStatsTest::Reserved(o, encoder));
+		}
+		const auto first = MoQOutputStatsTest::Published(o, c.first);
+		const auto second = MoQOutputStatsTest::Published(o, c.second);
+		const auto third = MoQOutputStatsTest::Published(o, c.third);
+		CHECK(first && second && third && first->second == second->second + 1 &&
+		      second->second == third->second + 1);
+		CHECK(!o.TryGetVideoRate(nullptr));
+		o.Stop();
+		CHECK(g_update_calls == 0);
 	}
-	printf("plain VBR retunes its average with its peak: ok\n");
+	printf("non-CBR simulcast keeps priority and counts only the lowest rendition's drops: ok\n");
 
 	// Two video encoders form a ladder: the higher rung sits one priority below the
 	// lower, and a disabled rung leaves the catalog disabled, dropping its packets

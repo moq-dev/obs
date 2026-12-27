@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "moq-service.h"
-#include "moq-encoder-latency.h"
 #include "moq-settings.h"
 #include "moq-guard.h"
 #include "moq-url.h"
@@ -77,7 +76,9 @@ static std::string ProfileStreamEncoderId()
 		const char *id = config_get_string(config, "AdvOut", "Encoder");
 		return id ? id : "";
 	}
-	return SimpleVideoEncoderId(config_get_string(config, "SimpleOutput", "StreamEncoder"));
+	// Simple names the encoder family directly. Each codec variant uses the same keys.
+	const char *name = config_get_string(config, "SimpleOutput", "StreamEncoder");
+	return name && *name ? name : "x264";
 #endif
 }
 
@@ -88,10 +89,30 @@ void MoQService::ApplyEncoderSettings(obs_data_t *video_settings, obs_data_t *)
 	obs_data_set_bool(video_settings, "repeat_headers", true);
 	// A MoQ group starts at a keyframe, so a viewer joins only as fast as the
 	// keyframe interval, and B-frames or lookahead hold every frame back.
+	const long long keyint = obs_data_get_int(video_settings, "keyint_sec");
+	if (keyint <= 0 || keyint > kMoQKeyintSec)
+		obs_data_set_int(video_settings, "keyint_sec", kMoQKeyintSec);
 	const std::string id = ProfileStreamEncoderId();
-	obs_video_info ovi = {};
-	const double fps = obs_get_video_info(&ovi) && ovi.fps_den ? (double)ovi.fps_num / ovi.fps_den : 0;
-	LOG_INFO("Service encoder %s: %s", id.c_str(), ApplyEncoderLatency(id, video_settings, fps));
+	if (id == "obs_x264" || id == "x264" || id == "x264_lowcpu") {
+		obs_data_set_string(video_settings, "tune", "zerolatency");
+		obs_data_set_int(video_settings, "bf", 0);
+	} else if (id.find("nvenc") != std::string::npos) {
+		obs_data_set_string(video_settings, "tune", "ull");
+		obs_data_set_int(video_settings, "bf", 0);
+		obs_data_set_bool(video_settings, "lookahead", false);
+	} else if (id.rfind("obs_qsv11", 0) == 0 || id == "qsv" || id == "qsv_av1") {
+		obs_data_erase(video_settings, "async_depth");
+		obs_data_erase(video_settings, "la_depth");
+		obs_data_set_string(video_settings, "latency", "ultra-low");
+		obs_data_set_int(video_settings, "bf", 0);
+	} else if (id.rfind("amd", 0) == 0 || (id.size() > 4 && id.compare(id.size() - 4, 4, "_amf") == 0)) {
+		obs_data_set_int(video_settings, "bf", 0);
+		obs_data_set_bool(video_settings, "pre_analysis", false);
+	} else if (id.find("vaapi") != std::string::npos) {
+		obs_data_set_int(video_settings, "bf", 0);
+	} else if (id.rfind("com.apple.videotoolbox.videoencoder.", 0) == 0 || id.rfind("apple_", 0) == 0) {
+		obs_data_set_bool(video_settings, "bframes", false);
+	}
 }
 
 const char *MoQService::GetConnectInfo(enum obs_service_connect_info type)

@@ -3,6 +3,9 @@
 #include <string>
 #include <obs-module.h>
 
+// The longest group a viewer waits through to join, in seconds.
+constexpr long long kMoQKeyintSec = 2;
+
 struct MoQService {
 	std::string server;
 	std::string path;

@@ -404,9 +404,9 @@ export class Obs {
 		// Set until a reload finishes, so a retry after a dropped connection still reloads.
 		stale ||= (await this.#parameter(...PENDING)) !== null;
 
-		// OBS reads these on every StartStream. Over RTMP the x264 options are the only tuning; the
-		// MoQ service tunes on its own, but x264 reads these after it, so a keyint left from an
-		// earlier fps would otherwise win.
+		// RTMP relies on these x264 options. Refresh them on MoQ too. OBS merges
+		// settings on a reused encoder, and x264 applies options after the service's
+		// plain keys, so a keyint from a previous frame rate could otherwise win.
 		const keyint = Math.round((2 * video.fpsNumerator) / video.fpsDenominator);
 		const options = `tune=zerolatency bframes=0 rc-lookahead=0 sync-lookahead=0 sliced-threads=1 mbtree=0 keyint=${keyint}`;
 		const live: [string, string, string][] = [
@@ -791,14 +791,15 @@ function outputName(name: string): string {
 	return Object.hasOwn(OUTPUT_NAMES, name) ? `${OUTPUT_NAMES[name]} (${name})` : name;
 }
 
-// The low-latency settings a Simple output encoder keeps. The MoQ service tunes every encoder
-// Simple output offers and leaves others alone, and VideoToolbox has no lookahead control;
-// over RTMP only x264 takes them.
+// The low-latency settings a Simple output encoder keeps. The MoQ service applies the keyframe
+// cap to every encoder, tunes the supported families, and leaves unknown vendor settings alone.
+// VideoToolbox has no lookahead control. Over RTMP only x264 takes the settings.
 function ignored(destination: Destination["kind"], encoder: string): Ignored[] {
 	if (encoder.startsWith("x264")) return [];
 	if (destination === "moq") {
 		if (["nvenc", "qsv", "amd"].some((prefix) => encoder.startsWith(prefix))) return [];
 		if (encoder.startsWith("apple")) return ["lookahead"];
+		return ["bframes", "lookahead"];
 	}
 	return ["bframes", "keyint", "lookahead"];
 }

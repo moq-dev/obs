@@ -2,13 +2,14 @@
 #include <obs.hpp>
 
 #include "moq-output.h"
-#include "moq-encoder-rate.h"
+#include "moq-guard.h"
 #include "moq-implementation.h"
 #include "moq-settings.h"
 #include "moq-url.h"
 #include "logger.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <string>
 #include <type_traits>
@@ -37,94 +38,33 @@ const moq::Error *PhaseFailure(const moq::ConnectionPhase &phase)
 		phase.get_variant());
 }
 
-// Retune `encoder` to `bitrate_bps` in its `key` setting, the way OBS's own RTMP dynamic
-// bitrate does. The key is where the encoder holds its peak: "bitrate" for most, but
-// "max_bitrate" for NVENC's constant quality. An encoder that also averages (NVENC's plain
-// VBR) keeps that average at `average_kbps`, lowered to the peak so the pair stays valid.
-void SetBitrate(obs_encoder_t *encoder, const char *key, uint64_t bitrate_bps, long long average_kbps)
+// As in OBS's RTMP output, update only the streaming bitrate.
+void SetBitrate(obs_encoder_t *encoder, uint64_t bitrate_bps)
 {
 	OBSDataAutoRelease settings = obs_data_create();
-	const long long peak_kbps = (long long)(bitrate_bps / 1000);
-	obs_data_set_int(settings, key, peak_kbps);
-	if (average_kbps > 0)
-		obs_data_set_int(settings, "bitrate", std::min(average_kbps, peak_kbps));
+	obs_data_set_int(settings, "bitrate", bitrate_bps / 1000);
 	obs_encoder_update(encoder, settings);
 }
 
-// The kbps this encoder is priced at: its hard peak when it has one, else its bitrate
-// setting, which a quality target (CQP, CRF) only reserves.
-int EncoderCapKbps(const MoQPeak &peak, obs_data_t *settings)
+// Rank once, before any grant changes the configured bitrate. A missing or nonpositive
+// rate falls back to coded area for that rung, while configured rates keep their ordering.
+std::vector<obs_encoder_t *> VideoLadder(obs_output_t *output)
 {
-	if (peak.key)
-		return (int)peak.kbps;
-	return settings ? (int)obs_data_get_int(settings, "bitrate") : 0;
-}
-
-// The hard peak `encoder`'s settings configure, if any.
-MoQPeak PeakOf(obs_encoder_t *encoder, obs_data_t *settings)
-{
-	const char *id = obs_encoder_get_id(encoder);
-	return settings && id ? EncoderPeak(id, settings) : MoQPeak{};
-}
-
-// Makes every video encoder of `output` hold the cap its settings name as a hard peak, before
-// OBS initializes it: the cap the catalog advertises is the one set here, whatever else the
-// user's rate settings say. An encoder whose settings name no bitrate is left alone.
-// An encoder already running (shared with a recording that started first) cannot switch rate
-// control, so its settings stay as they are and the catalog advertises the cap it runs with.
-// Returns why the output cannot start, or an empty string: one that runs uncapped (CQP, CRF,
-// lossless) has no cap to advertise.
-std::string CapEncoders(obs_output_t *output)
-{
-	for (uint32_t idx = 0; idx < MAX_OUTPUT_VIDEO_ENCODERS; idx++) {
-		obs_encoder_t *encoder = obs_output_get_video_encoder2(output, idx);
-		const char *id = encoder ? obs_encoder_get_id(encoder) : nullptr;
-		OBSDataAutoRelease settings = id ? obs_encoder_get_settings(encoder) : nullptr;
-		if (!settings)
+	std::vector<obs_encoder_t *> ladder;
+	std::map<obs_encoder_t *, uint64_t> ranks;
+	for (uint32_t slot = 0; slot < MAX_OUTPUT_VIDEO_ENCODERS; ++slot) {
+		auto encoder = obs_output_get_video_encoder2(output, slot);
+		if (!encoder || ranks.count(encoder))
 			continue;
-		const long long cap = ConfiguredCapKbps(id, settings);
-		if (cap <= 0) {
-			LOG_WARNING("Video encoder %s names no bitrate, so it has no cap to advertise", id);
-			continue;
-		}
-		const bool active = obs_encoder_active(encoder);
-		if (active) {
-			const long long running = RunningCapKbps(id, settings);
-			if (running <= 0)
-				return std::string("Video encoder ") + id +
-				       " is already running without a bitrate cap (rate control " +
-				       MoQString(settings, "rate_control") +
-				       "). Stop the recording first, or give it its own encoder.";
-			for (const std::string &option : RateOptions(id, settings))
-				LOG_WARNING("Video encoder %s: %s %s can override its %lld kbps cap", id,
-					    EncoderOptionsKey(id), option.c_str(), running);
-			LOG_INFO("Video encoder %s already running, advertising its %lld kbps cap", id, running);
-			continue;
-		}
-		OBSDataAutoRelease patch = obs_data_create();
-		const MoQCap result = EnforceCap(id, settings, patch, cap);
-		for (const std::string &replaced : result.replaced)
-			LOG_WARNING("Video encoder %s: replacing %s to hold its %lld kbps cap", id, replaced.c_str(),
-				    cap);
-		for (const std::string &option : result.overridden)
-			LOG_WARNING("Video encoder %s: %s %s can override the %lld kbps cap. Choose an "
-				    "encoder rate-control mode that enforces the cap.",
-				    id, EncoderOptionsKey(id), option.c_str(), cap);
-		if (result.changed)
-			obs_encoder_update(encoder, patch);
-		LOG_INFO("Video encoder %s capped at %lld kbps", id, cap);
+		OBSDataAutoRelease settings = obs_encoder_get_settings(encoder);
+		const auto kbps = settings ? obs_data_get_int(settings, "bitrate") : 0;
+		ranks[encoder] = kbps > 0 ? static_cast<uint64_t>(kbps)
+					  : uint64_t{obs_encoder_get_width(encoder)} * obs_encoder_get_height(encoder);
+		ladder.push_back(encoder);
 	}
-	return "";
-}
-
-// Whether `rate_control` lets the "bitrate" setting drive the encoder's output.
-// Encoders without the setting are bitrate-driven by construction.
-bool BitrateDriven(const std::string &rate_control)
-{
-	std::string mode = rate_control;
-	for (char &c : mode)
-		c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
-	return mode.empty() || mode == "CBR" || mode == "VBR" || mode == "ABR";
+	// Stable sorting preserves output slot order for ties.
+	std::stable_sort(ladder.begin(), ladder.end(), [&](auto a, auto b) { return ranks.at(a) < ranks.at(b); });
+	return ladder;
 }
 
 } // namespace
@@ -212,22 +152,8 @@ bool MoQOutput::Start()
 	const char *path_value = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_STREAM_KEY);
 	const std::string path = path_value ? path_value : "";
 
-	// Count drops on one timeline even though libobs counts packets across all
-	// renditions. Pick the lowest configured rate, breaking ties by output slot.
-	obs_encoder_t *lowest = nullptr;
-	int lowest_kbps = 0;
-	for (uint32_t idx = 0; idx < MAX_OUTPUT_VIDEO_ENCODERS; idx++) {
-		auto encoder = obs_output_get_video_encoder2(output, idx);
-		if (!encoder)
-			continue;
-		OBSDataAutoRelease settings = obs_encoder_get_settings(encoder);
-		const int kbps = EncoderCapKbps(PeakOf(encoder, settings), settings);
-		if (!lowest || (kbps > 0 && (lowest_kbps <= 0 || kbps < lowest_kbps))) {
-			lowest = encoder;
-			lowest_kbps = kbps;
-		}
-	}
-	if (!lowest)
+	auto ladder = VideoLadder(output);
+	if (ladder.empty())
 		return reject("Failed to get video encoder");
 
 	// Route the broadcast on an origin of our own, visible at once so subscribers can
@@ -260,11 +186,6 @@ bool MoQOutput::Start()
 	if (!client)
 		return reject("Invalid advanced MoQ settings: " + invalid, OBS_OUTPUT_CONNECT_FAILED);
 
-	// The cap goes on before initialization, which reads the settings it builds the encoder from.
-	const std::string uncapped = CapEncoders(output);
-	if (!uncapped.empty())
-		return reject(uncapped);
-
 	if (!obs_output_initialize_encoders(output, 0))
 		return reject("Failed to initialize encoders");
 
@@ -296,7 +217,7 @@ bool MoQOutput::Start()
 	}
 	{
 		std::lock_guard<std::mutex> lock(media_mutex);
-		primary = lowest;
+		video_ladder = std::move(ladder);
 		publishing = next;
 		encode_error = false;
 		origin = next_origin;
@@ -454,9 +375,7 @@ void MoQOutput::Reset(bool preserve_encode_error)
 	// an idle encoder applies the update inline.
 	struct Restore {
 		OBSWeakEncoder encoder;
-		const char *key;
 		uint64_t bitrate_bps;
-		long long average_kbps;
 	};
 	std::vector<Restore> restore;
 
@@ -466,14 +385,14 @@ void MoQOutput::Reset(bool preserve_encode_error)
 		++encode_generation;
 		encode_error = true;
 	}
-	primary = nullptr;
+	video_ladder.clear();
 	ClearUnsent();
 	offset_seconds.reset();
 	for (auto &[encoder, track] : video_tracks) {
 		if (track.producer)
 			track.producer->finish();
 		if (track.retuned)
-			restore.push_back({track.encoder, track.rate_key, track.bitrate_bps, track.average_kbps});
+			restore.push_back({track.encoder, track.bitrate_bps});
 	}
 	video_tracks.clear();
 	video_seen.clear();
@@ -510,7 +429,7 @@ void MoQOutput::Reset(bool preserve_encode_error)
 
 	for (auto &r : restore) {
 		if (OBSEncoder strong = OBSGetStrongRef(r.encoder))
-			SetBitrate(strong, r.key, r.bitrate_bps, r.average_kbps);
+			SetBitrate(strong, r.bitrate_bps);
 	}
 }
 
@@ -801,7 +720,7 @@ bool MoQOutput::WriteFrame(Track &track, const encoder_packet *packet)
 void MoQOutput::RecordUnsent(const encoder_packet *packet)
 {
 	const auto now = std::chrono::steady_clock::now();
-	const bool video = packet->type == OBS_ENCODER_VIDEO && packet->encoder == primary;
+	const bool video = packet->type == OBS_ENCODER_VIDEO && packet->encoder == video_ladder.front();
 	if (unsent.empty() || (video && packet->keyframe))
 		unsent.emplace_back();
 	auto &latest = unsent.back();
@@ -863,7 +782,7 @@ void MoQOutput::VideoData(struct encoder_packet *packet)
 		// waiting on a lower rendition and never provides extra data.
 		video_seen.insert(encoder);
 		if (!packet->keyframe) {
-			if (encoder == primary)
+			if (encoder == video_ladder.front())
 				++dropped_frames;
 			return;
 		}
@@ -885,7 +804,7 @@ void MoQOutput::VideoData(struct encoder_packet *packet)
 	// disabled rung keeps encoding and its packets are dropped here. It resumes on
 	// the encoder's next natural keyframe once the grant funds it again.
 	if (!track.enabled || (!packet->keyframe && (!track.sending || !track.last_dts))) {
-		if (track.enabled && encoder == primary)
+		if (track.enabled && encoder == video_ladder.front())
 			++dropped_frames;
 		else
 			++track.skipped;
@@ -906,7 +825,7 @@ void MoQOutput::VideoData(struct encoder_packet *packet)
 
 	if (!WriteFrame(track, packet)) {
 		track.InterruptVideo();
-		if (encoder == primary)
+		if (encoder == video_ladder.front())
 			++dropped_frames;
 		if (resumed) {
 			track.sending = false;
@@ -931,9 +850,8 @@ void MoQOutput::Retarget(obs_encoder_t *encoder, Track &track, const moq::RateTa
 		// checking the attempt through the update, so Reset always restores last.
 		if (track.retune_pending || !track.encoder)
 			return;
-		track.retune_pending = worker.Executor()(
-			Current(publishing, [this, encoder, weak = track.encoder, key = track.rate_key,
-					     average = track.average_kbps](const auto &) {
+		track.retune_pending =
+			worker.Executor()(Current(publishing, [this, encoder, weak = track.encoder](const auto &) {
 				uint64_t bps;
 				{
 					std::lock_guard<std::mutex> lock(media_mutex);
@@ -943,7 +861,7 @@ void MoQOutput::Retarget(obs_encoder_t *encoder, Track &track, const moq::RateTa
 					bps = track.applied_bps;
 				}
 				if (OBSEncoder strong = OBSGetStrongRef(weak))
-					SetBitrate(strong, key, bps, average);
+					SetBitrate(strong, bps);
 			}));
 		return;
 	}
@@ -982,7 +900,7 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 	if (!encoder)
 		return InitFailed("Failed to get video encoder");
 	auto failed = [&](const std::string &reason) {
-		if (encoder == primary)
+		if (encoder == video_ladder.front())
 			return InitFailed(reason);
 		LOG_ERROR("Skipping upper video rendition: %s", reason.c_str());
 		video_tracks[encoder] = Track{};
@@ -991,9 +909,6 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 	OBSDataAutoRelease settings = obs_encoder_get_settings(encoder);
 	const auto video_width = obs_encoder_get_width(encoder);
 	const auto video_height = obs_encoder_get_height(encoder);
-	const MoQPeak peak = PeakOf(encoder, settings);
-	const int video_bitrate_kbps = EncoderCapKbps(peak, settings);
-
 	uint8_t *extra_data = nullptr;
 	size_t extra_size = 0;
 
@@ -1023,44 +938,26 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 	if (extra_data && extra_size > 0)
 		config.data.assign(extra_data, extra_data + extra_size);
 
-	// Seed catalog fields a downstream moq-transcode needs before measured rates
-	// arrive: coded size (also from SPS once parsed) and the encoder's hard peak, which
-	// CBR and capped VBR both configure, so same-height ladder rungs can undercut the
-	// mezzanine. The catalog prices a rendition at that peak, never its measured rate.
+	// A quality target or variable rate can expose a bitrate without holding it.
+	// Only a configured CBR rate can price the track and follow a grant.
 	moq::VideoHint hint{};
 	if (video_width > 0 && video_height > 0)
 		hint.coded = moq::Dimensions{video_width, video_height};
-	const std::string rate_control = settings ? MoQString(settings, "rate_control") : "";
-	if (peak.key)
-		hint.bitrate = (uint64_t)video_bitrate_kbps * 1000ULL;
+	const auto kbps = settings ? obs_data_get_int(settings, "bitrate") : 0;
+	std::string mode = MoQString(settings, "rate_control");
+	for (char &c : mode)
+		c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+	if (kbps > 0 && (mode.empty() || mode == "CBR"))
+		hint.bitrate = static_cast<uint64_t>(kbps) * 1000;
 	hint.optimize_for_latency = true;
 	config.hint = hint;
 
-	// Every video encoder on the output encodes the same program, so the encoder with
-	// the next lower bitrate is this rendition's fallback. That track is published
-	// first, so this one can sit one priority below it and the allocator funds it first.
-	obs_encoder_t *lower = nullptr;
-	int lower_kbps = 0;
-	for (uint32_t idx = 0; idx < MAX_OUTPUT_VIDEO_ENCODERS; idx++) {
-		obs_encoder_t *other = obs_output_get_video_encoder2(output, idx);
-		if (!other || other == encoder)
-			continue;
-		// An encoder already publishing may have been retuned, so read the bitrate it
-		// was configured with.
-		int kbps = 0;
-		if (auto known = video_tracks.find(other); known != video_tracks.end()) {
-			kbps = (int)(known->second.bitrate_bps / 1000);
-		} else {
-			OBSDataAutoRelease other_settings = obs_encoder_get_settings(other);
-			kbps = EncoderCapKbps(PeakOf(other, other_settings), other_settings);
-		}
-		if (kbps > lower_kbps && kbps < video_bitrate_kbps) {
-			lower = other;
-			lower_kbps = kbps;
-		}
-	}
+	// Publish the next lower rendition first for track priority, even when
+	// neither encoder follows grants.
 	std::optional<uint64_t> lower_bps;
-	if (lower) {
+	auto rung = std::find(video_ladder.begin(), video_ladder.end(), encoder);
+	if (rung != video_ladder.end() && rung != video_ladder.begin()) {
+		auto lower = *(rung - 1);
 		if (video_tracks.find(lower) == video_tracks.end()) {
 			// The lower track keeps the headers it starts with, and some encoders only have
 			// them after their first frame. Wait for its first packet to start it instead;
@@ -1078,7 +975,8 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 			return;
 		if (below->second.producer) {
 			config.lower = moq::MediaProducer(moq::MediaProducer::kTrack{below->second.producer});
-			lower_bps = (uint64_t)lower_kbps * 1000ULL;
+			if (hint.bitrate && below->second.bitrate_bps > 0 && below->second.bitrate_bps < *hint.bitrate)
+				lower_bps = below->second.bitrate_bps;
 		}
 	}
 
@@ -1089,29 +987,19 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 
 	Track entry;
 	entry.producer = *track;
-	if (video_bitrate_kbps > 0) {
-		entry.bitrate_bps = (uint64_t)video_bitrate_kbps * 1000ULL;
-		// Following needs an encoder that retunes live and either holds a peak or has a
-		// rate control the bitrate drives; a quality target (CQP, CRF) only reserves.
-		const bool dynamic = obs_encoder_get_caps(encoder) & OBS_ENCODER_CAP_DYN_BITRATE;
-		if (dynamic && (peak.key || BitrateDriven(rate_control))) {
-			entry.rate_key = peak.key ? peak.key : "bitrate";
-			entry.average_kbps = peak.average_kbps;
+	if (hint.bitrate) {
+		entry.bitrate_bps = *hint.bitrate;
+		if (obs_encoder_get_caps(encoder) & OBS_ENCODER_CAP_DYN_BITRATE) {
 			entry.rate = moq::RateControl::init(moq::RatePolicy{entry.bitrate_bps, lower_bps});
 			entry.applied_bps = entry.bitrate_bps;
 			entry.encoder = OBSGetWeakRef(encoder);
 		} else {
-			LOG_INFO("Video bitrate stays at %d kbps: the encoder cannot follow the bandwidth grant (%s)",
-				 video_bitrate_kbps, rate_control.empty() ? "no rate control" : rate_control.c_str());
+			LOG_INFO("Video bitrate stays at %lld kbps: the encoder cannot follow the bandwidth grant",
+				 kbps);
 		}
 	}
 	video_tracks[encoder] = std::move(entry);
-
-	if (lower_bps)
-		LOG_INFO("Video track initialized (%ux%u, %d kbps, above a %d kbps rendition)", video_width,
-			 video_height, video_bitrate_kbps, lower_kbps);
-	else
-		LOG_INFO("Video track initialized (%ux%u, %d kbps)", video_width, video_height, video_bitrate_kbps);
+	LOG_INFO("Video track initialized (%ux%u)", video_width, video_height);
 }
 
 // NOTE: Caller must hold media_mutex.

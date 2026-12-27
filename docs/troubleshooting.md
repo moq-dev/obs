@@ -8,7 +8,6 @@ Find your symptom, then try its fixes in order.
 | Connecting fails, times out, or repeats | [The connection fails or keeps reconnecting](#the-connection-fails-or-keeps-reconnecting) |
 | `Unauthorized`, `Forbidden`, or a token is refused | [The relay refuses the token](#the-relay-refuses-the-token) |
 | OBS says it is live, but nobody can watch | [OBS is live but nothing plays](#obs-is-live-but-nothing-plays) |
-| `already running without a bitrate cap` | [Streaming fails while recording](#streaming-fails-while-recording) |
 | MoQ Source is black or silent | [A MoQ Source is black or silent](#a-moq-source-is-black-or-silent) |
 | A web page cannot set up OBS | [A web page cannot connect to OBS](#a-web-page-cannot-connect-to-obs) |
 | `moq-ingest` rejects an encoder or does not fail over | [`moq-ingest` problems](#moq-ingest-problems) |
@@ -97,12 +96,6 @@ OBS reports live once it is sending. [Check playback](../README.md#check-playbac
 - **The catalog command prints nothing:** the names differ, or nothing reached the relay. Compare the full paths. `.hang` is part of the name, and nothing adds it for you.
 - **The catalog prints, but no video plays:** the player may not support the codec. Try H.264 and AAC.
 - **Playback starts late:** viewers join at a keyframe. Set the keyframe interval to 2 s or less.
-
-## Streaming fails while recording
-
-> Video encoder … is already running without a bitrate cap (rate control …). Stop the recording first, or give it its own encoder.
-
-The stream needs a bitrate limit, but the recording already started the shared encoder without one. Either stop the recording and go live first, or separate them: in **Settings → Output**, set **Output Mode** to **Advanced**, and on the **Recording** tab choose a **Video Encoder** other than **(Use stream encoder)**.
 
 ## A MoQ Source is black or silent
 
