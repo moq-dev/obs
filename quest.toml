@@ -27,7 +27,7 @@ listed() {
 }
 listed '*.nix' | xargs -0 -r nixfmt --check
 listed '*.sh' .envrc | xargs -0 -r shfmt -d
-taplo fmt --check
+listed '*.toml' | xargs -0 -r taplo fmt --check
 cargo fmt --all --check
 biome format .
 """

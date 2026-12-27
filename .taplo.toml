@@ -1,4 +1,15 @@
-exclude = ["**/target/**", "**/node_modules/**", "**/.direnv/**", "**/.worktrees/**", "**/.tmp/**", "**/.venv/**"]
+exclude = [
+    "**/target/**",
+    "**/node_modules/**",
+    "**/.direnv/**",
+    "**/.worktrees/**",
+    "**/.tmp/**",
+    "**/.venv/**",
+    "**/plugin/.deps/**",
+    "**/plugin/build*/**",
+    "**/plugin/release/**",
+    "**/dist/**",
+]
 
 [formatting]
 indent_string = "    "
