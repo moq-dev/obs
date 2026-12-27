@@ -3,6 +3,10 @@ all-features = true
 
 [advisories]
 yanked = "deny"
+# moq-tokio pulls in unmaintained humantime 2.4.0 directly, via humantime-serde,
+# and via kuic -> qlog. No patched release exists. Remove this exception once
+# upstream drops humantime (see moq-dev/moq#9012).
+ignore = ["RUSTSEC-2026-0542"]
 
 [licenses]
 confidence-threshold = 0.9

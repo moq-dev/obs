@@ -4,7 +4,7 @@ name: Alert
 # Discord when it does not take them. List workflows by `name:`.
 on:
   workflow_run: # zizmor: ignore[dangerous-triggers] never runs the failed run's code
-    workflows: [nix-cache]
+    workflows: [audit, nix-cache]
     types: [completed]
     branches: [main]
 
