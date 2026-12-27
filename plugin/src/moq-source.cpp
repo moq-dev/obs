@@ -27,7 +27,6 @@
 #include <variant>
 #include <vector>
 
-#include "moq-dial.h"
 #include "moq-implementation.h"
 #include "moq-source.h"
 #include "moq-url.h"
@@ -557,37 +556,11 @@ static void moq_source_reconnect(struct moq_source *ctx)
 
 static void moq_source_dial(moq_source *ctx)
 {
-	// moq-tokio Client::supports. Unsupported schemes surface as Connect,
-	// indistinguishable from transient dial failures once handed to the FFI.
-	auto scheme = ctx->url.substr(0, ctx->url.find(':'));
-	for (auto &c : scheme)
-		if (c >= 'A' && c <= 'Z')
-			c += 'a' - 'A';
-	if (ctx->url.find(':') != std::string::npos && scheme != "http" && scheme != "https" && scheme != "ws" &&
-	    scheme != "wss" && scheme != "moqt" && scheme != "moql" && scheme != "tcp" && scheme != "tls" &&
-	    scheme != "unix") {
-		moq_source_status(ctx, "Unsupported relay URL scheme");
+	const std::string invalid = MoQValidateRelayUrl(ctx->url, ctx->token);
+	if (!invalid.empty()) {
+		moq_source_status(ctx, invalid);
+		LOG_ERROR("%s", ctx->status.c_str());
 		return;
-	}
-	if (!ctx->token.empty()) {
-		if (scheme.empty() ||
-		    scheme.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") !=
-			    std::string::npos ||
-		    MoQDial::IsCleartext(scheme)) {
-			moq_source_status(ctx, "Bearer token requires a secure relay URL");
-			LOG_ERROR("%s", ctx->status.c_str());
-			return;
-		}
-		// Unix dials carry the request target in the URL's path query parameter.
-		const bool unix_socket = scheme == "unix";
-		auto target = ctx->url.substr(0, ctx->url.find('#'));
-		if (unix_socket)
-			target = MoQQueryValue(target, "path").value_or("");
-		if (MoQQueryValue(target, "jwt")) {
-			moq_source_status(ctx, "Remove the URL's jwt parameter before setting a bearer token");
-			LOG_ERROR("%s", ctx->status.c_str());
-			return;
-		}
 	}
 
 	auto conn = std::make_shared<Connection>();

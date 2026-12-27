@@ -42,6 +42,7 @@ If it is not listed there, open **Help → Log Files → View Current Log** and 
 | Dock message | Meaning and fix |
 | --- | --- |
 | `A valid relay URL is required` | Include the scheme, for example `https://cdn.moq.dev/anon`. |
+| `Unsupported relay URL scheme` | Start the URL with `https://`. The plugin also accepts `http`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, and `unix`. |
 | `Disconnect streaming account` | The profile has a connected account (`Auth/Type` is set). Create a new profile under **Profile → New** or disconnect the account in **Settings → Stream**. |
 | `Disable Enhanced Broadcasting` | Turn off **Enhanced Broadcasting** (`Stream1/EnableMultitrackVideo`) in **Settings → Stream** and apply the change, or use a separate profile. OBS can otherwise log the full relay URL during RTMP setup. |
 | `Replace streaming service` | **Go Live** saves MoQ over the current service. Choose **No** and create a new profile to keep the old service and key. |
@@ -84,7 +85,7 @@ With **TLS key log** on (`advanced: true` and `quic_keylog: true` on the service
 | `Unauthorized` or `authorization token expired` | The token is missing, wrong, or expired. Get a new one. |
 | `Connected · new token not in use` | Check the reason in the dock's stats. Enter a valid replacement in **Publish token** and press Enter to renew it while live. |
 | `Forbidden` | The token is valid but does not cover this path. Compare the [full broadcast path](../README.md#broadcast-names) with what the token allows, including permission to publish or watch. |
-| `Publish token requires an encrypted relay URL` or `Bearer token requires a secure relay URL` | Over `http://`, `ws://`, or `tcp://`, others could read the token. Use `https://`. For a local relay, allow anonymous access and leave the token empty. |
+| `Bearer token requires a secure relay URL` | Over `http://`, `ws://`, or `tcp://`, others could read the token. Use `https://`. For a local relay, allow anonymous access and leave the token empty. |
 | `Remove the URL's jwt parameter before setting a bearer token` | Give the token once: in the token field or as `?jwt=` in the URL, not both. |
 
 Not every path makes this check, so scripts must use an encrypted URL themselves. Prefer the token field, because URLs end up in screenshots and logs. The dock moves a pasted `?jwt=` into **Publish token** for you.

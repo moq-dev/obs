@@ -2,7 +2,6 @@
 #include "moq-dock.h"
 
 #include "logger.h"
-#include "moq-dial.h"
 #include "moq-guard.h"
 #include "moq-output.h"
 #include "moq-service.h"
@@ -84,26 +83,12 @@ QString SettingsPath()
 // Never show credentials, query parameters, or fragments from a configured service.
 QString RedactRelay(const QString &value)
 {
-	QUrl url(value.trimmed());
-	if (!url.isValid() || url.scheme().isEmpty())
-		return QStringLiteral("(invalid relay URL)");
-	url.setUserName({});
-	url.setPassword({});
-	url.setQuery(QString());
-	url.setFragment(QString());
-	return url.toString(QUrl::FullyEncoded);
+	return QString::fromStdString(MoQRedactUrlKeepPath(value.trimmed().toStdString()));
 }
 
 QString RedactBroadcast(const QString &value)
 {
-	QString result = value;
-	const int query = result.indexOf(QLatin1Char('?'));
-	if (query >= 0)
-		result.truncate(query);
-	const int fragment = result.indexOf(QLatin1Char('#'));
-	if (fragment >= 0)
-		result.truncate(fragment);
-	return result;
+	return QString::fromStdString(MoQRedactBroadcast(value.toStdString()));
 }
 
 QString LastError(MoQOutput *moq, obs_output_t *output)
@@ -242,9 +227,9 @@ void MoQDock::OnTokenEdited()
 		status->setText(tokenNotice);
 		return;
 	}
-	const QUrl dial(relay);
-	if (!dial.isValid() || dial.scheme().isEmpty() || MoQDial::IsCleartext(dial.scheme().toStdString())) {
-		tokenNotice = QStringLiteral("Publish token requires an encrypted relay URL");
+	const std::string invalid = MoQValidateRelayUrl(relay.toStdString(), token.toStdString());
+	if (!invalid.empty()) {
+		tokenNotice = QString::fromStdString(invalid);
 		status->setText(tokenNotice);
 		return;
 	}
@@ -312,15 +297,15 @@ void MoQDock::StartStream()
 	if (!PeelJwtFromRelayUrl())
 		return;
 	const QString relay = urlEdit->text().trimmed();
-	const QUrl dial(relay);
-	if (relay.isEmpty() || !dial.isValid() || dial.scheme().isEmpty()) {
-		status->setText("A valid relay URL is required");
+	const QString token = tokenEdit->text().trimmed();
+	const std::string invalid = MoQValidateRelayUrl(relay.toStdString(), token.toStdString());
+	if (!invalid.empty()) {
+		status->setText(QString::fromStdString(invalid));
 		return;
 	}
-
-	const QString token = tokenEdit->text().trimmed();
-	if (!token.isEmpty() && MoQDial::IsCleartext(dial.scheme().toStdString())) {
-		status->setText("Publish token requires an encrypted relay URL");
+	// Catch a malformed host before replacing the profile's service.
+	if (!QUrl(relay).isValid()) {
+		status->setText("A valid relay URL is required");
 		return;
 	}
 	if (config_t *config = obs_frontend_get_profile_config()) {
@@ -635,7 +620,7 @@ void MoQDock::UpdateStatus()
 	lines << QString("Relay %1").arg(RedactRelay(liveRelay));
 	QString broadcast = livePath;
 	if (broadcast.isEmpty()) {
-		broadcast = QUrl(liveRelay).path();
+		broadcast = QUrl(RedactRelay(liveRelay)).path();
 		if (broadcast.startsWith(QLatin1Char('/')))
 			broadcast.remove(0, 1);
 	}

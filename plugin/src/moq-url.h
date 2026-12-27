@@ -38,6 +38,47 @@ inline std::string MoQRedactUrl(const char *url)
 	return MoQRedactUrl(std::string(url));
 }
 
+// A broadcast name without the query or fragment that may carry a token.
+inline std::string MoQRedactBroadcast(std::string_view name)
+{
+	return std::string(name.substr(0, name.find_first_of("?#")));
+}
+
+// MoQRedactUrl plus the path, which the dock shows because it is part of the broadcast.
+inline std::string MoQRedactUrlKeepPath(const std::string &url)
+{
+	const size_t scheme = url.find("://");
+	const size_t end = url.find_first_of("/?#", scheme == std::string::npos ? 0 : scheme + 3);
+	if (end == std::string::npos)
+		return MoQRedactUrl(url);
+	// An '@' past the authority can end a password holding an unescaped '/', '?' or '#'.
+	if (url.find('@', end) != std::string::npos)
+		return "(redacted relay URL)";
+	return MoQRedactUrl(url) + MoQRedactBroadcast(std::string_view(url).substr(end));
+}
+
+// The URL's scheme in lowercase, or empty when it has none. https races WebTransport and
+// WebSocket, so this does not name the transport in use.
+inline std::string MoQDialScheme(std::string_view url)
+{
+	// The client's URL parser skips leading spaces and control characters too.
+	while (!url.empty() && static_cast<unsigned char>(url.front()) <= ' ')
+		url.remove_prefix(1);
+	const auto colon = url.find(':');
+	std::string scheme(url.substr(0, colon == url.npos ? 0 : colon));
+	for (char &c : scheme) {
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<char>(c - 'A' + 'a');
+	}
+	return scheme;
+}
+
+// Whether a lowercase scheme would expose a token on the network.
+inline bool MoQIsCleartextScheme(std::string_view scheme)
+{
+	return scheme == "http" || scheme == "ws" || scheme == "tcp";
+}
+
 // The relay interprets query keys and values as form-encoded UTF-8.
 inline std::string MoQFormDecode(std::string_view input)
 {
@@ -92,9 +133,7 @@ inline std::optional<std::string> MoQQueryValue(std::string_view target, std::st
 inline bool MoQPeelJwt(std::string &url, std::string &token)
 {
 	const auto base = std::string_view(url).substr(0, url.find('#'));
-	const bool unixSocket = base.size() >= 5 && (base[0] == 'u' || base[0] == 'U') &&
-				(base[1] == 'n' || base[1] == 'N') && (base[2] == 'i' || base[2] == 'I') &&
-				(base[3] == 'x' || base[3] == 'X') && base[4] == ':';
+	const bool unixSocket = MoQDialScheme(base) == "unix";
 	// unix: uses the first form-encoded path as the HTTP request target.
 	const auto path = unixSocket ? MoQQueryPair(base, "path") : std::nullopt;
 	std::string target = unixSocket ? MoQQueryValue(base, "path").value_or("") : std::string(base);
@@ -132,4 +171,30 @@ inline bool MoQPeelJwt(std::string &url, std::string &token)
 	}
 	token = credential;
 	return true;
+}
+
+// Why a relay URL cannot be dialed with `token` (empty for none), or empty when it can.
+inline std::string MoQValidateRelayUrl(std::string_view url, std::string_view token)
+{
+	const std::string scheme = MoQDialScheme(url);
+	if (scheme.empty())
+		return "A valid relay URL is required";
+	// moq-tokio reports an unsupported scheme like a transient dial failure, so refuse it here.
+	bool supported = false;
+	for (const char *known : {"http", "https", "ws", "wss", "moqt", "moql", "tcp", "tls", "unix"})
+		supported = supported || scheme == known;
+	if (!supported)
+		return "Unsupported relay URL scheme";
+	if (token.empty())
+		return {};
+	if (MoQIsCleartextScheme(scheme))
+		return "Bearer token requires a secure relay URL";
+	// A query token would override the configured token on every reconnect. Unix dials
+	// carry the request target in the URL's path query parameter.
+	std::string target(url.substr(0, url.find('#')));
+	if (scheme == "unix")
+		target = MoQQueryValue(target, "path").value_or("");
+	if (MoQQueryValue(target, "jwt"))
+		return "Remove the URL's jwt parameter before setting a bearer token";
+	return {};
 }

@@ -2,7 +2,6 @@
 #include <obs.hpp>
 
 #include "moq-output.h"
-#include "moq-dial.h"
 #include "moq-encoder-rate.h"
 #include "moq-implementation.h"
 #include "moq-settings.h"
@@ -22,27 +21,6 @@ namespace {
 constexpr uint64_t kCacheCapacity = 64 * 1024 * 1024;
 // moq-net's cache::DEFAULT_EXPIRY, which moq::OriginConfig neither exposes nor overrides.
 constexpr std::chrono::seconds kCacheExpiry{30};
-
-// Dial URL scheme only. https races WebTransport vs WebSocket, and the session
-// does not report which won, so do not invent a transport name here.
-std::string DialSchemeLabel(const std::string &url)
-{
-	const auto colon = url.find(':');
-	if (colon == std::string::npos || colon == 0)
-		return {};
-	std::string scheme = url.substr(0, colon);
-	for (char &c : scheme) {
-		if (c >= 'A' && c <= 'Z')
-			c = static_cast<char>(c - 'A' + 'a');
-	}
-	if (scheme == "moqt" || scheme == "moql" || scheme == "quic")
-		return "quic";
-	if (scheme == "tcp")
-		return "tcp";
-	if (scheme == "unix")
-		return "unix";
-	return scheme;
-}
 
 // The failure a connection phase carries, or null when it carries none.
 const moq::Error *PhaseFailure(const moq::ConnectionPhase &phase)
@@ -220,22 +198,15 @@ bool MoQOutput::Start()
 	if (server.empty())
 		return reject("Server URL is empty", OBS_OUTPUT_BAD_PATH);
 
+	const char *token_value = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_BEARER_TOKEN);
+	const std::string token = token_value ? token_value : "";
+	const std::string invalid_url = MoQValidateRelayUrl(server, token);
+	if (!invalid_url.empty())
+		return reject(invalid_url, OBS_OUTPUT_CONNECT_FAILED);
+
 	moq::ClientConfig config;
-	if (const char *token = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_BEARER_TOKEN);
-	    token && *token) {
-		const auto scheme = DialSchemeLabel(server);
-		if (scheme.empty() || scheme.find_first_not_of("abcdefghijklmnopqrstuvwxyz") != std::string::npos ||
-		    MoQDial::IsCleartext(scheme))
-			return reject("Bearer token requires a secure relay URL", OBS_OUTPUT_CONNECT_FAILED);
-		// A query token would override the configured token on every reconnect.
-		auto target = server.substr(0, server.find('#'));
-		if (scheme == "unix")
-			target = MoQQueryValue(target, "path").value_or("");
-		if (MoQQueryValue(target, "jwt"))
-			return reject("Remove the URL's jwt parameter before setting a bearer token",
-				      OBS_OUTPUT_CONNECT_FAILED);
+	if (!token.empty())
 		config.tokens = {token};
-	}
 
 	// Path (broadcast name) is optional; an empty string publishes to the unnamed broadcast.
 	const char *path_value = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_STREAM_KEY);
@@ -300,7 +271,6 @@ bool MoQOutput::Start()
 	auto next = std::make_shared<Attempt>();
 	next->client = client;
 	next->url = server;
-	auto next_identity = (*next_route)->identity()->text();
 
 	LOG_INFO("Connecting to MoQ server: %s", MoQRedactUrl(server).c_str());
 
@@ -323,7 +293,6 @@ bool MoQOutput::Start()
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		url = std::move(server);
-		identity = std::move(next_identity);
 	}
 	{
 		std::lock_guard<std::mutex> lock(media_mutex);
@@ -358,7 +327,6 @@ void MoQOutput::OnConnect(const std::shared_ptr<Attempt> &current, moq::expected
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		session = current->session;
-		recv_bandwidth = session->recv_bandwidth();
 	}
 	OnState(current, current->session->state());
 }
@@ -394,6 +362,7 @@ void MoQOutput::OnState(const std::shared_ptr<Attempt> &current, moq::expected<m
 			packets_sent = packets_lost = 0;
 			recent_loss = 0;
 		}
+		connects = state.connects;
 		// `connects` only grows, so a session that reached the server stays past kPending.
 		link = live ? Link::kLive : state.connects > 0 ? Link::kLost : Link::kPending;
 		if (const auto *failure = PhaseFailure(state.phase)) {
@@ -431,9 +400,9 @@ void MoQOutput::Fail(const std::shared_ptr<Attempt> &current, const moq::Error &
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		was_connected = link != Link::kPending;
-		recv_bandwidth.reset();
 		session.reset();
 		link = Link::kPending;
+		connects = 0;
 		last_failure_reason = reason;
 	}
 	connect_time_ms = 0;
@@ -471,11 +440,10 @@ void MoQOutput::Reset(bool preserve_encode_error)
 
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		recv_bandwidth.reset();
 		session.reset();
 		link = Link::kPending;
+		connects = 0;
 		url.clear();
-		identity.clear();
 		last_failure_reason.clear();
 		presentation.Clear();
 	}
@@ -546,47 +514,29 @@ void MoQOutput::Reset(bool preserve_encode_error)
 	}
 }
 
-std::string MoQOutput::GetIdentity()
-{
-	std::lock_guard<std::mutex> lock(mutex);
-	return identity;
-}
-
 bool MoQOutput::TryGetConnectionStats(ConnectionStats *out)
 {
 	if (!out)
 		return false;
 
 	std::shared_ptr<moq::Session> current;
-	std::shared_ptr<moq::BandwidthConsumer> receive;
-	std::string dial_url;
-	bool current_live = false;
+	ConnectionStats snapshot;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		if (!session)
+		if (!session || link != Link::kLive)
 			return false;
 		current = session;
-		receive = recv_bandwidth;
-		dial_url = url;
-		current_live = link == Link::kLive;
-	}
-
-	if (!current_live) {
-		return false;
+		snapshot.reconnects = Reconnects();
+		snapshot.dial = MoQDialScheme(url);
 	}
 
 	const moq::ConnectionStats raw = current->stats();
 
-	ConnectionStats snapshot;
-	snapshot.reconnects = GetReconnectCount();
 	snapshot.rtt_valid = raw.rtt.has_value();
 	snapshot.rtt_ms = raw.rtt ? std::chrono::duration<double, std::milli>(*raw.rtt).count() : 0;
 	snapshot.estimated_send_rate_valid = raw.estimated_send_rate_bps.has_value();
 	snapshot.estimated_send_rate_bps =
 		raw.estimated_send_rate_bps ? static_cast<double>(*raw.estimated_send_rate_bps) : 0;
-	const auto recv_rate = receive ? receive->rate() : std::nullopt;
-	snapshot.estimated_recv_rate_valid = recv_rate.has_value();
-	snapshot.estimated_recv_rate_bps = recv_rate ? static_cast<double>(*recv_rate) : 0;
 	snapshot.bytes_sent_valid = raw.bytes_sent.has_value();
 	snapshot.bytes_sent = raw.bytes_sent.value_or(0);
 	if (raw.packets_sent && raw.packets_lost && *raw.packets_sent > 0) {
@@ -595,7 +545,6 @@ bool MoQOutput::TryGetConnectionStats(ConnectionStats *out)
 			100.0 * static_cast<double>(*raw.packets_lost) / static_cast<double>(*raw.packets_sent);
 	}
 	snapshot.protocol = raw.version.value_or("");
-	snapshot.dial = DialSchemeLabel(dial_url);
 
 	return CommitConnectionStats(current, std::move(snapshot), out);
 }
@@ -614,13 +563,13 @@ bool MoQOutput::CommitConnectionStats(const std::shared_ptr<moq::Session> &curre
 
 int MoQOutput::GetReconnectCount()
 {
-	std::shared_ptr<moq::Session> current;
-	{
-		std::lock_guard<std::mutex> lock(mutex);
-		current = session;
-	}
+	std::lock_guard<std::mutex> lock(mutex);
+	return Reconnects();
+}
+
+int MoQOutput::Reconnects() const
+{
 	// The cumulative count survives a reconnect that finishes between UI reads.
-	const uint64_t connects = current ? current->state().connects : 0;
 	return connects > 1 ? static_cast<int>(connects - 1) : 0;
 }
 

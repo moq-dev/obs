@@ -292,6 +292,18 @@ int main(int argc, char **argv)
 	assert(url->text() == "https://a/live" && token->text() == "first");
 	edit(url, "https://b/live?jwt=");
 	assert(url->text() == "https://b/live" && token->text().isEmpty());
+	config_set_bool(profile, "Stream1", "EnableMultitrackVideo", false);
+	edit(token, "secret");
+	for (auto [relay, reason] :
+	     {std::pair{"", "A valid relay URL is required"}, std::pair{"relay", "A valid relay URL is required"},
+	      std::pair{"https://bad host", "A valid relay URL is required"},
+	      std::pair{"rtmp://a/live", "Unsupported relay URL scheme"},
+	      std::pair{"TCP://a/live", "Bearer token requires a secure relay URL"}}) {
+		edit(url, relay);
+		button->click();
+		assert(shows(reason) && !current.Get()->moq && starts == 0);
+	}
+	config_set_bool(profile, "Stream1", "EnableMultitrackVideo", true);
 	edit(url, "https://a/live?jwt=first");
 	button->click();
 	assert(shows("Disable Enhanced Broadcasting") && !current.Get()->moq && starts == 0 && saves == 0);
@@ -492,6 +504,16 @@ int main(int argc, char **argv)
 	OBSDataAutoRelease draft = obs_data_create_from_json_file(filename.c_str());
 	assert(std::string(obs_data_get_string(draft, "url")) == "https://b/live");
 	assert(std::string(obs_data_get_string(draft, "token")) == "second");
+	// The client dials this as user:pass@a, while QUrl reads the credentials as a path.
+	obs_data_set_string(data, "server", "https:///user:pass@a/live");
+	obs_data_set_string(data, "key", "");
+	obs_data_set_string(data, "bearer_token", "");
+	obs_service_update(current, data);
+	Event(OBS_FRONTEND_EVENT_STREAMING_STARTING);
+	stream.active = frontendActive = true;
+	Event(OBS_FRONTEND_EVENT_STREAMING_STARTED);
+	assert(shows("redacted relay URL") && !shows("pass") && !url->text().contains("pass"));
+	stopped();
 	Event(OBS_FRONTEND_EVENT_EXIT);
 	config_close(profile);
 	current = nullptr;

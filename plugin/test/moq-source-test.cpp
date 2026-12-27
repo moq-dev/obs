@@ -74,7 +74,7 @@ bool g_registered = false;
 std::atomic<int> g_output_frames{0};
 std::atomic<int> g_blank_calls{0};
 std::atomic<uint64_t> g_last_timestamp{0};
-moq_source *g_reenter = nullptr;
+std::atomic<moq_source *> g_reenter{nullptr};
 // Every video timestamp OBS was handed, in output order, and the last picture's layout and
 // first pixel.
 struct VideoOut {
@@ -270,9 +270,7 @@ obs_property_t *obs_properties_add_text(obs_properties_t *, const char *name, co
 
 void obs_source_output_video(obs_source_t *, const struct obs_source_frame *frame)
 {
-	if (frame && g_reenter) {
-		auto *ctx = g_reenter;
-		g_reenter = nullptr;
+	if (auto *ctx = frame ? g_reenter.exchange(nullptr) : nullptr) {
 		std::lock_guard<std::mutex> lock(ctx->mutex);
 		moq_source_disconnect_locked(ctx);
 	}
@@ -647,7 +645,7 @@ bool PlaysFrom(void *source, uint64_t start_us)
 }
 
 // A URL moq-ffi rejects as soon as the connect runs, for a failure with no network in it.
-const char *const BAD_URL = "not a url";
+const char *const BAD_URL = "https://";
 
 // An Opus packet libopus refuses (OPUS_INVALID_PACKET). The importer passes it through.
 const std::vector<uint8_t> BAD_OPUS = {0xff, 0xff, 0xff};
@@ -835,6 +833,19 @@ int main()
 		destroySource(ctx);
 	}
 	report("empty URL and token validation in properties");
+
+	for (auto url : {"not a url", "rtmp://relay", "quic://relay", "WS://relay", "tcp://relay",
+			 "https://relay/?%6awt=old", "UNIX:///relay?path=%2F%3Fjwt%3Dold"}) {
+		reset(url);
+		g_settings.token = "secret";
+		auto *ctx = static_cast<moq_source *>(createSource());
+		g_info.get_properties(ctx);
+		const auto reason = MoQValidateRelayUrl(url, "secret");
+		CHECK(!reason.empty() && g_status == "Status: " + reason);
+		CHECK(!ctx->connection && ctx->reconnect.due == Clock::time_point::max());
+		destroySource(ctx);
+	}
+	report("refused relay URLs name the reason and never dial");
 
 	{
 		TestRelay relay(true, {}, false);

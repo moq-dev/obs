@@ -45,8 +45,6 @@ public:
 		double rtt_ms = 0;
 		bool estimated_send_rate_valid = false;
 		double estimated_send_rate_bps = 0;
-		bool estimated_recv_rate_valid = false;
-		double estimated_recv_rate_bps = 0;
 		bool bytes_sent_valid = false;
 		uint64_t bytes_sent = 0;
 		bool loss_valid = false;
@@ -58,15 +56,12 @@ public:
 	};
 	bool TryGetConnectionStats(ConnectionStats *out);
 
-	// Successful (re)connects after the first for this Start(); 0 until state().connects >= 2.
+	// Successful reconnects for this Start(), as of the last state change it handled.
 	int GetReconnectCount();
 
 	// True while the current Start() attempt has an open MoQ session.
 	// Prefer this over obs_output_get_connect_time_ms, which stays 0 for sub-ms connects.
 	bool IsLiveSession();
-
-	// The route's identity for this Start(), kept through session reconnects; empty when stopped.
-	std::string GetIdentity();
 
 	// Most recent connect/reconnect failure for this Start(), verbatim from moq::Error,
 	// or empty when none. Thread-safe; the dock polls this while connecting, while
@@ -209,15 +204,17 @@ private:
 	// Guards the group below, which the dock reads from the UI thread.
 	std::mutex mutex;
 	std::shared_ptr<moq::Session> session;
-	std::shared_ptr<moq::BandwidthConsumer> recv_bandwidth;
 	// Encoder callbacks also read this under media_mutex alone.
 	std::atomic<Link> link{Link::kPending};
+	// Connections this attempt made, including replacements.
+	uint64_t connects = 0;
+	// NOTE: Caller must hold mutex.
+	int Reconnects() const;
 	uint64_t packets_sent = 0;
 	uint64_t packets_lost = 0;
 	float recent_loss = 0;
 	float SampleLoss(const moq::ConnectionStats &stats);
 	std::string url;
-	std::string identity;
 	std::string last_failure_reason;
 	MoQTokenPresentation presentation;
 

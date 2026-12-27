@@ -35,6 +35,7 @@
 #include "moq-output.h"
 #include "moq-settings.h"
 #include "moq-test-relay.h"
+#include "moq-url.h"
 
 // ------------------------------------------------------------- libobs stubs
 
@@ -375,7 +376,7 @@ int g_failures = 0;
 obs_output_t *const OUTPUT = reinterpret_cast<obs_output_t *>(0x9);
 
 // A URL moq-ffi rejects as soon as the connect runs, for a failure with no network in it.
-const char *const BAD_URL = "not a url";
+const char *const BAD_URL = "https://";
 
 // Indexing directly turns a missing signal into a segfault, which hides which
 // assertion actually regressed.
@@ -569,7 +570,7 @@ struct MoQOutputStatsTest {
 		std::lock_guard<std::mutex> lock(output.mutex);
 		output.link = MoQOutput::Link::kLost;
 	}
-	// The link the output counts by, which trails the session state GetReconnectCount reads.
+	// The link the output counts by, updated with GetReconnectCount.
 	static bool Lost(MoQOutput &output) { return output.link == MoQOutput::Link::kLost; }
 	static bool Live(MoQOutput &output) { return output.link == MoQOutput::Link::kLive; }
 	// Back-dates the media cached since the link was lost.
@@ -671,6 +672,17 @@ int main()
 		auto a = MoQOutputStatsTest::Stamp(o, audio);
 		auto v = MoQOutputStatsTest::Stamp(o, video);
 		CHECK(a && v && a->value == 24000 && v->value == 90);
+	}
+	for (auto url : {"not a url", "rtmp://relay", "quic://relay"}) {
+		for (auto token : {"", "secret"}) {
+			reset(url);
+			g_token = token;
+			MoQOutput o(nullptr, OUTPUT);
+			CHECK(!o.Start());
+			CHECK(g_begin_capture == 0 && g_initialize == 0 && g_update_calls == 0);
+			CHECK(signalCount() == 1 && signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
+			CHECK(signalAt(0).last_error == MoQValidateRelayUrl(url, token));
+		}
 	}
 	for (auto url : {"http://relay", "WS://relay", "tcp://relay", "https://relay/?%6awt=old",
 			 "https://relay/?jwt=", "UNIX:///relay?path=%2F%3Fjwt%3Dold"}) {
@@ -1705,7 +1717,17 @@ int main()
 		CHECK(WaitFor([&] { return o.GetReconnectCount() == 1; }));
 		MoQOutput::ConnectionStats stats;
 		CHECK(WaitFor([&] { return o.TryGetConnectionStats(&stats); }));
+		CHECK(stats.reconnects == 1);
+		relay.DropSessions();
+		CHECK(WaitFor([&] { return o.GetReconnectCount() == 2; }));
+		CHECK(WaitFor([&] { return o.TryGetConnectionStats(&stats) && stats.reconnects == 2; }));
 		CHECK(signalCount() == 0);
+		// The count belongs to one Start().
+		o.Stop();
+		CHECK(o.GetReconnectCount() == 0);
+		CHECK(o.Start());
+		CHECK(WaitFor([&] { return o.TryGetConnectionStats(&stats); }));
+		CHECK(stats.reconnects == 0 && o.GetReconnectCount() == 0);
 		o.Stop();
 	}
 	printf("reconnect after a drop: ok\n");
@@ -1874,7 +1896,6 @@ int main()
 		MoQOutput o(nullptr, OUTPUT);
 		CHECK(!o.Start());
 		MoQOutputStatsTest::Drain(o);
-		CHECK(o.GetIdentity().empty());
 		CHECK(!o.IsLiveSession());
 		CHECK(signalCount() == 0);
 	}
@@ -1929,7 +1950,7 @@ int main()
 		resume.set_value();
 		MoQOutputStatsTest::Drain(o);
 		CHECK(signalCount() == 1 && signalAt(0).code == OBS_OUTPUT_SUCCESS);
-		CHECK(!o.GetIdentity().empty());
+		CHECK(MoQOutputStatsTest::Identity(o).has_value());
 	}
 	CHECK(signalCount() == 1);
 	printf("stop retires queued encode errors before restart: ok\n");
