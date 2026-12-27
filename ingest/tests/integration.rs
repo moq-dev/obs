@@ -1113,10 +1113,14 @@ async fn insecure_moq_still_verifies_webhook_and_rtmps_certificates() {
 			.await
 			.unwrap()
 			.unwrap_err();
+		// Apple SecTrust leaves an untrusted self-signed root unmapped, so rustls-platform-verifier
+		// reports CertificateUnknown there while other native trust backends report UnknownCA.
 		assert!(
 			matches!(
 				err.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
-				Some(rustls::Error::AlertReceived(rustls::AlertDescription::UnknownCA))
+				Some(rustls::Error::AlertReceived(
+					rustls::AlertDescription::UnknownCA | rustls::AlertDescription::CertificateUnknown
+				))
 			),
 			"{err:?}"
 		);
