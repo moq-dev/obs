@@ -22,13 +22,8 @@
 #include <obs-module.h>
 
 #include "moq-audio-encoder.h"
+#include "obs-stub.h"
 #include "moq-test-relay.h"
-
-// libobs keeps these opaque, so the test gives them the shape its stubs need.
-struct obs_data {
-	long long bitrate = 128;
-	std::string preset = "balanced";
-};
 
 struct audio_output {
 	size_t channels = 2;
@@ -44,40 +39,11 @@ int g_registered = 0;
 } // namespace
 
 extern "C" {
-
-void blog(int, const char *, ...) {}
-
 void obs_register_encoder_s(const struct obs_encoder_info *info, size_t size)
 {
 	if (size == sizeof(g_info))
 		g_info = *info;
 	g_registered++;
-}
-
-long long obs_data_get_int(obs_data_t *settings, const char *name)
-{
-	return strcmp(name, "bitrate") == 0 ? settings->bitrate : 0;
-}
-
-const char *obs_data_get_string(obs_data_t *settings, const char *name)
-{
-	if (settings->preset == "missing")
-		return nullptr;
-	if (settings->preset == "throws")
-		throw std::runtime_error("preset");
-	return strcmp(name, "preset") == 0 ? settings->preset.c_str() : "";
-}
-
-void obs_data_set_default_int(obs_data_t *settings, const char *name, long long value)
-{
-	if (strcmp(name, "bitrate") == 0)
-		settings->bitrate = value;
-}
-
-void obs_data_set_default_string(obs_data_t *settings, const char *name, const char *value)
-{
-	if (strcmp(name, "preset") == 0)
-		settings->preset = value;
 }
 
 audio_t *obs_encoder_audio(const obs_encoder_t *encoder)
@@ -112,6 +78,7 @@ class Encoder {
 public:
 	explicit Encoder(obs_data settings = {}, size_t mix_channels = 2) : settings(std::move(settings))
 	{
+		g_info.get_defaults(&this->settings);
 		audio.channels = mix_channels;
 		owner.audio = &audio;
 		data = g_info.create(&this->settings, &owner);
@@ -201,7 +168,7 @@ moq::Timestamp PacketTimestamp(const encoder_packet &packet)
 void CheckSubscriberDecodes(const char *preset, size_t channels)
 {
 	obs_data settings;
-	settings.preset = preset;
+	obs_data_set_string(&settings, "preset", preset);
 	Encoder encoder(settings, channels);
 	CHECK(encoder.data != nullptr);
 	if (!encoder.data)
@@ -344,14 +311,14 @@ int main()
 	for (auto [preset, frames] :
 	     {std::pair<const char *, size_t>{"balanced", 960}, {"quality", 960}, {"low_latency", 480}}) {
 		obs_data settings;
-		settings.preset = preset;
+		obs_data_set_string(&settings, "preset", preset);
 		Encoder encoder(settings);
 		CHECK(encoder.frame_size == frames);
 	}
 	{
 		Encoder encoder;
 		obs_data settings;
-		settings.preset = "low_latency";
+		obs_data_set_string(&settings, "preset", "low_latency");
 		CHECK(g_info.update(encoder.data, &settings));
 		CHECK(g_info.get_frame_size(encoder.data) == 960);
 		Encoder next(settings);
@@ -361,15 +328,22 @@ int main()
 
 	{
 		obs_data settings;
-		settings.preset = "fastest";
+		obs_data_set_string(&settings, "preset", "fastest");
 		Encoder encoder(settings);
 		CHECK(encoder.data == nullptr);
 	}
-	for (const char *preset : {"missing", "throws"}) {
+	{
 		obs_data settings;
-		settings.preset = preset;
-		Encoder encoder(settings);
-		CHECK(!encoder.data);
+		settings.read_string = [](const char *) -> const char * {
+			return nullptr;
+		};
+		Encoder missing(settings);
+		CHECK(!missing.data);
+		settings.read_string = [](const char *) -> const char * {
+			throw std::runtime_error("preset");
+		};
+		Encoder throws(settings);
+		CHECK(!throws.data);
 	}
 	{
 		Encoder encoder;
@@ -426,13 +400,13 @@ int main()
 		};
 		const size_t high = average(0);
 		obs_data settings;
-		settings.bitrate = 16;
+		obs_data_set_int(&settings, "bitrate", 16);
 		CHECK(g_info.update(encoder.data, &settings));
 		const size_t low = average(50);
 		// 128 kbps is 320 bytes per 20 ms packet, 16 kbps is 40.
 		CHECK(high > 250);
 		CHECK(low < 60);
-		settings.bitrate = 1;
+		obs_data_set_int(&settings, "bitrate", 1);
 		CHECK(!g_info.update(encoder.data, &settings));
 	}
 	printf("retunes the bitrate live: ok\n");

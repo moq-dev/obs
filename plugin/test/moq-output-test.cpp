@@ -14,7 +14,6 @@
 #include <chrono>
 #include <cmath>
 #include <climits>
-#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -34,6 +33,7 @@
 
 #include "moq-output.h"
 #include "moq-settings.h"
+#include "obs-stub.h"
 #include "moq-test-relay.h"
 #include "moq-url.h"
 
@@ -115,10 +115,6 @@ std::atomic<bool> g_low_headers_pending{false};
 
 extern "C" {
 
-// Deliberately silent: stdio locking would create happens-before edges between
-// the OBS and worker threads and mask exactly the races we're looking for.
-void blog(int, const char *, ...) {}
-
 obs_output_t *obs_output_get_ref(obs_output_t *output)
 {
 	if (output)
@@ -162,10 +158,8 @@ const char *obs_service_get_connect_info(const obs_service_t *, uint32_t type)
 
 obs_data_t *obs_service_get_settings(const obs_service_t *)
 {
-	return reinterpret_cast<obs_data_t *>(0x3);
+	return obs_data_create();
 }
-
-void obs_data_release(obs_data_t *) {}
 
 obs_encoder_t *obs_output_get_video_encoder2(const obs_output_t *, size_t idx)
 {
@@ -238,12 +232,18 @@ const char *obs_encoder_get_codec(const obs_encoder_t *encoder)
 	return encoder == AUDIO_ENCODER ? "opus" : "h264";
 }
 
-// VideoInit reads coded size and CBR from the encoder. Any new libobs call in
-// src/moq-output.cpp needs a stub here or `just plugin unit` fails at link. The
-// settings are the encoder itself, so each reports its own bitrate.
+// OBSDataAutoRelease owns each snapshot, including patches passed to obs_encoder_update.
 obs_data_t *obs_encoder_get_settings(const obs_encoder_t *encoder)
 {
-	return reinterpret_cast<obs_data_t *>(const_cast<obs_encoder_t *>(encoder));
+	const long long rate = encoder == LOW_ENCODER ? 2000 : encoder == MID_ENCODER ? 4000 : 8000;
+	auto *settings = obs_data_create();
+	settings->values = {{"rate_control", g_rate_control},
+			    {"bitrate", rate},
+			    {"max_bitrate", rate},
+			    {"crf", g_crf < 0 ? rate : g_crf.load()},
+			    {"buffer_size", g_buffer_size < 0 ? rate : g_buffer_size.load()},
+			    {"use_bufsize", g_use_bufsize.load()}};
+	return settings;
 }
 
 uint32_t obs_encoder_get_width(const obs_encoder_t *)
@@ -256,54 +256,9 @@ uint32_t obs_encoder_get_height(const obs_encoder_t *)
 	return 1080;
 }
 
-const char *obs_data_get_string(obs_data_t *, const char *)
-{
-	return g_rate_control.c_str();
-}
-
-long long obs_data_get_int(obs_data_t *settings, const char *key)
-{
-	if (g_crf >= 0 && std::string(key) == "crf")
-		return g_crf;
-	if (g_buffer_size >= 0 && std::string(key) == "buffer_size")
-		return g_buffer_size;
-	if (settings == reinterpret_cast<obs_data_t *>(LOW_ENCODER))
-		return 2000;
-	return settings == reinterpret_cast<obs_data_t *>(MID_ENCODER) ? 4000 : 8000;
-}
-
-// The settings a retune builds carry only its rates, so the stub is those settings. Start()
-// also builds a patch that caps the encoder, whose rate mode lands on the stub encoder.
-struct obs_data {
-	std::vector<std::pair<std::string, long long>> rates;
-	std::vector<std::pair<std::string, std::string>> strings;
-};
-
-bool obs_data_get_bool(obs_data_t *, const char *key)
-{
-	return g_use_bufsize && std::string(key) == "use_bufsize";
-}
-
 bool obs_encoder_active(const obs_encoder_t *)
 {
 	return g_encoder_active;
-}
-
-void obs_data_set_bool(obs_data_t *, const char *, bool) {}
-
-void obs_data_set_string(obs_data_t *data, const char *key, const char *value)
-{
-	data->strings.emplace_back(key, value);
-}
-
-obs_data_t *obs_data_create()
-{
-	return new obs_data;
-}
-
-void obs_data_set_int(obs_data_t *data, const char *key, long long value)
-{
-	data->rates.emplace_back(key, value);
 }
 
 uint32_t obs_encoder_get_caps(const obs_encoder_t *)
@@ -315,13 +270,10 @@ void obs_encoder_update(obs_encoder_t *encoder, obs_data_t *settings)
 {
 	g_update_calls++;
 	std::lock_guard<std::mutex> lock(g_updates_mutex);
-	for (const auto &[key, kbps] : settings->rates)
+	for (const auto &[key, kbps] : settings->int_writes)
 		g_updates.emplace_back(encoder, key, kbps);
-	for (const auto &[key, value] : settings->strings) {
-		if (key == "rate_control")
-			g_rate_control = value;
-	}
-	delete settings;
+	if (obs_data_has_user_value(settings, "rate_control"))
+		g_rate_control = obs_data_get_string(settings, "rate_control");
 }
 
 // Encoders outlive every test, so a weak ref is the encoder itself.

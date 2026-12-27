@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
 #include "moq-token-refusal.h"
 
 #include <cassert>
 #include <cstdio>
 
-int main()
+static void TestTokenRefusal()
 {
 	using State = MoQTokenPresentation::State;
 	MoQTokenPresentation token;

@@ -1,51 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
 #include "moq-encoder-rate.h"
+#include "obs-stub.h"
 
 #include <cassert>
 #include <cstdio>
-#include <map>
-#include <variant>
 #include <vector>
-
-struct obs_data {
-	std::map<std::string, std::variant<std::string, long long>> values;
-};
-
-bool obs_data_get_bool(obs_data_t *data, const char *key)
-{
-	auto entry = data->values.find(key);
-	return entry != data->values.end() && std::get<long long>(entry->second) != 0;
-}
-void obs_data_set_bool(obs_data_t *data, const char *key, bool value)
-{
-	data->values[key] = (long long)value;
-}
-
-const char *obs_data_get_string(obs_data_t *data, const char *key)
-{
-	auto entry = data->values.find(key);
-	return entry == data->values.end() ? "" : std::get<std::string>(entry->second).c_str();
-}
-long long obs_data_get_int(obs_data_t *data, const char *key)
-{
-	auto entry = data->values.find(key);
-	return entry == data->values.end() ? 0 : std::get<long long>(entry->second);
-}
-void obs_data_set_string(obs_data_t *data, const char *key, const char *value)
-{
-	data->values[key] = std::string(value);
-}
-void obs_data_set_int(obs_data_t *data, const char *key, long long value)
-{
-	data->values[key] = value;
-}
 
 static std::string rate_control(obs_data_t &settings)
 {
 	return obs_data_get_string(&settings, "rate_control");
 }
 
-int main()
+static void TestEncoderRate()
 {
 	// x264 and NVENC take constant quality under the cap.
 	obs_data_t x264;
@@ -258,5 +226,4 @@ int main()
 	assert(!EncoderPeak("obs_nvenc_h264_tex", &unbounded).key);
 
 	printf("encoder rate: ok\n");
-	return 0;
 }

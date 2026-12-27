@@ -14,12 +14,7 @@
 #include <obs-module.h>
 
 #include "moq-test-relay.h"
-
-extern "C" {
-
-void blog(int, const char *, ...) {}
-
-} // extern "C"
+#include "obs-stub.h"
 
 void register_moq_audio_encoder() {}
 void register_moq_output() {}

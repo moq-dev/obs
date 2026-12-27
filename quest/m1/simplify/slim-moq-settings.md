@@ -24,7 +24,3 @@ Steps:
 - Validate with `just ci` and `just plugin test` (TSan).
 
 Public API: breaking removal of legacy advanced `moq_service` settings keys (documented in `plugin/MIGRATE.md`). Wire: none.
-
-## Related
-
-- [Deduplicate libobs unit-test stubs into one shared header](/quest/m1/simplify/plugin-test-stubs.md) - touches test stubs

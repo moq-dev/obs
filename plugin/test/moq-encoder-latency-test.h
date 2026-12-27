@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
 #include "moq-encoder-latency.h"
+#include "obs-stub.h"
 
 #include <cassert>
 #include <cstdio>
@@ -7,37 +10,6 @@
 #include <set>
 #include <sstream>
 #include <variant>
-
-struct obs_data {
-	std::map<std::string, std::variant<std::string, long long, bool>> values;
-};
-
-const char *obs_data_get_string(obs_data_t *data, const char *key)
-{
-	auto entry = data->values.find(key);
-	return entry == data->values.end() ? "" : std::get<std::string>(entry->second).c_str();
-}
-long long obs_data_get_int(obs_data_t *data, const char *key)
-{
-	auto entry = data->values.find(key);
-	return entry == data->values.end() ? 0 : std::get<long long>(entry->second);
-}
-void obs_data_set_string(obs_data_t *data, const char *key, const char *value)
-{
-	data->values[key] = std::string(value);
-}
-void obs_data_set_int(obs_data_t *data, const char *key, long long value)
-{
-	data->values[key] = value;
-}
-void obs_data_set_bool(obs_data_t *data, const char *key, bool value)
-{
-	data->values[key] = value;
-}
-void obs_data_erase(obs_data_t *data, const char *key)
-{
-	data->values.erase(key);
-}
 
 template<typename T> static T get(const obs_data_t &settings, const char *key)
 {
@@ -55,7 +27,7 @@ static std::set<std::string> keys(const char *id)
 	return written;
 }
 
-int main()
+static void TestEncoderLatency()
 {
 	obs_data_t settings;
 	obs_data_set_string(&settings, "x264opts", "tune=film bframes=4 rc-lookahead=40 sliced-threads=0 crf=20");

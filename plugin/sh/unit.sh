@@ -36,7 +36,7 @@ run_test() {
     TSAN_OPTIONS="halt_on_error=1 suppressions=$PWD/test/tsan.supp" "$out/$name-test"
 }
 
-standalone=(moq-encoder-latency moq-encoder-rate moq-url moq-token-refusal)
+standalone=(moq-unit)
 linked=(moq-audio-encoder moq-output moq-settings moq-source moq-ffi-bytes obs-moq)
 if [[ $(uname -s) == Darwin ]]; then
     start_job moq-video-mac run_test moq-video-mac -fobjc-arc src/moq-video-mac.mm \

@@ -36,6 +36,7 @@
 
 // Include the implementation so catalog-shape tests need no production test hooks.
 #include "../src/moq-source.cpp"
+#include "obs-stub.h"
 #include "moq-test-relay.h"
 
 namespace {
@@ -60,16 +61,7 @@ struct obs_properties {
 };
 
 namespace {
-// The settings object the plugin reads through obs_data_get_string. The test
-// owns it and hands its address across as an opaque obs_data_t.
-struct Settings {
-	std::string url;
-	std::string broadcast;
-	std::string token;
-	bool keylog = false;
-};
-
-Settings g_settings;
+obs_data g_settings;
 
 // OBS copies the registration struct, which is a stack local in
 // register_moq_source, so keeping the pointer would dangle.
@@ -143,9 +135,6 @@ int g_weak_refs = 0, g_strong_refs = 0;
 // Only intercept the blank on the calling thread, never an unrelated worker output.
 thread_local std::function<void()> g_on_blank;
 
-// The bmalloc/bfree balance, so anything the source allocates through OBS and leaks shows up.
-std::atomic<long> g_live_allocs{0};
-
 // Watch one attempt, not whichever replacement a later catalog snapshot may start.
 // The logger runs under the source lock, before the failed attempt is released.
 struct CandidateFailure {
@@ -154,24 +143,16 @@ struct CandidateFailure {
 };
 std::mutex g_candidate_mutex;
 CandidateFailure g_candidate;
-} // namespace
 
-extern "C" {
-
-// Deliberately silent: stdio locking would create happens-before edges between
-// the test thread and the source's worker and mask the races we're after. Match
-// the watched role while its attempt is alive; playback identity checks below
+// Match the watched role while its attempt is alive. Playback identity checks
 // distinguish an active-track error from the candidate's failure.
-void blog(int, const char *format, ...)
+void recordFailure(const char *format, va_list args)
 {
 	const char *kind = nullptr;
 	if (strstr(format, "Audio track error") || strstr(format, "Failed to subscribe to Audio track")) {
 		kind = "Audio";
 	} else if (strstr(format, "Failed to subscribe to %s track") || strstr(format, "%s track error")) {
-		va_list args;
-		va_start(args, format);
 		kind = va_arg(args, const char *);
-		va_end(args);
 	}
 	if (!kind)
 		return;
@@ -182,70 +163,10 @@ void blog(int, const char *format, ...)
 	g_candidate.failed = true;
 }
 
-void *bmalloc(size_t size)
-{
-	g_live_allocs++;
-	return malloc(size ? size : 1);
-}
+} // namespace
 
-void *brealloc(void *ptr, size_t size)
-{
-	if (!ptr)
-		g_live_allocs++;
-	return realloc(ptr, size ? size : 1);
-}
+extern "C" {
 
-void bfree(void *ptr)
-{
-	if (!ptr)
-		return;
-	g_live_allocs--;
-	free(ptr);
-}
-
-void *bmemdup(const void *ptr, size_t size)
-{
-	void *out = bmalloc(size);
-	if (ptr && out)
-		memcpy(out, ptr, size);
-	return out;
-}
-
-const char *obs_data_get_string(obs_data_t *data, const char *name)
-{
-	auto *settings = reinterpret_cast<Settings *>(data);
-	if (!settings)
-		return "";
-	if (strcmp(name, "url") == 0)
-		return settings->url.c_str();
-	if (strcmp(name, "broadcast") == 0)
-		return settings->broadcast.c_str();
-	if (strcmp(name, "bearer_token") == 0)
-		return settings->token.c_str();
-	return "";
-}
-
-void obs_data_set_default_string(obs_data_t *data, const char *name, const char *val)
-{
-	auto *settings = reinterpret_cast<Settings *>(data);
-	if (!settings || !val)
-		return;
-	if (strcmp(name, "url") == 0)
-		settings->url = val;
-	else if (strcmp(name, "broadcast") == 0)
-		settings->broadcast = val;
-}
-
-bool obs_data_get_bool(obs_data_t *data, const char *name)
-{
-	auto *settings = reinterpret_cast<Settings *>(data);
-	return settings && strcmp(name, "quic_keylog") == 0 && settings->keylog;
-}
-
-void obs_data_set_default_bool(obs_data_t *, const char *, bool) {}
-
-void obs_property_set_long_description(obs_property_t *, const char *) {}
-void obs_property_set_enabled(obs_property_t *, bool) {}
 void obs_source_update_properties(obs_source_t *)
 {
 	g_refreshes++;
@@ -268,11 +189,6 @@ obs_property_t *obs_properties_add_button2(obs_properties_t *props, const char *
 	props->reconnect = clicked;
 	props->data = data;
 	return reinterpret_cast<obs_property_t *>(0x14);
-}
-
-obs_property_t *obs_properties_add_bool(obs_properties_t *, const char *, const char *)
-{
-	return reinterpret_cast<obs_property_t *>(0x13);
 }
 
 obs_weak_source_t *obs_source_get_weak_source(obs_source_t *source)
@@ -304,14 +220,6 @@ void obs_source_release(obs_source_t *source)
 void *obs_obj_get_data(void *)
 {
 	return g_source_ctx;
-}
-
-obs_property_t *obs_properties_add_text(obs_properties_t *, const char *name, const char *label,
-					enum obs_text_type type)
-{
-	if (strcmp(name, "status") == 0 && type == OBS_TEXT_INFO)
-		g_status = label;
-	return reinterpret_cast<obs_property_t *>(0x12);
 }
 
 void obs_source_output_video(obs_source_t *, const struct obs_source_frame *frame)
@@ -476,12 +384,6 @@ const int BFRAMES_GROUP = 15;
 // ---------------------------------------------------------------- test harness
 
 namespace {
-// The plugin only ever sees this as an opaque obs_data_t.
-obs_data_t *settingsData()
-{
-	return reinterpret_cast<obs_data_t *>(&g_settings);
-}
-
 obs_source_t *fakeSource()
 {
 	return reinterpret_cast<obs_source_t *>(0x9);
@@ -489,10 +391,8 @@ obs_source_t *fakeSource()
 
 void reset(std::string url, std::string broadcast = "obs/test")
 {
-	g_settings.url = std::move(url);
-	g_settings.broadcast = std::move(broadcast);
-	g_settings.token.clear();
-	g_settings.keylog = false;
+	g_settings = {};
+	g_settings.values = {{"url", std::move(url)}, {"broadcast", std::move(broadcast)}};
 	g_output_frames = 0;
 	g_output_audio = 0;
 	g_last_timestamp = 0;
@@ -511,12 +411,11 @@ void reset(std::string url, std::string broadcast = "obs/test")
 	g_obs_sample_rate = 48000;
 	g_blank_calls = 0;
 	g_refreshes = 0;
-	g_live_allocs = 0;
 }
 
 void *createSource()
 {
-	g_source_ctx = g_info.create(settingsData(), fakeSource());
+	g_source_ctx = g_info.create(&g_settings, fakeSource());
 	return g_source_ctx;
 }
 
@@ -536,7 +435,7 @@ void destroySource(void *source)
 
 	CHECK(connection.expired());
 	CHECK(!executor([] { std::abort(); }));
-	CHECK(g_live_allocs == 0);
+	CHECK(ObsStub::live_allocs == 0);
 }
 
 // Close out a scenario, naming it and saying whether any of its assertions
@@ -795,6 +694,11 @@ void DeliverCatalog(moq_source *ctx, const moq::Catalog &catalog)
 
 int main()
 {
+	ObsStub::on_log = recordFailure;
+	ObsStub::on_text = [](const char *name, const char *label, obs_text_type type) {
+		if (strcmp(name, "status") == 0 && type == OBS_TEXT_INFO)
+			g_status = label;
+	};
 	register_moq_source();
 	CHECK(g_registered);
 
@@ -853,9 +757,9 @@ int main()
 		CHECK(g_refreshes == 0);
 		obs_properties_destroy(g_info.get_properties(ctx));
 		CHECK(g_status.find("Unsupported") != std::string::npos && !ctx->connection);
-		g_settings.url = relay.Url();
-		g_settings.broadcast = "room//cam";
-		g_info.update(ctx, settingsData());
+		obs_data_set_string(&g_settings, "url", relay.Url().c_str());
+		obs_data_set_string(&g_settings, "broadcast", "room//cam");
+		g_info.update(ctx, &g_settings);
 		CHECK(WaitFor([&] {
 			std::lock_guard lock(ctx->mutex);
 			return !ctx->connection && ctx->reconnect.due == Clock::time_point::max();
@@ -866,19 +770,23 @@ int main()
 
 	{
 		reset("old", "other");
-		g_info.get_defaults(settingsData());
-		CHECK(g_settings.url.empty() && g_settings.broadcast == "obs/test");
+		g_info.get_defaults(&g_settings);
+		CHECK(g_settings.get<std::string>("url") == "old" &&
+		      g_settings.get<std::string>("broadcast") == "other");
+		g_settings.values.clear();
+		CHECK(g_settings.get<std::string>("url").empty() &&
+		      g_settings.get<std::string>("broadcast") == "obs/test");
 		auto *ctx = static_cast<moq_source *>(createSource());
 		obs_properties_destroy(g_info.get_properties(ctx));
 		CHECK(g_status == "Status: Disconnected");
 		CHECK(!ctx->connection);
-		g_settings.url = "http://localhost";
-		g_settings.token = "secret";
-		g_info.update(ctx, settingsData());
+		obs_data_set_string(&g_settings, "url", "http://localhost");
+		obs_data_set_string(&g_settings, "bearer_token", "secret");
+		g_info.update(ctx, &g_settings);
 		obs_properties_destroy(g_info.get_properties(ctx));
 		CHECK(g_status.find("secure relay URL") != std::string::npos);
-		g_settings.url = "https://localhost/?jwt=other";
-		g_info.update(ctx, settingsData());
+		obs_data_set_string(&g_settings, "url", "https://localhost/?jwt=other");
+		g_info.update(ctx, &g_settings);
 		Drain(ctx->worker);
 		obs_properties_destroy(g_info.get_properties(ctx));
 		CHECK(g_refreshes >= 2 && g_status.find("jwt") != std::string::npos);
@@ -890,7 +798,7 @@ int main()
 	for (auto url : {"not a url", "rtmp://relay", "quic://relay", "WS://relay", "tcp://relay",
 			 "https://relay/?%6awt=old", "UNIX:///relay?path=%2F%3Fjwt%3Dold"}) {
 		reset(url);
-		g_settings.token = "secret";
+		obs_data_set_string(&g_settings, "bearer_token", "secret");
 		auto *ctx = static_cast<moq_source *>(createSource());
 		obs_properties_destroy(g_info.get_properties(ctx));
 		const auto reason = MoQValidateRelayUrl(url, "secret");
@@ -945,20 +853,20 @@ int main()
 		const auto error = moq::Error(moq::Error::kTransport{"offline"});
 		{
 			std::lock_guard lock(ctx->mutex);
-			g_settings.url = relay.Url();
+			obs_data_set_string(&g_settings, "url", relay.Url().c_str());
 			g_on_blank = [&] {
-				g_info.update(ctx, settingsData());
+				g_info.update(ctx, &g_settings);
 			};
 			moq_source_fail_locked(ctx, error);
 			auto conn = ctx->connection;
-			CHECK(conn && conn->url == g_settings.url);
+			CHECK(conn && conn->url == relay.Url());
 			CHECK(ctx->status == "Connecting…" && ctx->reconnect.due == Clock::time_point::max());
 			moq_source_dial(ctx);
 			CHECK(ctx->connection == conn);
 
-			g_settings.url.clear();
+			obs_data_set_string(&g_settings, "url", "");
 			g_on_blank = [&] {
-				g_info.update(ctx, settingsData());
+				g_info.update(ctx, &g_settings);
 			};
 			moq_source_on_catalog(ctx, conn, moq::unexpected(error));
 			CHECK(!ctx->connection && ctx->status == "Disconnected");
@@ -1056,9 +964,9 @@ int main()
 		CHECK(moq_source_client_config(*ctx).quic.keylog != true);
 
 		CHECK(moq_source_client_config(*ctx).tokens.empty());
-		g_settings.token = " source-token\n";
-		g_settings.keylog = true;
-		g_info.update(source, settingsData());
+		obs_data_set_string(&g_settings, "bearer_token", " source-token\n");
+		obs_data_set_bool(&g_settings, "quic_keylog", true);
+		g_info.update(source, &g_settings);
 		CHECK(ctx->keylog);
 		CHECK(moq_source_client_config(*ctx).tokens == std::vector<std::string>{"source-token"});
 		CHECK(moq_source_client_config(*ctx).quic.keylog == true);
@@ -2321,7 +2229,10 @@ int main()
 		std::weak_ptr<Track> failed;
 		std::string id;
 		const int blanks = g_blank_calls;
-		{
+		// Real reads run on the source worker. Injecting from this thread could
+		// retire the track while OBS copies a picture with the source lock released,
+		// which correctly blanks that stale picture on return.
+		CHECK(ctx->worker.Executor()([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			auto conn = ctx->connection;
 			auto active = conn->video;
@@ -2344,7 +2255,8 @@ int main()
 				rendition.failed = false;
 			moq_source_select_video(ctx, conn);
 			CHECK(conn->pending_video && conn->pending_video != active && conn->pending_video->id == id);
-		}
+		}));
+		Drain(ctx->worker);
 		const int frames = g_output_frames;
 		CHECK(publisher.WriteUntil([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
@@ -2789,9 +2701,9 @@ int main()
 		void *source = createSource();
 		CHECK(first.WriteUntil([] { return g_output_frames > 0; }));
 
-		g_settings.broadcast = "obs/other";
+		obs_data_set_string(&g_settings, "broadcast", "obs/other");
 		const int blanks = g_blank_calls;
-		g_info.update(source, settingsData());
+		g_info.update(source, &g_settings);
 		CHECK(g_blank_calls > blanks);
 		g_output_frames = 0;
 		CHECK(second.WriteUntil([] { return g_output_frames > 0; }));
@@ -2817,9 +2729,9 @@ int main()
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
 		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
-		g_settings.url = "";
+		obs_data_set_string(&g_settings, "url", "");
 		const int blanks = g_blank_calls;
-		g_info.update(source, settingsData());
+		g_info.update(source, &g_settings);
 		CHECK(g_blank_calls == blanks + 1);
 		auto *ctx = static_cast<moq_source *>(source);
 		{
@@ -2872,8 +2784,8 @@ int main()
 		}));
 		started.get_future().wait();
 
-		g_settings.url = relay.Url();
-		g_info.update(source, settingsData());
+		obs_data_set_string(&g_settings, "url", relay.Url().c_str());
+		g_info.update(source, &g_settings);
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			auto &call = ctx->connection->session_call;

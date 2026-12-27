@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
 #include "moq-url.h"
 
 #include <cassert>
 #include <cstdio>
 
-int main()
+static void TestUrl()
 {
 	assert(MoQDialScheme("HTTPS://relay") == "https");
 	assert(MoQDialScheme(" \t\nWs://relay") == "ws");
