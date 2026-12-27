@@ -1435,6 +1435,13 @@ static bool moq_source_same_video(const Track *track, const std::string &id, con
 	       moq_source_same_container(old.container, config.container);
 }
 
+// A sibling publisher can restart without changing the catalog identity, so a cleanly ended
+// sibling track must be allowed to subscribe again on a later catalog update.
+static bool moq_source_video_own_broadcast(const Track &track)
+{
+	return !track.video_config->broadcast || track.video_config->broadcast->empty();
+}
+
 static bool moq_source_same_audio(const Track *track, const std::string &id, const moq::Audio &config)
 {
 	if (!track)
@@ -1475,7 +1482,8 @@ static void moq_source_subscribe_video(struct moq_source *ctx, const std::shared
 	for (const auto *rendition : candidates) {
 		const auto &id = rendition->first;
 		if (moq_source_same_video(conn->video.get(), id, rendition->second) &&
-		    conn->video->identity == conn->identity && conn->video->call) {
+		    conn->video->identity == conn->identity &&
+		    (conn->video->call || moq_source_video_own_broadcast(*conn->video))) {
 			conn->pending_video.reset();
 			return;
 		}
@@ -1539,7 +1547,8 @@ static void moq_source_try_audio(struct moq_source *ctx, const std::shared_ptr<C
 		const auto &id = rendition->first;
 		const auto &config = rendition->second;
 		if (moq_source_same_audio(conn->audio.get(), id, config) && conn->audio->identity == conn->identity &&
-		    conn->audio->call && conn->audio->audio_layout.sample_rate == audio.samples_per_sec) {
+		    (conn->audio->call || moq_source_audio_own_broadcast(*conn->audio)) &&
+		    conn->audio->audio_layout.sample_rate == audio.samples_per_sec) {
 			conn->pending_audio.reset();
 			return;
 		}

@@ -633,6 +633,24 @@ void report(const char *name)
 	g_reported = g_failures;
 }
 
+void CheckVideoTimestamps(const std::vector<uint64_t> &expected)
+{
+	std::lock_guard<std::mutex> lock(g_video_mutex);
+	if (g_video_timestamps == expected)
+		return;
+
+	auto print = [](const char *label, const std::vector<uint64_t> &timestamps) {
+		std::fprintf(stderr, "%s [", label);
+		for (size_t i = 0; i < timestamps.size(); i++)
+			std::fprintf(stderr, "%s%llu", i ? ", " : "", (unsigned long long)timestamps[i]);
+		std::fprintf(stderr, "]\n");
+	};
+	std::fprintf(stderr, "FAIL %s:%d: video timestamps differ\n", __FILE__, __LINE__);
+	print("  observed", g_video_timestamps);
+	print("  expected", expected);
+	g_failures++;
+}
+
 // A timestamp in microseconds, the scale most scenarios write at.
 moq::Timestamp Micros(uint64_t us)
 {
@@ -1216,10 +1234,54 @@ int main()
 			expected.push_back(timestamp_us(picture) * 1000);
 		CHECK(WaitFor([] { return g_output_frames >= 12; }));
 		destroySource(source);
-		std::lock_guard<std::mutex> lock(g_video_mutex);
-		CHECK(g_video_timestamps == expected);
+		CheckVideoTimestamps(expected);
 	}
 	report("reordered video keeps decoded timestamps and drains at eof");
+
+	// A catalog update after both tracks reach clean EOF must keep the finished tracks in
+	// place. Re-subscribing the cached rendition would replay its frames from the beginning.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
+
+		TestOk(publisher.video->finish(), "finish video after catalog update");
+		TestOk(publisher.audio->finish(), "finish audio after catalog update");
+		CHECK(WaitFor([&] {
+			std::lock_guard lock(ctx->mutex);
+			const auto &conn = ctx->connection;
+			return conn && conn->video && conn->audio && !conn->video->call && !conn->audio->call;
+		}));
+
+		const int video_frames = g_output_frames;
+		const int audio_buffers = g_output_audio;
+		const auto catalog = CatalogSnapshot(publisher);
+		std::shared_ptr<Track> video;
+		std::shared_ptr<Track> audio;
+		{
+			std::lock_guard lock(ctx->mutex);
+			video = ctx->connection->video;
+			audio = ctx->connection->audio;
+		}
+		DeliverCatalog(ctx, catalog);
+		{
+			std::lock_guard lock(ctx->mutex);
+			CHECK(ctx->connection->video == video);
+			CHECK(ctx->connection->audio == audio);
+			CHECK(!ctx->connection->pending_video);
+			CHECK(!ctx->connection->pending_audio);
+		}
+		Drain(ctx->worker);
+		CHECK(g_output_frames == video_frames);
+		CHECK(g_output_audio == audio_buffers);
+		video.reset();
+		audio.reset();
+		destroySource(source);
+	}
+	report("catalog updates after clean EOF keep finished tracks");
 
 	// A picture that fails to decode stays in the decoder, which then refuses the next
 	// packet until that picture is taken. The refused packet is sent again, not skipped.
@@ -1647,17 +1709,14 @@ int main()
 			write();
 		Drain(ctx->worker);
 		CHECK(g_output_audio >= output + 3);
-		// The sibling's publisher restarts on its own timeline, half a second behind what OBS holds.
-		g_audio_rewound = false;
-		{
+		// The sibling's publisher finishes, then restarts on its own timeline, half a second
+		// behind what OBS holds. A catalog update must resubscribe the finished sibling track.
+		TestOk(pcm->finish(), "finish sibling audio");
+		CHECK(WaitFor([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
-			auto conn = ctx->connection;
-			obs_source_audio audio = {};
-			moq::expected<std::optional<moq::AudioRead>> misaligned(
-				moq::AudioRead::kFrame{moq::AudioFrame{Micros(1), {0, 0, 0}}});
-			CHECK(!moq_source_on_audio_read(ctx, conn, conn->audio, misaligned, audio));
-			CHECK(!conn->audio);
-		}
+			return ctx->connection->audio && !ctx->connection->audio->call;
+		}));
+		g_audio_rewound = false;
 		pcm.reset();
 		sibling.reset();
 		// Closing the relay's publisher doesn't synchronously withdraw its route at the source.
