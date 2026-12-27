@@ -58,13 +58,14 @@ You need OBS Studio at the `major.minor` version the plugin was built against, o
    ```
 
 2. Close OBS.
-3. Unpack the archive. Inside its versioned top folder is `obs-moq` (`obs-moq.plugin` on macOS). Copy that inner item, not the versioned folder, into the OBS plugin directory, creating the directory if needed:
+3. Unpack the archive. Copy the inner `obs-moq` folder (`obs-moq.plugin` on macOS) from the versioned folder to the path below. On Windows and Linux, the folder should contain `obs-moq.dll` or `obs-moq.so` directly.
 
-   | System | Copy to |
+   | System | Installed folder |
    | --- | --- |
    | Windows | `C:\ProgramData\obs-studio\plugins\obs-moq` |
    | macOS | `~/Library/Application Support/obs-studio/plugins/obs-moq.plugin` |
-   | Linux | `~/.config/obs-studio/plugins/obs-moq` |
+   | Linux | `$XDG_DATA_HOME/obs-studio/plugins/obs-moq` (usually `~/.local/share/obs-studio/plugins/obs-moq`) |
+   | Linux (Flatpak) | `~/.var/app/com.obsproject.Studio/data/obs-studio/plugins/obs-moq` |
 
 4. Start OBS and [check that it loaded](#check-that-it-loaded).
 
@@ -78,7 +79,7 @@ Platform notes:
   ```
 
 - **Linux:** a plugin built in the Nix shell links libraries from the Nix store. Run it with that shell's own OBS (`nix develop .#obs --command obs`). It is not expected to load in a distribution or Flatpak OBS.
-- **Flatpak:** the sandbox ignores `~/.config/obs-studio`. Its plugin directory is `~/.var/app/com.obsproject.Studio/config/obs-studio/plugins`, and the plugin must be built against the Flatpak's own libraries.
+- **Flatpak** uses its own data directory instead of `~/.local/share/obs-studio`. Build the plugin against the Flatpak's own libraries.
 
 ### Check that it loaded
 

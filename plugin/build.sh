@@ -151,14 +151,14 @@ if [[ "$KIND" == "macos" ]]; then
     mkdir -p "$STAGE"
     cp -R "$PLUGIN" "$STAGE/"
 else
-    # OBS portable-plugin layout: extract into your OBS plugins directory.
+    # OBS 33 looks for the binary directly inside the plugin folder.
     LIB=$(find "$BUILD_DIR" \( -name 'obs-moq.so' -o -name 'obs-moq.dll' \) -print -quit)
     [[ -n "$LIB" ]] || {
         echo "obs-moq.{so,dll} not found under $BUILD_DIR" >&2
         exit 1
     }
-    mkdir -p "$STAGE/obs-moq/bin/64bit"
-    cp "$LIB" "$STAGE/obs-moq/bin/64bit/"
+    mkdir -p "$STAGE/obs-moq"
+    cp "$LIB" "$STAGE/obs-moq/"
 fi
 
 cp "$SCRIPT_DIR/LICENSE" "$STAGE/"

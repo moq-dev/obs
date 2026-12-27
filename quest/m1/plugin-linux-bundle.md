@@ -20,5 +20,4 @@ Migrated from `moq-dev/moq` (`quest/m3/obs-moq-video/linux-bundle.md`), flattene
 
 ## Required
 
-- [Package and install obs-moq in OBS 33's non-legacy plugin layout](/quest/m1/obs-33-plugin-layout.md) - switches Linux and Flatpak plugin paths to OBS 33's non-legacy layout
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - establishes the release workflow in `moq-dev/obs`

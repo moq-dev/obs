@@ -593,13 +593,8 @@ if(APPLE)
   )
 elseif(WIN32)
   set_target_properties(obs-moq PROPERTIES VERSION 0 SOVERSION ${PLUGIN_VERSION})
-  install(TARGETS obs-moq RUNTIME DESTINATION obs-moq/bin/64bit LIBRARY DESTINATION obs-moq/bin/64bit)
-  install(
-    FILES "$<TARGET_PDB_FILE:obs-moq>"
-    CONFIGURATIONS RelWithDebInfo Debug Release
-    DESTINATION obs-moq/bin/64bit
-    OPTIONAL
-  )
+  install(TARGETS obs-moq RUNTIME DESTINATION obs-moq LIBRARY DESTINATION obs-moq)
+  install(FILES "$<TARGET_PDB_FILE:obs-moq>" CONFIGURATIONS RelWithDebInfo Debug Release DESTINATION obs-moq OPTIONAL)
   configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/windows/resources/resource.rc.in"
     "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_PROJECT_NAME}.rc"
@@ -621,11 +616,13 @@ else()
     obs-moq
     PROPERTIES VERSION ${PLUGIN_VERSION} SOVERSION ${PLUGIN_VERSION_MAJOR} PREFIX ""
   )
-  install(
-    TARGETS obs-moq
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/obs-plugins
-  )
+  # The Nix overlay builds against the user's OBS, which may predate the OBS 33 layout.
+  if(libobs_VERSION VERSION_LESS "33.0.0")
+    set(_obs_plugin_dir "${CMAKE_INSTALL_LIBDIR}/obs-plugins")
+  else()
+    set(_obs_plugin_dir "${CMAKE_INSTALL_LIBDIR}/obs-modules/plugins")
+  endif()
+  install(TARGETS obs-moq RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} LIBRARY DESTINATION ${_obs_plugin_dir})
   add_custom_command(
     TARGET obs-moq
     POST_BUILD

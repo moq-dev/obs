@@ -24,10 +24,6 @@ Public API: none. Wire: none.
 
 - moq-dev/moq: publish `cpp-v*` (`moq-cpp`) release archives for all four targets (`gh release list --repo moq-dev/moq | grep cpp-v`).
 
-## Required
-
-- [Package and install obs-moq in OBS 33's non-legacy plugin layout](/quest/m1/obs-33-plugin-layout.md) - switches `plugin/build.sh` and CMake install paths to OBS 33's `obs-moq/obs-moq.{dll,so}` layout (and requires the OBS 33 pin bump)
-
 ## Related
 
 - [Ship a prebuilt Linux obs-moq bundle](/quest/m1/plugin-linux-bundle.md) - adds the Linux tarball once FFmpeg linkage is removed

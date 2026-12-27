@@ -30,12 +30,12 @@ If it is not listed there, open **Help → Log Files → View Current Log** and 
 | `… not on safe list` | OBS is in Safe Mode, which turns plugins off. Restart it normally. |
 | Nothing | The files are in the wrong place. Compare them with the [install paths](../plugin/README.md#install). |
 
-- **Wrong folder:** copy the inner `obs-moq` folder (`obs-moq.plugin` on macOS), not the versioned folder around it. On Windows the result is `C:\ProgramData\obs-studio\plugins\obs-moq\bin\64bit\obs-moq.dll`.
+- **Wrong folder:** copy the inner `obs-moq` folder (`obs-moq.plugin` on macOS), not the versioned folder around it. On Windows the result is `C:\ProgramData\obs-studio\plugins\obs-moq\obs-moq.dll`.
 - **Mac compatibility:** the plugin requires Apple silicon and macOS 13 or newer.
 - **macOS quarantine:** clear the flag from a build you trust with the [`xattr` command](../plugin/README.md#install).
 - **Windows SmartScreen:** open the zip's **Properties**, check **Unblock**, and extract it again.
 - **Linux:** a plugin built in this repository's Nix shell needs that shell's OBS. A distribution or Flatpak OBS has different libraries and is not expected to load it.
-- **Flatpak:** it does not read `~/.config/obs-studio`. See its [plugin directory](../plugin/README.md#install).
+- **Flatpak:** it does not read `~/.local/share/obs-studio`. See its [plugin directory](../plugin/README.md#install).
 
 ## The connection fails or keeps reconnecting
 

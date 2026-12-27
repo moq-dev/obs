@@ -35,6 +35,8 @@ The plugin is built against OBS Studio 33.0.3. An older OBS skips it at startup,
 
 On Apple silicon, the plugin now requires macOS 13 or newer to match OBS 33 and its Qt libraries.
 
+OBS 33 also changed the plugin layout. Remove the old `obs-moq` folder before copying the update so a legacy `bin/64bit/obs-moq.dll`, Linux copy under `~/.config/obs-studio/plugins`, or Flatpak copy under `~/.var/app/com.obsproject.Studio/config/obs-studio/plugins` cannot be loaded accidentally. Install the new folder under the paths in [the install instructions](README.md#install).
+
 ### MoQ Sources start disconnected
 
 The default **URL** is now empty. If your source relied on the old default, enter `http://localhost:4443` in its properties. Saved URLs keep working and **Broadcast name** still defaults to `obs/test`. Sources retry connection failures automatically. Check **Status** for errors or click **Reconnect** to try immediately.
