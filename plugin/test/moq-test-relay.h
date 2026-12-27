@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -163,6 +164,9 @@ public:
 		return accepted;
 	}
 
+	// Includes a request still waiting at the handshake barrier in DropSessions.
+	size_t Requests() const { return requests; }
+
 	// Whether a session the relay accepted advertised an implementation starting with `prefix`.
 	bool Advertised(const std::string &prefix)
 	{
@@ -181,6 +185,7 @@ private:
 			if (!request || !*request)
 				return;
 			const auto implementation = (*request)->peer_implementation();
+			++requests;
 			std::lock_guard<std::mutex> pause(handshake);
 			auto session = (*request)->accept(nullptr, nullptr).get();
 			if (!session)
@@ -243,6 +248,7 @@ private:
 	std::mutex mutex;
 	std::vector<std::shared_ptr<moq::Session>> sessions;
 	std::vector<std::string> implementations;
+	std::atomic<size_t> requests{0};
 	size_t accepted = 0;
 	std::thread sessions_thread;
 

@@ -56,9 +56,12 @@ obs.close();
 A rejected OBS request throws a `RequestError` with the obs-websocket `request` and `code`. Code 601 from
 `addSource` means the source name is taken.
 
-`start` resolves once OBS starts its output, which for MoQ can be before the relay accepts it. If the relay is
-unreachable or refuses the token, `obs.stream` returns to `stopped` shortly after. Watch it, and
+For MoQ, `start()` waits for the relay to accept the session. If the initial connection fails,
+`start()` rejects and `obs.stream` returns to `stopped`. Continue watching `obs.stream` and
 [check playback](https://github.com/moq-dev/obs/blob/main/README.md#check-playback) before telling the user they are live.
+
+The browser waits 30 seconds. If `connect_timeout_ms` exceeds `30000` or is `0` (unlimited),
+OBS can still connect after `start()` times out.
 
 Safari cannot reach OBS from an HTTPS page: it blocks `ws://` to loopback as mixed content.
 

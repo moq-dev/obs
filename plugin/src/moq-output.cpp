@@ -69,7 +69,12 @@ std::vector<obs_encoder_t *> VideoLadder(obs_output_t *output)
 
 } // namespace
 
-MoQOutput::MoQOutput(obs_data_t *, obs_output_t *output) : output(output), total_bytes_sent(0) {}
+MoQOutput::MoQOutput(obs_data_t *, obs_output_t *output)
+	: output(output),
+	  stop_signal(obs_output_get_signal_handler(output), "stop", OnStopSignal, this),
+	  total_bytes_sent(0)
+{
+}
 
 MoQOutput::~MoQOutput()
 {
@@ -91,14 +96,28 @@ MoQOutput::~MoQOutput()
 	worker.Stop();
 }
 
+void MoQOutput::OnStopSignal(void *data, calldata_t *)
+{
+	MoQOutput *output = static_cast<MoQOutput *>(data);
+	MoQGuard([&] {
+		std::lock_guard<std::recursive_mutex> signal_lock(output->signal_mutex);
+		if (output->attempt && !output->attempt->capture_started)
+			output->Reset();
+	});
+}
+
 template<typename Callback> auto MoQOutput::Current(std::weak_ptr<Attempt> weak, Callback callback)
 {
 	return [this, weak, callback = std::move(callback)](auto... args) {
-		// A failing callback pins OBS in the retired attempt. Release it after
-		// unlocking, so synchronous destruction cannot free a held mutex.
+		// OBS can drop its last frontend reference in an inline start or stop
+		// handler. Pin only for the callback and release after unlocking.
+		OBSOutput keep_alive;
 		auto current = weak.lock();
 		std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
 		if (!current || current != attempt)
+			return;
+		keep_alive = output;
+		if (!keep_alive)
 			return;
 		callback(current, std::move(args)...);
 	};
@@ -195,11 +214,9 @@ bool MoQOutput::Start()
 
 	LOG_INFO("Connecting to MoQ server: %s", MoQRedactUrl(server).c_str());
 
-	// Held from the connect through obs_output_begin_data_capture. Every
-	// continuation takes the same lock before reporting anything, so this attempt's
-	// failure cannot signal against an output that is only half started: it waits
-	// until the output is committed, and OBS then handles the stop through its
-	// normal active-output path.
+	// Hold the lock while publishing the attempt and all state used by callbacks.
+	// Every continuation takes the same lock before reporting anything, so a
+	// failure cannot signal against an output that is only half started.
 	std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
 
 	// Finish allocating the connection and its callback before publishing the
@@ -223,11 +240,6 @@ bool MoQOutput::Start()
 		origin = next_origin;
 		route = *next_route;
 		broadcast = next_broadcast;
-	}
-
-	if (!obs_output_begin_data_capture(output, 0)) {
-		Reset();
-		return reject("Failed to begin data capture");
 	}
 
 	return true;
@@ -298,29 +310,39 @@ void MoQOutput::OnState(const std::shared_ptr<Attempt> &current, moq::expected<m
 	}
 	LOG_INFO("MoQ connection state changed (connect %llu): %s", (unsigned long long)state.connects,
 		 MoQRedactUrl(current->url).c_str());
+	if (live && !current->capture_started) {
+		// OBS starts encoders and signals the frontend inline. Hold neither
+		// media_mutex nor mutex, and honor a re-entrant Stop() or restart.
+		const bool started = obs_output_begin_data_capture(output, 0);
+		if (current != attempt)
+			return;
+		if (!started) {
+			LOG_ERROR("Failed to begin data capture");
+			obs_output_set_last_error(output, "Failed to begin data capture");
+			Reset();
+			obs_output_signal_stop(output, OBS_OUTPUT_ERROR);
+			return;
+		}
+		current->capture_started = true;
+	}
 	// A second wait at the terminal revision returns its close reason through Fail.
 	WatchState(current);
 }
 
 void MoQOutput::Fail(const std::shared_ptr<Attempt> &current, const moq::Error &error)
 {
-	current->signalling = output;
-	if (!current->signalling)
-		return;
 	{
 		std::lock_guard<std::mutex> lock(media_mutex);
 		++encode_generation;
 		encode_error = true;
 	}
 	const std::string reason = error.to_string();
-	bool was_connected = false;
 
 	// Retire the attempt, which also limits the failure signal to one per Start().
 	// The broadcast stays until Reset(), as OBS stops or restarts the output next.
 	attempt.reset();
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		was_connected = link != Link::kPending;
 		session.reset();
 		link = Link::kPending;
 		connects = 0;
@@ -333,9 +355,10 @@ void MoQOutput::Fail(const std::shared_ptr<Attempt> &current, const moq::Error &
 	// Reconnection gave up, so nothing is reaching the server any more. Without
 	// this OBS keeps encoding and reporting the stream as live forever.
 	obs_output_set_last_error(output, reason.c_str());
-	// CONNECT_FAILED is terminal for OBS. DISCONNECTED lets its own reconnect
-	// logic retry, which is only worth offering once we know the server works.
-	obs_output_signal_stop(output, was_connected ? OBS_OUTPUT_DISCONNECTED : OBS_OUTPUT_CONNECT_FAILED);
+	// A first-start failure is terminal. Once OBS is reconnecting, its
+	// can_reconnect() accepts every non-success code, including CONNECT_FAILED,
+	// until a later begin_data_capture clears reconnecting.
+	obs_output_signal_stop(output, current->capture_started ? OBS_OUTPUT_DISCONNECTED : OBS_OUTPUT_CONNECT_FAILED);
 }
 
 void MoQOutput::Stop(bool signal)
@@ -648,10 +671,7 @@ void MoQOutput::Data(struct encoder_packet *packet)
 void MoQOutput::InitFailed(std::string reason)
 {
 	const auto weak = publishing;
-	worker.Executor()(Current(weak, [this, reason = std::move(reason)](const auto &current) {
-		current->signalling = output;
-		if (!current->signalling)
-			return;
+	worker.Executor()(Current(weak, [this, reason = std::move(reason)](const auto &) {
 		Reset();
 		LOG_ERROR("%s", reason.c_str());
 		obs_output_set_last_error(output, reason.c_str());

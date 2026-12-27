@@ -38,6 +38,7 @@ static std::string filename, presented;
 static bool rewrite, cancelSetup, asyncSetup, startEvent, frontendActive, reconnecting;
 static config_t *profile;
 static const char *lastError;
+static std::string sessionError;
 static DockWindow *window;
 static std::string savedType, savedKey;
 static MoQOutput::ConnectionStats connectionStats;
@@ -216,7 +217,10 @@ void obs_frontend_streaming_start()
 
 MoQOutput::MoQOutput(obs_data_t *, obs_output_t *out) : output(out) {}
 MoQOutput::~MoQOutput() = default;
-void MoQOutput::CopyLastFailure(std::string *) {}
+void MoQOutput::CopyLastFailure(std::string *reason)
+{
+	*reason = sessionError;
+}
 bool MoQOutput::IsLiveSession()
 {
 	return true;
@@ -413,8 +417,10 @@ int main(int argc, char **argv)
 	QMetaObject::invokeMethod(timer, "timeout");
 	assert(!button->isEnabled() && !token->isEnabled() && shows("Connecting"));
 	stream.active = false;
+	sessionError = "Lost connection before capture";
 	QMetaObject::invokeMethod(timer, "timeout");
 	assert(!button->isEnabled() && shows("Connecting") && timer->isActive());
+	sessionError.clear();
 	button->click();
 	assert(stops == 0);
 	main.StreamingStopped(false);
@@ -431,8 +437,10 @@ int main(int argc, char **argv)
 	stream.active = false;
 	lastError = "Relay unavailable";
 	QMetaObject::invokeMethod(timer, "timeout");
-	assert(button->isEnabled() && !timer->isActive() && shows(lastError));
+	assert(!button->isEnabled() && timer->isActive() && shows("Connecting"));
 	lastError = nullptr;
+	main.StreamingStopped(false);
+	assert(button->isEnabled() && !timer->isActive() && shows("OBS did not activate"));
 	recording.active = true;
 	button->click();
 	assert(stream.active && stream.service == current.Get() && button->text() == "Stop");

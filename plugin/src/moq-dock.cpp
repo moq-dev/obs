@@ -561,8 +561,8 @@ void MoQDock::UpdateStatus()
 	// A deferred dial may be inactive, and stream delay can be active
 	// before STARTED. Neither flag authorizes another start or a stop.
 	if (pendingMoqStart) {
-		if (moq && !OutputActive(output) && !LastError(moq, output).isEmpty())
-			OnFrontendEvent(OBS_FRONTEND_EVENT_STREAMING_STOPPED, this);
+		// A session may already be redialing before capture. Its transient
+		// failure doesn't end startup. Only a failure reported to OBS does.
 		return;
 	}
 	if (!moq || !OutputActive(output)) {

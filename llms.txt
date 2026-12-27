@@ -53,7 +53,8 @@ moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts 
 - `Obs` methods: `configure`, `start`, `stop`, `addSource`, `close`. State: `version`, `plugin`, `stream` (`stopped`, `starting`, `live`, `reconnecting`, `stopping`), `stats`, `closed`.
 - `configure({ profile, destination, video, audio })` writes to a dedicated OBS profile (`MoQ` by default) and refuses while any output runs. Bitrates are in bits per second. `destination` is `{ kind: "moq", url, broadcast, token, renditions }` or `{ kind: "rtmp", server, key }`.
 - `ConnectError.reason`: `denied`, `unreachable`, `refused`, `blocked`, `unsupported`. `RequestError` has `request` and `code` (601: the name is taken).
-- `start()` can resolve before the relay accepts the stream. Watch `stream` for `stopped`.
+- For MoQ, `start()` waits for relay acceptance and rejects on initial connection failure. Watch `stream` and verify playback.
+- OBS 33 rejects `StopStream` with code 501 during an inactive initial dial. Force-stopping or destroying the output cancels the dial. With `connect_timeout_ms` above `30000` or set to `0` (unlimited), OBS can still connect after the 30 s `start()` deadline.
 
 ## `moq-ingest`
 

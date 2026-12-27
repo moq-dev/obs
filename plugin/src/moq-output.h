@@ -102,15 +102,16 @@ private:
 		uint64_t revision = 0;
 		// The wait for the relay's answer to the token PresentToken() set last.
 		std::optional<moq::Continuation> presenting;
-		// Only a terminal failure pins the OBS output. Current releases the
-		// retired attempt after unlocking, even if the frontend drops its ref.
-		OBSOutput signalling;
+		// The relay can connect and drop before the worker sees a live state.
+		// Only a successful OBS start counts, once per attempt.
+		bool capture_started = false;
 	};
 
 	void OnConnect(const std::shared_ptr<Attempt> &attempt, moq::expected<std::shared_ptr<moq::Session>> result);
 	void OnState(const std::shared_ptr<Attempt> &attempt, moq::expected<moq::ConnectionState> result);
 	void WatchState(const std::shared_ptr<Attempt> &attempt);
 	void Fail(const std::shared_ptr<Attempt> &attempt, const moq::Error &error);
+	static void OnStopSignal(void *data, calldata_t *params);
 
 	// Runs `callback` on the worker if `attempt` is still the current one once it
 	// holds signal_mutex. Cancelling the call on Stop() is not enough on its own: a
@@ -162,6 +163,7 @@ private:
 	void Retarget(obs_encoder_t *encoder, Track &track, const moq::RateTarget &target);
 
 	obs_output_t *output;
+	OBSSignal stop_signal;
 
 	// Runs every continuation, so none runs once the destructor has stopped it.
 	MoQWorker worker;
@@ -171,9 +173,8 @@ private:
 	// report a failure, lose the race to Stop(), and still signal:
 	// OBS_OUTPUT_DISCONNECTED then makes OBS reconnect a stream the user just
 	// stopped, since obs_output_signal_stop never checks whether the output is still
-	// active. Start() also holds it from the connect through
-	// obs_output_begin_data_capture, so a session that fails mid-startup cannot
-	// report against an output that isn't committed yet.
+	// active. Start() publishes the attempt and media state under this lock
+	// before OnState() can begin capture or Fail() can signal a stop.
 	//
 	// Recursive because obs_output_signal_stop and obs_output_begin_data_capture run
 	// the frontend's handlers inline, and a frontend may call obs_output_stop
@@ -186,8 +187,7 @@ private:
 	// signal_mutex; the fields the dock polls are copied out under `mutex`.
 	std::shared_ptr<Attempt> attempt;
 
-	// How far the current attempt got. Reaching the server picks between telling OBS
-	// the connection failed and telling it the stream dropped.
+	// Transport state for the dock and media accounting, independent of OBS capture.
 	enum class Link {
 		// Not reached the server yet, or no attempt.
 		kPending,

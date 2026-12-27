@@ -143,7 +143,9 @@ Once connected:
 | `Turn on Studio Mode in OBS` | Turn it on, or add the source to the program scene. |
 | `OBS stopped the stream before it went live`, `OBS did not go live within 30 s` | The stream failed inside OBS. Check **Help → Log Files** and [connection problems](#the-connection-fails-or-keeps-reconnecting). |
 
-`start()` can succeed even when the relay is unreachable, because OBS starts its output first. Watch `obs.stream` for `stopped`.
+`start()` resolves after the relay accepts the MoQ session and rejects when the initial connection fails. Watch `obs.stream` and [check playback](../README.md#check-playback) before telling the user they are live.
+
+While the first connection is pending, OBS 33 rejects ordinary Stop and `StopStream` with code 501 because the output is inactive. The dock enables Stop once streaming starts. Force-stopping or destroying the output cancels the dial. The relay connection and `start()` both default to 30 seconds. If `connect_timeout_ms` exceeds `30000` or is `0` (unlimited), OBS can still connect after `start()` times out.
 
 ## `moq-ingest` problems
 

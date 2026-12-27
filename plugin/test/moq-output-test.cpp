@@ -43,8 +43,7 @@ namespace {
 struct RecordedSignal {
 	int code;
 	std::string last_error;
-	// How many times capture had begun when this was signalled, so a test can tell
-	// "committed the output, then reported" from "reported, then committed".
+	// Number of attempts to begin capture before OBS received the stop.
 	int begin_capture_at;
 };
 
@@ -63,6 +62,8 @@ std::atomic<bool> g_output_active{false};
 // Signals that reached OBS after the output was destroyed, which is a use after free.
 std::atomic<int> g_signals_after_destroy{0};
 std::atomic<bool> g_destroyed{false};
+signal_callback_t g_stop_callback = nullptr;
+void *g_stop_data = nullptr;
 
 std::string g_url;
 std::string g_token;
@@ -84,6 +85,7 @@ std::string g_settings_error;
 // Lets a test run something inside obs_output_signal_stop, standing in for a
 // frontend that stops the output straight from the signal handler.
 std::function<void()> g_on_signal;
+std::function<void()> g_on_start;
 // obs_output_set_last_error sits between deciding to report a failure and
 // reporting it, so the stub announces that it is in that window and then holds
 // it open. A test drives a concurrent Stop() into the gap: with signal_mutex held
@@ -137,6 +139,32 @@ bool obs_output_active(const obs_output_t *)
 	return g_output_active;
 }
 
+signal_handler_t *obs_output_get_signal_handler(const obs_output_t *)
+{
+	return reinterpret_cast<signal_handler_t *>(0x4);
+}
+
+void signal_handler_connect(signal_handler_t *, const char *signal, signal_callback_t callback, void *data)
+{
+	if (strcmp(signal, "stop") == 0) {
+		g_stop_callback = callback;
+		g_stop_data = data;
+	}
+}
+
+void signal_handler_connect_ref(signal_handler_t *handler, const char *signal, signal_callback_t callback, void *data)
+{
+	signal_handler_connect(handler, signal, callback, data);
+}
+
+void signal_handler_disconnect(signal_handler_t *, const char *signal, signal_callback_t callback, void *data)
+{
+	if (strcmp(signal, "stop") == 0 && g_stop_callback == callback && g_stop_data == data) {
+		g_stop_callback = nullptr;
+		g_stop_data = nullptr;
+	}
+}
+
 bool obs_output_initialize_encoders(obs_output_t *, uint32_t)
 {
 	g_initialize++;
@@ -167,6 +195,8 @@ obs_encoder_t *obs_output_get_video_encoder2(const obs_output_t *, size_t idx)
 bool obs_output_begin_data_capture(obs_output_t *, uint32_t)
 {
 	g_begin_capture++;
+	if (auto on_start = std::exchange(g_on_start, nullptr))
+		on_start();
 	return g_capture_ok;
 }
 
@@ -192,6 +222,8 @@ void obs_output_signal_stop(obs_output_t *, int code)
 	}
 	if (auto on_signal = std::exchange(g_on_signal, nullptr))
 		on_signal();
+	if (g_stop_callback)
+		g_stop_callback(g_stop_data, nullptr);
 }
 
 void obs_register_output_s(const struct obs_output_info *info, size_t)
@@ -333,6 +365,7 @@ void reset(std::string url)
 	g_path = "room";
 	g_unsupported = nullptr;
 	g_on_signal = nullptr;
+	g_on_start = nullptr;
 	g_begin_capture = 0;
 	g_capture_ok = true;
 	g_initialize = 0;
@@ -356,6 +389,14 @@ void reset(std::string url)
 	g_stall_last_error = false;
 	g_in_report_window = false;
 	g_destroyed = false;
+	g_stop_callback = nullptr;
+	g_stop_data = nullptr;
+}
+
+void emitStopSignal()
+{
+	if (g_stop_callback)
+		g_stop_callback(g_stop_data, nullptr);
 }
 
 // OBS stamps video packets with a timebase of fps_den * divisor / fps_num and a PTS that
@@ -506,25 +547,6 @@ struct MoQOutputStatsTest {
 		std::lock_guard<std::mutex> lock(output.media_mutex);
 		for (auto &group : output.unsent)
 			group.written -= by;
-	}
-	// A fast first connect and drop can coalesce before the UI observes Connected.
-	static bool ObserveCoalescedFirstConnect(MoQOutput &output)
-	{
-		std::lock_guard<std::recursive_mutex> signal_lock(output.signal_mutex);
-		auto current = output.attempt;
-		if (!current || !current->session)
-			return false;
-		current->pending.reset();
-		{
-			std::lock_guard<std::mutex> lock(output.mutex);
-			output.link = MoQOutput::Link::kPending;
-		}
-		output.connect_time_ms = 0;
-		auto state = current->session->state();
-		state.phase = moq::ConnectionPhase::kDisconnected{};
-		output.OnState(current, std::move(state));
-		std::lock_guard<std::mutex> lock(output.mutex);
-		return output.link == MoQOutput::Link::kLost && output.GetConnectTime() > 0;
 	}
 
 	static bool Reserved(MoQOutput &output, obs_encoder_t *encoder)
@@ -957,16 +979,37 @@ int main()
 	}
 	printf("each start announces a fresh identity, reconnect preserves it: ok\n");
 
-	{
+	// Hold the worker until the client has both published and lost its first
+	// connection. A second handshake proves the loss without racing the worker.
+	for (bool recover : {false, true}) {
 		TestRelay relay;
 		reset(relay.Url());
 		MoQOutput output(nullptr, OUTPUT);
+		std::promise<void> resume;
+		MoQOutputStatsTest::Block(output, resume);
 		CHECK(output.Start());
-		CHECK(WaitFor([&] { return output.IsLiveSession(); }));
-		CHECK(MoQOutputStatsTest::ObserveCoalescedFirstConnect(output));
-		output.Stop();
+		CHECK(relayBroadcast(relay));
+		CHECK(WaitFor([&] { return relay.Accepted() == 1; }));
+		relay.DropSessions([&] {
+			CHECK(WaitFor([&] { return relay.Requests() == 2; }));
+			resume.set_value();
+			CHECK(WaitFor([&] { return MoQOutputStatsTest::Lost(output); }));
+			CHECK(output.GetConnectTime() > 0 && output.GetReconnectCount() == 0);
+			CHECK(g_begin_capture == 0 && signalCount() == 0);
+			if (!recover) {
+				MoQOutputStatsTest::Session(output)->cancel(0);
+				CHECK(WaitFor([] { return signalCount() == 1; }));
+				CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
+				CHECK(signalAt(0).begin_capture_at == 0);
+			}
+		});
+		if (recover) {
+			CHECK(WaitFor([&] { return relay.Accepted() == 2 && g_begin_capture == 1; }));
+			CHECK(output.IsLiveSession() && signalCount() == 0);
+			output.Stop();
+		}
 	}
-	printf("a coalesced first connection is remembered while offline: ok\n");
+	printf("a first connection lost before capture can fail or recover: ok\n");
 
 	for (int retirement = 0; retirement < 3; ++retirement) {
 		TestRelay relay;
@@ -1513,15 +1556,14 @@ int main()
 	}
 	printf("invalid advanced settings: ok\n");
 
-	// Never reached the server, so OBS must not retry the endpoint, and the failure
-	// lands after the output was committed, with moq-ffi's reason attached.
+	// Invalid URLs fail before capture, with moq-ffi's reason attached.
 	{
 		reset(BAD_URL);
 		MoQOutput o(nullptr, OUTPUT);
 		CHECK(o.Start());
 		CHECK(WaitFor([] { return signalCount() == 1; }));
 		CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
-		CHECK(signalAt(0).begin_capture_at == 1);
+		CHECK(signalAt(0).begin_capture_at == 0);
 		CHECK(signalAt(0).last_error.find("url") != std::string::npos);
 		std::string reason;
 		o.CopyLastFailure(&reason);
@@ -1538,8 +1580,14 @@ int main()
 		TestRelay relay;
 		reset(relay.Url());
 		MoQOutput o(nullptr, OUTPUT);
-		CHECK(o.Start());
-		CHECK(WaitFor([&] { return o.IsLiveSession() && relay.Accepted() == 1; }));
+		relay.DropSessions([&] {
+			CHECK(o.Start());
+			CHECK(WaitFor([&] { return relay.Requests() == 1; }));
+			CHECK(g_initialize == 1 && g_begin_capture == 0 && !o.IsLiveSession());
+		});
+		CHECK(WaitFor([&] { return o.IsLiveSession() && g_begin_capture == 1 && relay.Accepted() == 1; }));
+		MoQOutputStatsTest::Drain(o);
+		CHECK(g_output_refs == 0);
 		relay.DropSessions();
 		CHECK(WaitFor([&] { return relay.Accepted() == 2; }));
 		CHECK(WaitFor([&] { return o.GetReconnectCount() == 1; }));
@@ -1550,6 +1598,7 @@ int main()
 		CHECK(WaitFor([&] { return o.GetReconnectCount() == 2; }));
 		CHECK(WaitFor([&] { return o.TryGetConnectionStats(&stats) && stats.reconnects == 2; }));
 		CHECK(signalCount() == 0);
+		CHECK(g_begin_capture == 1);
 		// The count belongs to one Start().
 		o.Stop();
 		CHECK(o.GetReconnectCount() == 0);
@@ -1557,6 +1606,7 @@ int main()
 		CHECK(WaitFor([&] { return o.TryGetConnectionStats(&stats); }));
 		CHECK(stats.reconnects == 0 && o.GetReconnectCount() == 0);
 		o.Stop();
+		CHECK(g_begin_capture == 2);
 	}
 	printf("reconnect after a drop: ok\n");
 
@@ -1597,7 +1647,7 @@ int main()
 		CHECK(WaitFor([] { return signalCount() == 1; }));
 		// Never reached the server, so OBS must not retry the endpoint.
 		CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
-		CHECK(signalAt(0).begin_capture_at == 1);
+		CHECK(signalAt(0).begin_capture_at == 0);
 		CHECK(!signalAt(0).last_error.empty());
 		std::string reason;
 		o.CopyLastFailure(&reason);
@@ -1609,20 +1659,65 @@ int main()
 	}
 	printf("a failing first dial fails the start: ok\n");
 
-	// Stopping while the connect is still pending cancels it: nothing but the stop
-	// reaches OBS, then or later.
+	// libobs ignores ordinary stop on an inactive initial dial. Force-stop
+	// invokes the plugin's stop callback with timestamp zero.
 	{
 		TestRelay relay(false);
 		reset(relay.Url());
 		MoQOutput o(nullptr, OUTPUT);
 		CHECK(o.Start());
-		o.Stop();
+		CHECK(g_initialize == 1 && g_begin_capture == 0);
+		g_info.stop(&o, 0);
 		// The stop dropped the connect, so only a result it already queued could still run.
 		MoQOutputStatsTest::Drain(o);
 		CHECK(signalCount() == 1);
 		CHECK(signalAt(0).code == OBS_OUTPUT_SUCCESS);
+		CHECK(g_begin_capture == 0 && !o.IsLiveSession());
+		CHECK(o.Start());
 	}
-	printf("stop during connect: ok\n");
+	CHECK(g_begin_capture == 0 && signalCount() == 1 && g_output_refs == 0);
+	printf("force-stop and destruction during connect: ok\n");
+
+	// OBS can emit the output stop signal for a delayed pending dial without
+	// invoking info.stop. The signal must still retire the attempt before the
+	// relay accepts it.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		relay.DropSessions([&] {
+			CHECK(o.Start());
+			CHECK(WaitFor([&] { return relay.Requests() == 1; }));
+			emitStopSignal();
+			CHECK(g_begin_capture == 0);
+		});
+		CHECK(WaitFor([&] { return relay.Accepted() == 1; }));
+		MoQOutputStatsTest::Drain(o);
+		CHECK(g_begin_capture == 0 && signalCount() == 0);
+	}
+	printf("stop signal cancels a pending delayed dial: ok\n");
+
+	// The start handler can read stats, wait for an encoder and stop the
+	// output synchronously. None may block on a lock held by the worker.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		bool pinned = false;
+		g_on_start = [&] {
+			pinned = g_output_refs > 0 && o.IsLiveSession();
+			std::thread encoder([&] { o.TryGetVideoRate(nullptr); });
+			encoder.join();
+			o.Stop();
+		};
+		CHECK(o.Start());
+		CHECK(WaitFor([] { return signalCount() == 1; }));
+		MoQOutputStatsTest::Drain(o);
+		CHECK(pinned && g_output_refs == 0);
+		CHECK(signalAt(0).code == OBS_OUTPUT_SUCCESS && signalAt(0).begin_capture_at == 1);
+		CHECK(!o.IsLiveSession());
+	}
+	printf("start pins the output across re-entrant Stop: ok\n");
 
 	// A frontend that stops the output straight from the stop signal re-enters
 	// Stop() on the worker. It must not deadlock against the report it is inside.
@@ -1657,7 +1752,7 @@ int main()
 	printf("failure racing user Stop: ok\n");
 
 	// OBS restarts a reconnecting output by calling start again with no stop in
-	// between. Each Start() reports its own failure once, after its own commit.
+	// between. Both failed redials leave OBS free to retry without starting capture.
 	{
 		reset(BAD_URL);
 		MoQOutput o(nullptr, OUTPUT);
@@ -1665,12 +1760,36 @@ int main()
 		CHECK(WaitFor([] { return signalCount() == 1; }));
 		CHECK(o.Start());
 		CHECK(WaitFor([] { return signalCount() == 2; }));
-		CHECK(signalAt(0).begin_capture_at == 1);
-		CHECK(signalAt(1).begin_capture_at == 2);
+		CHECK(signalAt(0).begin_capture_at == 0);
+		CHECK(signalAt(1).begin_capture_at == 0);
+		CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED && signalAt(1).code == OBS_OUTPUT_CONNECT_FAILED);
 		MoQOutputStatsTest::Drain(o);
 		CHECK(signalCount() == 2);
 	}
 	printf("OBS-driven restart: ok\n");
+
+	// A terminal session loss after capture starts OBS reconnect. A failed
+	// redial must leave it reconnecting until a fresh attempt starts capture.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		CHECK(WaitFor([] { return g_begin_capture == 1; }));
+		MoQOutputStatsTest::Session(o)->cancel(0);
+		CHECK(WaitFor([] { return signalCount() == 1; }));
+		CHECK(signalAt(0).code == OBS_OUTPUT_DISCONNECTED);
+		g_url = BAD_URL;
+		CHECK(o.Start());
+		CHECK(WaitFor([] { return signalCount() == 2; }));
+		CHECK(signalAt(1).code == OBS_OUTPUT_CONNECT_FAILED && signalAt(1).begin_capture_at == 1);
+		g_url = relay.Url();
+		CHECK(o.Start());
+		CHECK(WaitFor([] { return g_begin_capture == 2; }));
+		CHECK(o.IsLiveSession() && signalCount() == 2);
+		o.Stop();
+	}
+	printf("OBS-driven reconnect survives a failed redial: ok\n");
 
 	// A token edited mid-stream replaces the session's tokens, and presenting a
 	// newer one or stopping drops the wait on the relay's answer still in flight.
@@ -1719,26 +1838,32 @@ int main()
 	printf("failures outliving the output: ok\n");
 
 	{
-		reset(BAD_URL);
+		TestRelay relay;
+		reset(relay.Url());
 		g_capture_ok = false;
 		MoQOutput o(nullptr, OUTPUT);
-		CHECK(!o.Start());
+		CHECK(o.Start());
+		CHECK(WaitFor([] { return signalCount() == 1; }));
 		MoQOutputStatsTest::Drain(o);
 		CHECK(!o.IsLiveSession());
-		CHECK(signalCount() == 0);
+		CHECK(signalAt(0).code == OBS_OUTPUT_ERROR);
+		CHECK(signalAt(0).begin_capture_at == 1);
+		CHECK(signalAt(0).last_error == "Failed to begin data capture");
+		CHECK(g_output_refs == 0);
 	}
-	CHECK(signalCount() == 0);
+	CHECK(signalCount() == 1);
 	printf("failed capture rolls back and destroy never signals: ok\n");
 
 	{
 		// A delayed output invokes the callback after it is already active. The
 		// callback must signal an error instead of leaving that output active.
-		reset("https://relay");
+		TestRelay relay;
+		reset(relay.Url());
 		g_capture_ok = false;
 		g_output_active = true;
 		MoQOutput o(nullptr, OUTPUT);
-		CHECK(!o.Start());
-		CHECK(signalCount() == 1);
+		CHECK(o.Start());
+		CHECK(WaitFor([] { return signalCount() == 1; }));
 		CHECK(signalAt(0).code == OBS_OUTPUT_ERROR);
 	}
 	printf("delayed-start rejection stops the active output: ok\n");
