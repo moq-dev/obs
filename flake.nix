@@ -120,6 +120,9 @@
               "-DCMAKE_INSTALL_INCLUDEDIR=include"
               "-DCMAKE_INSTALL_DATADIR=share"
             ];
+            postInstall = ''
+              cmake -DBINDINGS="$out/include/moq/ffi/moq.cpp" -P ${./plugin/cmake/patch-moq-bindings.cmake}
+            '';
             dontStrip = true;
           };
 
@@ -151,7 +154,6 @@
                 obs-headers
                 simde
                 qt6.qtbase
-                ffmpeg-headless
                 cmake
                 pkg-config
                 bindgen
@@ -229,6 +231,7 @@
                 relay
                 cli
                 pkgs.mediamtx
+                pkgs.ffmpeg-headless
               ];
             });
           }

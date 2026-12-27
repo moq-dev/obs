@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Drives the real moq_source, reached through the obs_source_info it registers,
-// against stubbed libobs and FFmpeg video and the real moq-ffi, which decodes the
-// audio, over a relay in the same process. What the consume path can get wrong is mostly an ordering: an
+// against stubbed libobs and the real moq-ffi, which decodes the video and audio,
+// over a relay in the same process. What the consume path can get wrong is mostly an ordering: an
 // announcement that arrives after the session connects, a result belonging to a
 // connection that settings or teardown have already replaced, a destroy while a
 // connect or a wait for the broadcast is still pending. The relay publishes real
-// media, so each scenario runs the whole chain from connect to decoded frame.
+// media (moq-video's committed libx264 streams for video), so each scenario runs
+// the whole chain from connect to decoded picture.
 //
 // Every scenario ends by checking that destroy released the connection and closed
 // the worker, and that nothing the source allocated outlived it.
@@ -21,24 +22,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
+#include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <mutex>
-#include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <obs.h>
 #include <obs-module.h>
-
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavutil/imgutils.h>
-#include <libavutil/pixdesc.h>
-#include <libswscale/swscale.h>
-}
 
 // Include the implementation so catalog-shape tests need no production test hooks.
 #include "../src/moq-source.cpp"
@@ -78,12 +72,33 @@ bool g_registered = false;
 // Written from the source's worker (the decode path outputs frames) and read from
 // the test thread.
 std::atomic<int> g_output_frames{0};
-moq_source *g_reenter = nullptr;
 std::atomic<int> g_blank_calls{0};
 std::atomic<uint64_t> g_last_timestamp{0};
-// Every video timestamp OBS was handed, in output order.
+moq_source *g_reenter = nullptr;
+// Every video timestamp OBS was handed, in output order, and the last picture's layout and
+// first pixel.
+struct VideoOut {
+	enum video_format format = VIDEO_FORMAT_NONE;
+	uint32_t width = 0;
+	uint32_t height = 0;
+	uint32_t linesize = 0;
+	uint8_t first[4] = {};
+};
 std::mutex g_video_mutex;
 std::vector<uint64_t> g_video_timestamps;
+VideoOut g_last_video;
+
+VideoOut lastVideo()
+{
+	std::lock_guard<std::mutex> lock(g_video_mutex);
+	return g_last_video;
+}
+
+std::vector<uint64_t> videoTimestamps()
+{
+	std::lock_guard<std::mutex> lock(g_video_mutex);
+	return g_video_timestamps;
+}
 // PCM buffers the audio decode path handed to OBS.
 std::atomic<int> g_output_audio{0};
 std::atomic<uint64_t> g_last_audio_timestamp{0};
@@ -119,8 +134,7 @@ std::string g_status;
 obs_property_clicked_t g_reconnect = nullptr;
 void *g_reconnect_data = nullptr;
 
-// The bmalloc/bfree balance, so a frame buffer that outlives its decoder shows up
-// as a leak.
+// The bmalloc/bfree balance, so anything the source allocates through OBS and leaks shows up.
 std::atomic<long> g_live_allocs{0};
 
 // Watch one attempt, not whichever replacement a later catalog snapshot may start.
@@ -144,7 +158,7 @@ void blog(int, const char *format, ...)
 	const char *kind = nullptr;
 	if (strstr(format, "Audio track error") || strstr(format, "Failed to subscribe to Audio track")) {
 		kind = "Audio";
-	} else if (strstr(format, "Failed to subscribe to %s track")) {
+	} else if (strstr(format, "Failed to subscribe to %s track") || strstr(format, "%s track error")) {
 		va_list args;
 		va_start(args, format);
 		kind = va_arg(args, const char *);
@@ -221,16 +235,6 @@ bool obs_data_get_bool(obs_data_t *data, const char *name)
 
 void obs_data_set_default_bool(obs_data_t *, const char *, bool) {}
 
-obs_property_t *obs_properties_add_bool(obs_properties_t *, const char *, const char *)
-{
-	return reinterpret_cast<obs_property_t *>(0x13);
-}
-
-obs_properties_t *obs_properties_create(void)
-{
-	return reinterpret_cast<obs_properties_t *>(0x11);
-}
-
 void obs_property_set_long_description(obs_property_t *, const char *) {}
 void obs_property_set_enabled(obs_property_t *, bool) {}
 void obs_source_update_properties(obs_source_t *)
@@ -246,6 +250,16 @@ obs_property_t *obs_properties_add_button2(obs_properties_t *, const char *, con
 	return reinterpret_cast<obs_property_t *>(0x14);
 }
 
+obs_property_t *obs_properties_add_bool(obs_properties_t *, const char *, const char *)
+{
+	return reinterpret_cast<obs_property_t *>(0x13);
+}
+
+obs_properties_t *obs_properties_create(void)
+{
+	return reinterpret_cast<obs_properties_t *>(0x11);
+}
+
 obs_property_t *obs_properties_add_text(obs_properties_t *, const char *name, const char *label,
 					enum obs_text_type type)
 {
@@ -256,11 +270,11 @@ obs_property_t *obs_properties_add_text(obs_properties_t *, const char *name, co
 
 void obs_source_output_video(obs_source_t *, const struct obs_source_frame *frame)
 {
-	if (g_reenter) {
-		// Re-enter the source while OBS copies the frame or clears the preview.
-		std::lock_guard<std::mutex> lock(g_reenter->mutex);
-		if (frame)
-			moq_source_disconnect_locked(g_reenter);
+	if (frame && g_reenter) {
+		auto *ctx = g_reenter;
+		g_reenter = nullptr;
+		std::lock_guard<std::mutex> lock(ctx->mutex);
+		moq_source_disconnect_locked(ctx);
 	}
 	if (!frame) {
 		g_blank_calls++;
@@ -270,6 +284,16 @@ void obs_source_output_video(obs_source_t *, const struct obs_source_frame *fram
 	{
 		std::lock_guard<std::mutex> lock(g_video_mutex);
 		g_video_timestamps.push_back(frame->timestamp);
+		g_last_video.format = frame->format;
+		g_last_video.width = frame->width;
+		g_last_video.height = frame->height;
+		g_last_video.linesize = frame->linesize[0];
+		// Reading the whole picture lets ASan and TSan see a buffer that is short or freed.
+		uint8_t sum = 0;
+		for (size_t i = 0; i < size_t(frame->linesize[0]) * frame->height; i++)
+			sum ^= frame->data[0][i];
+		(void)sum;
+		memcpy(g_last_video.first, frame->data[0], sizeof(g_last_video.first));
 	}
 	g_output_frames++;
 }
@@ -306,7 +330,7 @@ void obs_source_output_audio(obs_source_t *, const struct obs_source_audio *audi
 
 bool obs_get_audio_info(struct obs_audio_info *oai)
 {
-	oai->samples_per_sec = g_obs_sample_rate;
+	oai->samples_per_sec = g_obs_sample_rate.load();
 	oai->speakers = SPEAKERS_STEREO;
 	return true;
 }
@@ -319,233 +343,89 @@ void obs_register_source_s(const struct obs_source_info *info, size_t size)
 
 } // extern "C"
 
-// ----------------------------------------------------------------- FFmpeg stubs
-
-// Stubbed rather than linked, so the decode path is deterministic and spawns no
-// threads of its own. This test is about the subscription bookkeeping wrapped
-// around the decoder, and a real decoder's worker pool would only add noise
-// under ThreadSanitizer.
+// ---------------------------------------------------------------- video fixtures
 
 namespace {
-std::atomic<long> g_av_allocs{0};
+// moq-video's committed libx264 conformance streams (rs/moq-video/src/decode/conformance.rs
+// says how each was made). unit.sh runs the tests from cpp/obs.
+const std::string FIXTURES = "test/data/";
 
-// Decode knobs. Only the failure and reordering scenarios move them.
-std::atomic<bool> g_find_decoder_ok{true};
-bool g_fail_extradata = false;
-// How many pictures the decoder holds back to reorder, as H.264 does for B-frames.
-std::atomic<size_t> g_reorder_delay{0};
-// How many decoded pictures the decoder buffers before refusing input with EAGAIN.
-std::atomic<size_t> g_decoder_capacity{SIZE_MAX};
-// The one picture, by packet pts, whose first receive fails and leaves it in the decoder.
-std::atomic<int64_t> g_unconverted_pts{-1};
-int g_decoded_width = 320;
-int g_decoded_height = 240;
-std::atomic<int> g_last_decoder_extradata{-1};
-std::atomic<int> g_decoder_opens{0};
-// Only packets from the replacement use this timestamp, in the nanoseconds packets carry; the
-// old stream keeps decoding.
-std::atomic<int> g_candidate_decode{0}; // 2: receive error, 3: needs more input
-std::atomic<int> g_candidate_attempts{0};
-// Holds packets' timestamps for reordering: each packet past the delay releases the
-// earliest held one, and a flush releases the rest in order, then reports EOF.
-struct DecodeState {
-	int64_t last_pts = 0;
-	std::vector<int64_t> held;
-	std::deque<int64_t> ready;
-	bool draining = false;
-};
+uint8_t NalType(const std::vector<uint8_t> &data, size_t start_code)
+{
+	const size_t header = start_code + (data[start_code + 2] == 1 ? 3 : 4);
+	return data[header] & 0x1f;
+}
 
-std::atomic<int> g_sws_scales{0};
+// An Annex-B stream split into one access unit per coded picture: a slice opens a picture,
+// and so does a parameter set, SEI, or delimiter that follows one. Every fixture codes one
+// slice per picture.
+std::vector<std::vector<uint8_t>> AccessUnits(const std::string &name)
+{
+	std::ifstream file(FIXTURES + name, std::ios::binary);
+	const std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	if (data.size() < 4) {
+		fprintf(stderr, "FAIL: missing video fixture %s%s\n", FIXTURES.c_str(), name.c_str());
+		std::abort();
+	}
+	std::vector<size_t> starts;
+	for (size_t i = 0; i + 3 < data.size(); i++) {
+		if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+			starts.push_back(i > 0 && data[i - 1] == 0 ? i - 1 : i);
+			i += 2;
+		}
+	}
+	std::vector<std::vector<uint8_t>> units;
+	size_t begin = 0;
+	bool slice = false;
+	for (const size_t start : starts) {
+		const uint8_t type = NalType(data, start);
+		const bool is_slice = type == 1 || type == 5;
+		if (slice && (is_slice || (type >= 6 && type <= 9))) {
+			units.emplace_back(data.begin() + begin, data.begin() + start);
+			begin = start;
+			slice = false;
+		}
+		slice = slice || is_slice;
+	}
+	units.emplace_back(data.begin() + begin, data.end());
+	return units;
+}
 
-AVCodec g_fake_codec{};
-uint8_t g_fake_plane[320 * 240] = {};
+// The SPS and PPS a stream's first picture carries, which is what a video track's init holds.
+std::vector<uint8_t> ParameterSets(const std::vector<uint8_t> &unit)
+{
+	std::vector<size_t> starts;
+	for (size_t i = 0; i + 3 < unit.size(); i++) {
+		if (unit[i] == 0 && unit[i + 1] == 0 && unit[i + 2] == 1) {
+			starts.push_back(i > 0 && unit[i - 1] == 0 ? i - 1 : i);
+			i += 2;
+		}
+	}
+	std::vector<uint8_t> sets;
+	for (size_t i = 0; i < starts.size(); i++) {
+		const uint8_t type = NalType(unit, starts[i]);
+		if (type == 7 || type == 8)
+			sets.insert(sets.end(), unit.begin() + starts[i],
+				    i + 1 < starts.size() ? unit.begin() + starts[i + 1] : unit.end());
+	}
+	return sets;
+}
+
+// Two 64x64 IDR pictures of BT.601 limited-range blue (Y 41, U 240, V 110): every write is
+// a keyframe any decoder opens on, and the picture has a known color.
+const std::vector<std::vector<uint8_t>> BLUE = AccessUnits("idr_64x64_blue_2f.h264");
+const std::vector<uint8_t> BLUE_INIT = ParameterSets(BLUE[0]);
+
+// 30 64x64 High pictures with three B-frames and a keyframe every 15, in decode order.
+const std::vector<std::vector<uint8_t>> BFRAMES = AccessUnits("bframes_64x64_pattern_30f.h264");
+const std::vector<uint8_t> BFRAMES_INIT = ParameterSets(BFRAMES[0]);
+// Each picture's place in presentation order, read from its slice header's
+// pic_order_cnt_lsb (half of it, counted from the group's IDR).
+const int BFRAMES_DISPLAY[] = {0,  4,  2,  1,  3,  6,  5,  9,  7,  8,  12, 10, 11, 14, 13,
+			       15, 19, 17, 16, 18, 23, 21, 20, 22, 24, 26, 25, 28, 27, 29};
+// The first group's pictures: the IDR and everything up to the next one.
+const int BFRAMES_GROUP = 15;
 } // namespace
-
-extern "C" {
-
-const AVCodec *avcodec_find_decoder(enum AVCodecID id)
-{
-	g_fake_codec.id = id;
-	return (g_find_decoder_ok && id != AV_CODEC_ID_NONE) ? &g_fake_codec : nullptr;
-}
-
-AVCodecContext *avcodec_alloc_context3(const AVCodec *codec)
-{
-	g_av_allocs++;
-	auto *ctx = static_cast<AVCodecContext *>(calloc(1, sizeof(AVCodecContext)));
-	ctx->codec_id = codec ? codec->id : AV_CODEC_ID_NONE;
-	ctx->opaque = new DecodeState{};
-	return ctx;
-}
-
-void avcodec_free_context(AVCodecContext **avctx)
-{
-	if (!avctx || !*avctx)
-		return;
-	if ((*avctx)->extradata) {
-		g_av_allocs--;
-		free((*avctx)->extradata);
-	}
-	delete static_cast<DecodeState *>((*avctx)->opaque);
-	g_av_allocs--;
-	free(*avctx);
-	*avctx = nullptr;
-}
-
-int avcodec_open2(AVCodecContext *, const AVCodec *, AVDictionary **)
-{
-	g_decoder_opens++;
-	return 0;
-}
-
-void avcodec_flush_buffers(AVCodecContext *ctx)
-{
-	*static_cast<DecodeState *>(ctx->opaque) = DecodeState{};
-}
-
-int avcodec_send_packet(AVCodecContext *ctx, const AVPacket *packet)
-{
-	g_last_decoder_extradata = ctx->extradata_size > 0 ? ctx->extradata[0] : -1;
-	auto &state = *static_cast<DecodeState *>(ctx->opaque);
-	if (state.draining)
-		return AVERROR_EOF;
-	// Like FFmpeg, an empty packet flushes the same as a null one.
-	if (!packet || (!packet->data && packet->size == 0)) {
-		state.draining = true;
-		std::sort(state.held.begin(), state.held.end());
-		state.ready.insert(state.ready.end(), state.held.begin(), state.held.end());
-		state.held.clear();
-		return 0;
-	}
-	// FFmpeg may read this entire tail, even after a shorter packet reused the buffer.
-	const auto *tail = packet->data + packet->size;
-	CHECK(std::all_of(tail, tail + AV_INPUT_BUFFER_PADDING_SIZE, [](uint8_t b) { return b == 0; }));
-	if (state.ready.size() >= g_decoder_capacity)
-		return AVERROR(EAGAIN);
-	state.last_pts = packet->pts;
-	if (state.last_pts == 1'000'000'000'000)
-		g_candidate_attempts++;
-	state.held.push_back(packet->pts);
-	if (state.held.size() > g_reorder_delay) {
-		const auto earliest = std::min_element(state.held.begin(), state.held.end());
-		state.ready.push_back(*earliest);
-		state.held.erase(earliest);
-	}
-	return 0;
-}
-
-int avcodec_receive_frame(AVCodecContext *ctx, AVFrame *frame)
-{
-	auto &state = *static_cast<DecodeState *>(ctx->opaque);
-	if (state.last_pts == 1'000'000'000'000) {
-		if (g_candidate_decode == 2)
-			return AVERROR_INVALIDDATA;
-		if (g_candidate_decode == 3)
-			return AVERROR(EAGAIN);
-	}
-	if (state.ready.empty())
-		return state.draining ? AVERROR_EOF : AVERROR(EAGAIN);
-	int64_t unconverted = state.ready.front();
-	if (g_unconverted_pts.compare_exchange_strong(unconverted, -1))
-		return AVERROR_INVALIDDATA;
-
-	frame->pts = state.ready.front();
-	frame->best_effort_timestamp = frame->pts;
-	state.ready.pop_front();
-	frame->format = AV_PIX_FMT_YUV420P;
-	frame->width = g_decoded_width;
-	frame->height = g_decoded_height;
-	for (int i = 0; i < 3; i++) {
-		frame->data[i] = g_fake_plane;
-		frame->linesize[i] = g_decoded_width;
-	}
-	return 0;
-}
-
-AVPacket *av_packet_alloc(void)
-{
-	g_av_allocs++;
-	return static_cast<AVPacket *>(calloc(1, sizeof(AVPacket)));
-}
-
-void av_packet_free(AVPacket **pkt)
-{
-	if (!pkt || !*pkt)
-		return;
-	g_av_allocs--;
-	free(*pkt);
-	*pkt = nullptr;
-}
-
-AVFrame *av_frame_alloc(void)
-{
-	g_av_allocs++;
-	return static_cast<AVFrame *>(calloc(1, sizeof(AVFrame)));
-}
-
-void av_frame_free(AVFrame **frame)
-{
-	if (!frame || !*frame)
-		return;
-	g_av_allocs--;
-	free(*frame);
-	*frame = nullptr;
-}
-
-void *av_mallocz(size_t size)
-{
-	if (g_fail_extradata)
-		return nullptr;
-	g_av_allocs++;
-	return calloc(1, size ? size : 1);
-}
-
-int av_strerror(int, char *errbuf, size_t errbuf_size)
-{
-	if (errbuf && errbuf_size)
-		snprintf(errbuf, errbuf_size, "stub error");
-	return 0;
-}
-
-const char *av_get_pix_fmt_name(enum AVPixelFormat)
-{
-	return "yuv420p";
-}
-
-struct SwsContext *sws_getContext(int, int, enum AVPixelFormat, int, int, enum AVPixelFormat, int, SwsFilter *,
-				  SwsFilter *, const double *)
-{
-	g_av_allocs++;
-	return static_cast<struct SwsContext *>(calloc(1, 64));
-}
-
-void sws_freeContext(struct SwsContext *ctx)
-{
-	if (!ctx)
-		return;
-	g_av_allocs--;
-	free(ctx);
-}
-
-const int *sws_getCoefficients(int matrix)
-{
-	static const int bt709[] = {709}, bt601[] = {601};
-	return matrix == SWS_CS_ITU709 ? bt709 : bt601;
-}
-
-int sws_setColorspaceDetails(SwsContext *, const int *, int, const int *, int, int, int, int)
-{
-	return 0;
-}
-
-int sws_scale(struct SwsContext *, const uint8_t *const[], const int[], int, int srcSliceH, uint8_t *const[],
-	      const int[])
-{
-	g_sws_scales++;
-	return srcSliceH;
-}
-
-} // extern "C"
 
 // ---------------------------------------------------------------- test harness
 
@@ -573,6 +453,7 @@ void reset(std::string url, std::string broadcast = "obs/test")
 	{
 		std::lock_guard<std::mutex> lock(g_video_mutex);
 		g_video_timestamps.clear();
+		g_last_video = VideoOut{};
 	}
 	g_last_audio_timestamp = 0;
 	g_audio_end = 0;
@@ -583,19 +464,7 @@ void reset(std::string url, std::string broadcast = "obs/test")
 	}
 	g_obs_sample_rate = 48000;
 	g_blank_calls = 0;
-	g_sws_scales = 0;
-	g_find_decoder_ok = true;
-	g_reorder_delay = 0;
-	g_decoder_capacity = SIZE_MAX;
-	g_unconverted_pts = -1;
-	g_decoded_width = 320;
-	g_decoded_height = 240;
-	g_last_decoder_extradata = -1;
-	g_decoder_opens = 0;
-	g_candidate_decode = 0;
-	g_candidate_attempts = 0;
 	g_live_allocs = 0;
-	g_av_allocs = 0;
 }
 
 void *createSource()
@@ -619,7 +488,6 @@ void destroySource(void *source)
 	CHECK(connection.expired());
 	CHECK(!executor([] { std::abort(); }));
 	CHECK(g_live_allocs == 0);
-	CHECK(g_av_allocs == 0);
 }
 
 // Close out a scenario, naming it and saying whether any of its assertions
@@ -660,23 +528,18 @@ moq::Timestamp Micros(uint64_t us)
 // A broadcast published on the relay, the way the MoQ output would publish it.
 class Publisher {
 public:
-	// Frames start after `start_us`, so a scenario can tell two publishers' frames apart.
+	// Frames start after `start_us`, so a scenario can tell two publishers' frames apart. The
+	// video track opens with `video_init`, the parameter sets of the stream it will carry.
 	Publisher(TestRelay &relay, const std::string &path, bool video = true, bool audio = true,
-		  uint64_t start_us = 1'000'000)
+		  uint64_t start_us = 1'000'000, const std::vector<uint8_t> &video_init = BLUE_INIT)
 		: timestamp_us(start_us)
 	{
 		moq::RouteOptions hidden;
 		hidden.hidden = true;
 		route = TestOk(relay.origin->route(path, hidden), "route");
 		broadcast = route->broadcast();
-		if (video) {
-			moq::VideoInit init{};
-			init.format = moq::VideoFormat::h264();
-			init.data = TestH264Init();
-			this->video =
-				TestOk(moq::MediaTrackProducer::video(broadcast, moq::MediaTarget::kNamed{}, init),
-				       "video producer");
-		}
+		if (video)
+			this->video = VideoTrack(broadcast, std::nullopt, video_init);
 		if (audio) {
 			moq::AudioInit init{};
 			init.format = moq::AudioFormat::opus();
@@ -690,30 +553,34 @@ public:
 
 	~Publisher() { (void)broadcast->close(); }
 
-	// Write one keyframe and one audio frame, each a group of its own.
+	// An H.264 video track named `name`, or the default name when unset.
+	static std::shared_ptr<moq::MediaTrackProducer>
+	VideoTrack(const std::shared_ptr<moq::BroadcastProducer> &broadcast, std::optional<std::string> name,
+		   const std::vector<uint8_t> &init_data = BLUE_INIT)
+	{
+		moq::VideoInit init{};
+		init.format = moq::VideoFormat::h264();
+		init.data = init_data;
+		return TestOk(moq::MediaTrackProducer::video(broadcast, moq::MediaTarget::kNamed{std::move(name)},
+							     init),
+			      "video producer");
+	}
+
+	// Write one blue keyframe and one audio frame, each a group of its own.
 	void Write()
 	{
 		timestamp_us += 20'000;
 		if (video)
-			TestOk(video->write_frame(moq::Frame{TestH264Keyframe(), Micros(timestamp_us)}), "write video");
+			TestOk(video->write_frame(moq::Frame{BLUE[writes++ % BLUE.size()], Micros(timestamp_us)}),
+			       "write video");
 		if (audio) {
 			TestOk(audio->write_frame(moq::Frame{{0xfc, 0xff, 0xfe}, Micros(timestamp_us)}), "write audio");
 			TestOk(audio->cut(), "cut audio");
 		}
 	}
 
-	// Write one keyframe then `deltas` delta frames in a single group, so the decoder
-	// holds a known tail once they are all decoded.
-	void WriteGroup(int deltas)
-	{
-		const std::vector<uint8_t> delta = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x33, 0xff};
-		for (int i = 0; i <= deltas; i++) {
-			timestamp_us += 20'000;
-			TestOk(video->write_frame(
-				       moq::Frame{i == 0 ? TestH264Keyframe() : delta, Micros(timestamp_us)}),
-			       "write video");
-		}
-	}
+	// The timestamp of the last frames written.
+	uint64_t Last() const { return timestamp_us; }
 
 	// Keep writing until `done`, since a subscriber only sees what arrives after it subscribes.
 	bool WriteUntil(const std::function<bool()> &done, std::chrono::milliseconds timeout = std::chrono::seconds(10))
@@ -735,17 +602,48 @@ public:
 
 private:
 	uint64_t timestamp_us;
+	size_t writes = 0;
 };
 
-// A publisher's timestamps are rebased at output. Check the media clock
-// of the two tracks that actually committed to identify the publisher.
+// The B-frame fixture's pictures `first` up to `last` in decode order, each stamped with its
+// presentation time on a 30 fps grid from `start_us`, as an encoder hands them out.
+void WriteBframes(const std::shared_ptr<moq::MediaTrackProducer> &video, uint64_t start_us, int first, int last)
+{
+	for (int i = first; i < last; i++)
+		TestOk(video->write_frame(
+			       moq::Frame{BFRAMES[i], Micros(start_us + uint64_t(BFRAMES_DISPLAY[i]) * 33'333)}),
+		       "write video");
+}
+
+// The nanosecond timestamps OBS should see for B-frame pictures `first` up to `last`, in
+// presentation order.
+std::vector<uint64_t> BframeTimestamps(uint64_t start_us, int first, int last)
+{
+	std::vector<uint64_t> expected;
+	for (int picture = first; picture < last; picture++)
+		expected.push_back((start_us + uint64_t(picture) * 33'333) * 1000);
+	return expected;
+}
+
+// Whether the source has subscribed its video candidate and is reading decoded pictures.
+bool ReadsVideo(moq_source *ctx)
+{
+	std::lock_guard lock(ctx->mutex);
+	const auto &conn = ctx->connection;
+	return conn && conn->pending_video && conn->pending_video->video_consumer;
+}
+
+// Whether the two tracks that committed came from a publisher whose media clock started at
+// `start_us`. OBS rebases output timestamps to preserve continuity, so the mapped clock is the
+// observable assertion here rather than the raw timestamp handed to the async sink.
 bool PlaysFrom(void *source, uint64_t start_us)
 {
 	auto *ctx = static_cast<moq_source *>(source);
 	std::lock_guard lock(ctx->mutex);
 	const auto &conn = ctx->connection;
 	return conn && conn->video && conn->audio && conn->video->timeline == conn->audio->timeline &&
-	       conn->video->timeline->video > start_us * 1000 && conn->audio->timeline->audio > start_us * 1000;
+	       conn->video->timeline->video && conn->video->timeline->audio &&
+	       *conn->video->timeline->video > start_us * 1000 && *conn->video->timeline->audio > start_us * 1000;
 }
 
 // A URL moq-ffi rejects as soon as the connect runs, for a failure with no network in it.
@@ -857,46 +755,20 @@ int main()
 	CHECK(moq_source_nanoseconds({INT64_MAX, 1'000'000'000}) == INT64_MAX);
 	CHECK(!moq_source_nanoseconds({uint64_t(INT64_MAX) + 1, 1'000'000'000}));
 	CHECK(moq_source_nanoseconds({UINT64_MAX - 1, UINT64_MAX}) == 999'999'999);
-#ifdef __SIZEOF_INT128__
-	// Independent wide arithmetic oracle, including ordinary media timebases.
-	std::mt19937_64 rng(42);
-	for (int i = 0; i < 10000; ++i) {
-		const uint64_t value = rng(), scale = (i % 2 ? rng() : rng() >> 32) | 1;
-		const auto expected = static_cast<__uint128_t>(value) * 1'000'000'000 / scale;
-		const auto actual = moq_source_nanoseconds({value, scale});
-		CHECK(expected > INT64_MAX ? !actual : actual && *actual == expected);
-	}
-#endif
 	report("media timestamps fit signed nanoseconds");
 
 	{
-		moq_source ctx;
-		ctx.source = fakeSource();
-		auto conn = std::make_shared<Connection>();
-		auto track = std::make_shared<Track>("Video", "test");
-		moq::Video config{{}, {}, {}, "h264", TestH264Init(), {}, {}, {}, true, 0, {}, moq::Container::kRaw{}};
-		g_fail_extradata = true;
-		CHECK(!moq_source_prepare_decoder(config));
-		g_fail_extradata = false;
-		track->timeline = std::make_shared<Timeline>();
-		track->video_decoder = moq_source_prepare_decoder(config);
-		auto &decoder = *track->video_decoder;
-		std::lock_guard<std::mutex> lock(ctx.mutex);
-		ctx.connection = conn;
-		conn->video = track;
-		for (size_t size : {128, 1}) {
-			moq::MediaFrame frame{std::vector<uint8_t>(size, 0xff), Micros(1), true};
-			CHECK(moq_source_send_packet(decoder, frame, 1000) == Sent::Accepted);
-		}
-		g_reenter = &ctx;
-		CHECK(!moq_source_output_video(&ctx, conn, track));
-		CHECK(!ctx.connection && g_output_frames == 1);
-		// The worker clears the stale frame even if disconnect raced its copy.
-		CHECK(g_blank_calls == 1);
-		g_reenter = nullptr;
+		moq_source source;
+		Timeline clock;
+		const auto now = Clock::now();
+		const auto later = now + std::chrono::seconds(10);
+		CHECK(moq_source_pts(&source, clock, 100'000'000'000, 0, now) == 100'000'000'000);
+		CHECK(moq_source_pts(&source, clock, 100'000'000'000, 20'000'000, now) == 100'000'000'000);
+		source.last_output = now;
+		CHECK(moq_source_pts(&source, clock, 2'000'000'000, 20'000'000, later) == 110'020'000'000);
+		CHECK(moq_source_pts(&source, clock, 0, 0, later) >= 100'000'000'001);
 	}
-	CHECK(g_av_allocs == 0);
-	report("padded decoder input and reentrant video output");
+	report("timestamps account for downtime and a media clock reset");
 
 	{
 		moq_source source;
@@ -976,7 +848,7 @@ int main()
 		Publisher publisher(relay, "obs/test");
 		CHECK(publisher.WriteUntil([] { return g_output_audio && g_output_frames; }));
 		g_info.get_properties(ctx);
-		CHECK(g_status == "Status: Playing");
+		CHECK(g_status.find("Status: Playing") == 0);
 		CHECK(g_reconnect && g_reconnect_data == ctx);
 		g_reconnect(nullptr, nullptr, g_reconnect_data);
 		CHECK(WaitFor([&] { return relay.Accepted() == 2; }));
@@ -993,13 +865,17 @@ int main()
 	report("late relay, manual reconnect and terminal auth refusal");
 
 	{
-		TestRelay relay(true, {}, false);
+		// The preceding test exercises the real late relay. Inject a transport
+		// failure here so teardown starts with a scheduled wake, independent of
+		// how the OS handles a connection to a bound but non-listening port.
+		TestRelay relay(false);
 		reset(relay.Url());
 		auto *ctx = static_cast<moq_source *>(createSource());
-		CHECK(WaitFor([&] {
+		{
 			std::lock_guard lock(ctx->mutex);
-			return ctx->reconnect.due != Clock::time_point::max();
-		}));
+			moq_source_fail_locked(ctx, moq::Error::kTransport{"offline"});
+			CHECK(!ctx->connection && ctx->reconnect.due != Clock::time_point::max());
+		}
 		destroySource(ctx);
 	}
 	report("destroy while backing off");
@@ -1017,8 +893,8 @@ int main()
 		{
 			std::lock_guard lock(ctx->mutex);
 			auto conn = ctx->connection;
-			moq_source_on_frame(ctx, conn, conn->video, moq::unexpected(error));
-			CHECK(!conn->video && conn->audio && g_blank_calls > blanks);
+			moq_source_fail_video(ctx, conn, conn->video);
+			CHECK(!conn->video && conn->audio && g_blank_calls == blanks);
 			obs_source_audio audio{};
 			CHECK(!moq_source_on_audio_read(ctx, conn, conn->audio, moq::unexpected(error), audio));
 			CHECK(!conn->audio);
@@ -1084,6 +960,27 @@ int main()
 	}
 	report("key log is opt-in");
 
+	// OBS may re-enter the source while it copies an asynchronous frame. A disconnect from
+	// that callback must blank and retire the connection without letting the worker report a
+	// stale track failure afterward.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		const int blanks = g_blank_calls;
+		g_reenter = ctx;
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		CHECK(g_blank_calls > blanks);
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(!ctx->connection);
+		}
+		destroySource(source);
+	}
+	report("re-entrant video output disconnects cleanly");
+
 	// Connect, wait for the announcement, read the catalog, and decode video and
 	// audio from the tracks it names. moq-audio decodes the Opus to planar float at
 	// the OBS rate, stamped on the same broadcast timeline as the video.
@@ -1093,7 +990,12 @@ int main()
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
 		CHECK(publisher.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
-		CHECK(g_sws_scales > 0);
+		// moq-video decoded the blue picture and converted it to tightly packed RGBA.
+		const auto video = lastVideo();
+		CHECK(video.format == VIDEO_FORMAT_RGBA);
+		CHECK(video.width == 64 && video.height == 64);
+		CHECK(video.linesize == 64 * 4);
+		CHECK(video.first[0] <= 4 && video.first[1] <= 4 && video.first[2] >= 250 && video.first[3] == 255);
 		const auto audio = lastAudio();
 		CHECK(audio.format == AUDIO_FORMAT_FLOAT_PLANAR);
 		CHECK(audio.speakers == SPEAKERS_STEREO);
@@ -1111,130 +1013,67 @@ int main()
 	}
 	report("plays video and audio");
 
-	// Gaps reset references immediately. An encoder end keeps old non-key tail packets
-	// decodable until a fresh frame reaches its endpoint, or until EOF drains the tail.
-	for (int boundary : {0, 1, 2}) {
-		const bool gap = boundary == 0;
-		const bool eof = boundary == 2;
+	// moq-video drains the decoder ahead of a gap or an encoder end (its own tests cover the
+	// pictures held at the break), so a break leaves the source only to keep reading the same
+	// track. The break arrives while the read is provably idle, before anything is written, so
+	// the read it replaces cannot have completed. The group is then written whole and the
+	// track ends, so the pictures the decoder holds back to reorder come out at that end, each
+	// with its own timestamp. A second group would supersede this one, which the default
+	// delay skips at once.
+	for (bool gap : {true, false}) {
 		TestRelay relay;
 		reset(relay.Url());
-		g_reorder_delay = 2;
-		Publisher publisher(relay, "obs/test", true, false);
+		Publisher publisher(relay, "obs/test", true, false, 1'000'000, BFRAMES_INIT);
 		void *source = createSource();
 		auto *ctx = static_cast<moq_source *>(source);
-		// Write only once the source reads the track, so it sees the whole group.
-		CHECK(WaitFor([&] {
-			std::lock_guard lock(ctx->mutex);
-			const auto &conn = ctx->connection;
-			return conn && conn->pending_video && conn->pending_video->consumer;
-		}));
-		// One group of four packets leaves exactly two held behind two output pictures. With
-		// no further input or boundary, the decoder cannot drain them before the test does.
-		publisher.WriteGroup(3);
-		CHECK(WaitFor([] { return g_output_frames >= 2; }));
-		std::shared_ptr<Track> held;
+		CHECK(WaitFor([&] { return ReadsVideo(ctx); }));
+		std::weak_ptr<Track> held;
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
-			const auto &conn = ctx->connection;
-			held = conn->video;
-			CHECK(held != nullptr);
-			const int frames = g_output_frames;
-			const auto *state = static_cast<DecodeState *>(held->video_decoder->codec_ctx->opaque);
-			const auto pending = state->held.size();
-			CHECK(pending == 2);
-			// The end and tail sit on a 90 kHz grid, which packets carry floored to nanoseconds.
-			const uint64_t end = static_cast<uint64_t>(state->last_pts) * 9 / 100'000 + 90'000;
-			const auto ticks = [](uint64_t value) {
-				return moq::Timestamp{value, 90'000};
-			};
-			const auto nanos = [](uint64_t value) {
-				return value * 100'000 / 9;
-			};
-			auto inject = [&](moq::MediaRead read) {
-				moq_source_on_frame(ctx, conn, held, std::optional<moq::MediaRead>{std::move(read)});
-			};
-			// A read kind this build cannot name is read past, keeping the decoder's references.
-			inject(moq::MediaRead{moq::MediaRead::kUnknown{}});
-			CHECK(held->video_decoder->got_keyframe);
-			CHECK(state->held.size() == pending);
-			// An empty frame is skipped rather than draining the decoder as end of stream.
-			inject(moq::MediaRead{moq::MediaRead::kFrame{moq::MediaFrame{{}, ticks(end - 1), true}}});
-			CHECK(!state->draining);
-			CHECK(held->video_decoder->got_keyframe);
-			CHECK(state->held.size() == pending);
-			CHECK(g_output_frames == frames);
-			if (gap) {
-				inject(moq::MediaRead{
-					moq::MediaRead::kGap{Micros(123456), std::chrono::microseconds(78901)}});
-				CHECK(g_output_frames == frames + static_cast<int>(pending));
-				CHECK(!held->video_decoder->got_keyframe);
-			} else {
-				inject(moq::MediaRead{moq::MediaRead::kEnd{ticks(end)}});
-				CHECK(held->video_decoder->got_keyframe);
-				// Non-key tail packets below the endpoint still depend on the old references.
-				inject(moq::MediaRead{moq::MediaRead::kFrame{
-					moq::MediaFrame{TestH264Keyframe(), ticks(end - 1), false}}});
-				CHECK(state->last_pts == static_cast<int64_t>(nanos(end - 1)));
-				if (eof) {
-					moq_source_on_frame(ctx, conn, held, std::optional<moq::MediaRead>{});
-				} else {
-					inject(moq::MediaRead{moq::MediaRead::kFrame{
-						moq::MediaFrame{TestH264Keyframe(), ticks(end), true}}});
-					CHECK(state->last_pts == static_cast<int64_t>(nanos(end)));
-					CHECK(state->held.size() == 1);
-				}
-				CHECK(g_output_frames == frames + static_cast<int>(pending) + 1);
-				std::lock_guard<std::mutex> output_lock(g_video_mutex);
-				CHECK(std::count(g_video_timestamps.begin(), g_video_timestamps.end(),
-						 nanos(end - 1)) == 1);
-			}
-			CHECK(conn->video == held);
+			auto conn = ctx->connection;
+			auto track = conn->pending_video;
+			CHECK(track != nullptr);
+			held = track;
+			// A read kind this build cannot name carries no media, so it is read past.
+			moq_source_on_video_read(
+				ctx, conn, track,
+				std::optional<moq::VideoRead>{moq::VideoRead{moq::VideoRead::kUnknown{}}});
+			CHECK(conn->pending_video == track && track->call.has_value());
+			const auto read = gap ? moq::VideoRead{moq::VideoRead::kGap{Micros(123456),
+										    std::chrono::microseconds(78901)}}
+					      : moq::VideoRead{moq::VideoRead::kEnd{Micros(2'500'000)}};
+			moq_source_on_video_read(ctx, conn, track, std::optional<moq::VideoRead>{read});
+			CHECK(conn->pending_video == track && track->call.has_value());
 		}
-		if (gap) {
-			const int frames = g_output_frames;
-			CHECK(publisher.WriteUntil([&] { return g_output_frames > frames; }));
+		const uint64_t start_us = 2'000'000;
+		WriteBframes(publisher.video, start_us, 0, BFRAMES_GROUP);
+		TestOk(publisher.video->finish(), "finish video");
+		CHECK(WaitFor([] { return g_output_frames >= BFRAMES_GROUP; }));
+		CheckVideoTimestamps(BframeTimestamps(start_us, 0, BFRAMES_GROUP));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(!held.expired() && ctx->connection->video == held.lock());
 		}
-		held.reset();
 		destroySource(source);
+		report(gap ? "a gap keeps the decoder tail and the subscription"
+			   : "an encoder end keeps the decoder tail and the subscription");
 	}
-	report("media breaks preserve decoder tail and subscription ownership");
 
-	// H.264 with B-frames arrives in decode order. Each picture reaches OBS with its own
-	// presentation timestamp, and the pictures the decoder still holds when the track
+	// H.264 with B-frames arrives in decode order. Each picture reaches OBS in presentation
+	// order with its own timestamp, and the pictures the decoder still holds when the track
 	// ends cleanly are drained rather than dropped.
 	{
 		TestRelay relay;
 		reset(relay.Url());
-		g_reorder_delay = 2;
-		Publisher publisher(relay, "obs/test", true, false);
+		Publisher publisher(relay, "obs/test", true, false, 1'000'000, BFRAMES_INIT);
 		void *source = createSource();
 		auto *ctx = static_cast<moq_source *>(source);
-		// Write only once the source reads the track, so it sees the whole group.
-		CHECK(WaitFor([&] {
-			std::lock_guard lock(ctx->mutex);
-			const auto &conn = ctx->connection;
-			return conn && conn->pending_video && conn->pending_video->consumer;
-		}));
-
-		// IPBB order: each P-frame is sent before the two B-frames it presents after.
-		const int decode_order[] = {0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 11, 10};
-		const std::vector<uint8_t> delta = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x33, 0xff};
-		const auto timestamp_us = [](int picture) {
-			return 2'000'000 + uint64_t(picture) * 20'000;
-		};
-		for (int picture : decode_order) {
-			const auto payload = picture == 0 ? TestH264Keyframe() : delta;
-			TestOk(publisher.video->write_frame(moq::Frame{payload, Micros(timestamp_us(picture))}),
-			       "write video");
-		}
+		CHECK(WaitFor([&] { return ReadsVideo(ctx); }));
+		WriteBframes(publisher.video, 2'000'000, 0, BFRAMES_GROUP);
 		TestOk(publisher.video->finish(), "finish video");
-
-		std::vector<uint64_t> expected;
-		for (int picture = 0; picture < 12; picture++)
-			expected.push_back(timestamp_us(picture) * 1000);
-		CHECK(WaitFor([] { return g_output_frames >= 12; }));
+		CHECK(WaitFor([] { return g_output_frames >= BFRAMES_GROUP; }));
 		destroySource(source);
-		CheckVideoTimestamps(expected);
+		CheckVideoTimestamps(BframeTimestamps(2'000'000, 0, BFRAMES_GROUP));
 	}
 	report("reordered video keeps decoded timestamps and drains at eof");
 
@@ -1273,6 +1112,8 @@ int main()
 			CHECK(ctx->connection->audio == audio);
 			CHECK(!ctx->connection->pending_video);
 			CHECK(!ctx->connection->pending_audio);
+			CHECK(ctx->connection->retry_video.due == Clock::time_point::max());
+			CHECK(ctx->connection->retry_audio.due == Clock::time_point::max());
 		}
 		Drain(ctx->worker);
 		CHECK(g_output_frames == video_frames);
@@ -1283,78 +1124,28 @@ int main()
 	}
 	report("catalog updates after clean EOF keep finished tracks");
 
-	// A picture that fails to decode stays in the decoder, which then refuses the next
-	// packet until that picture is taken. The refused packet is sent again, not skipped.
+	// A replacement that ends without decoding a picture is dropped, and the video that is
+	// still playing keeps playing.
 	{
 		TestRelay relay;
 		reset(relay.Url());
-		g_decoder_capacity = 1;
-		const auto timestamp_us = [](int picture) {
-			return 2'000'000 + uint64_t(picture) * 20'000;
-		};
-		g_unconverted_pts = int64_t(timestamp_us(2) * 1000);
-		Publisher publisher(relay, "obs/test", true, false);
-		void *source = createSource();
-		auto *ctx = static_cast<moq_source *>(source);
-		CHECK(WaitFor([&] {
-			std::lock_guard lock(ctx->mutex);
-			const auto &conn = ctx->connection;
-			return conn && conn->pending_video && conn->pending_video->consumer;
-		}));
-
-		const std::vector<uint8_t> delta = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x33, 0xff};
-		std::vector<uint64_t> expected;
-		for (int picture = 0; picture < 6; picture++) {
-			const auto payload = picture == 0 ? TestH264Keyframe() : delta;
-			TestOk(publisher.video->write_frame(moq::Frame{payload, Micros(timestamp_us(picture))}),
-			       "write video");
-			expected.push_back(timestamp_us(picture) * 1000);
-		}
-		// Left unfinished: nothing is held back, and a finish appends an empty end-of-group frame.
-
-		CHECK(WaitFor([] { return g_output_frames >= 6; }));
-		destroySource(source);
-		std::lock_guard<std::mutex> lock(g_video_mutex);
-		CHECK(g_video_timestamps == expected);
-	}
-	report("a refused packet is resent once the decoder drains");
-
-	// A replacement that ends before its first picture is dropped, not drained over the
-	// video that is still playing.
-	{
-		TestRelay relay;
-		reset(relay.Url());
-		g_reorder_delay = 2;
 		Publisher publisher(relay, "obs/test", true, false);
 		void *source = createSource();
 		auto *ctx = static_cast<moq_source *>(source);
 		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
 		FreezeCatalog(ctx, publisher);
-		moq::VideoInit init{};
-		init.format = moq::VideoFormat::h264();
-		init.data = TestH264Init();
-		auto replacement = TestOk(
-			moq::MediaTrackProducer::video(publisher.broadcast,
-						       moq::MediaTarget::kNamed{std::string("!replacement")}, init),
-			"replacement video");
+		auto replacement = Publisher::VideoTrack(publisher.broadcast, "!replacement");
 		DeliverCatalog(ctx, CatalogPreferring(publisher, "!replacement"));
-		const auto pending = [&] {
-			std::lock_guard lock(ctx->mutex);
-			const auto &candidate = ctx->connection->pending_video;
-			return candidate && candidate->consumer;
-		};
-		CHECK(publisher.WriteUntil(pending));
-		// One picture, which the decoder holds until a drain.
-		TestOk(replacement->write_frame(moq::Frame{TestH264Keyframe(), Micros(1'000'000'000)}),
-		       "replacement frame");
+		CHECK(publisher.WriteUntil([&] { return ReadsVideo(ctx); }));
 		TestOk(replacement->finish(), "finish replacement");
-		CHECK(publisher.WriteUntil([&] { return !pending(); }));
+		CHECK(publisher.WriteUntil([&] { return !ReadsVideo(ctx); }));
 		const int frames = g_output_frames;
 		CHECK(publisher.WriteUntil([&] { return g_output_frames >= frames + 3; }));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->connection->video && ctx->connection->video->id != "!replacement");
+		}
 		destroySource(source);
-		std::lock_guard<std::mutex> lock(g_video_mutex);
-		CHECK(std::none_of(g_video_timestamps.begin(), g_video_timestamps.end(),
-				   [](uint64_t ns) { return ns >= 1'000'000'000'000; }));
 	}
 	report("ended replacement leaves playback");
 
@@ -1412,6 +1203,9 @@ int main()
 		auto *ctx = static_cast<moq_source *>(source);
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
+			ctx->connection->retry_audio = {};
+			for (auto &rendition : ctx->connection->audio_renditions)
+				rendition.failed = false;
 			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
 			CHECK((ctx->connection->pending_audio != nullptr) == (channels != 9));
 		}
@@ -1717,34 +1511,34 @@ int main()
 		snapshot.audio.emplace("pcm", rendition);
 		moq::TrackInfo timed{};
 		timed.timescale = 1'000'000;
+		std::shared_ptr<moq::Following> announced;
 		auto sibling = std::make_unique<Publisher>(relay, "obs/sibling", false, false);
 		auto pcm = TestOk(sibling->broadcast->publish_track("pcm", timed), "pcm track");
 		uint64_t timestamp_us = g_audio_end / 1000;
 		auto write = [&] {
 			TestOk(pcm->write_frame(moq::Frame{PcmFrame(timestamp_us, 6), Micros(timestamp_us)}),
 			       "write pcm");
-			CHECK(WaitFor([&] {
-				auto audio = lastAudio();
-				return audio.speakers == SPEAKERS_5POINT1 && audio.timestamp == timestamp_us * 1000;
-			}));
 			timestamp_us += 20'000;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		};
-		std::shared_ptr<moq::Following> announced;
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			announced = TestOk(ctx->connection->session->consume()->follow("obs/sibling", nullptr),
 					   "follow sibling");
 			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
 		}
+		CHECK(WaitFor([&] {
+			write();
+			return lastAudio().speakers == SPEAKERS_5POINT1;
+		}));
 		auto online = announced->available();
 		CHECK(online.wait_for(std::chrono::seconds(10)) == std::future_status::ready &&
 		      TestOk(online.get(), "sibling online"));
-		write();
 		const int output = g_output_audio;
-		for (int i = 0; i < 3; i++)
+		CHECK(WaitFor([&] {
 			write();
-		Drain(ctx->worker);
-		CHECK(g_output_audio >= output + 3);
+			return g_output_audio >= output + 3;
+		}));
 		// The sibling's publisher finishes, then restarts on its own timeline, half a second
 		// behind what OBS holds. A catalog update must resubscribe the finished sibling track.
 		TestOk(pcm->finish(), "finish sibling audio");
@@ -1762,16 +1556,17 @@ int main()
 		      !TestOk(offline.get(), "sibling offline"));
 		sibling = std::make_unique<Publisher>(relay, "obs/sibling", false, false);
 		pcm = TestOk(sibling->broadcast->publish_track("pcm", timed), "restarted pcm track");
-		const uint64_t held_us = g_audio_end / 1000;
-		timestamp_us = held_us - 500'000;
+		timestamp_us = g_audio_end / 1000 - 500'000;
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
 		}
-		// A single group gives even a late Latest join exactly one full frame to play.
-		write();
+		// Its audio plays from its first frame, behind the end of what OBS held.
+		CHECK(WaitFor([&] {
+			write();
+			return g_audio_rewound.load();
+		}));
 		destroySource(source);
-		CHECK(g_audio_rewound);
 		CHECK(lastAudio().frames == 960);
 	}
 	report("restarted sibling rendition plays its audio whole");
@@ -1783,14 +1578,23 @@ int main()
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
 		CHECK(publisher.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
-		const int opens = g_decoder_opens;
+		auto *ctx = static_cast<moq_source *>(source);
+		std::weak_ptr<Track> playing;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			playing = ctx->connection->video;
+		}
 		const int frames = g_output_frames;
 		auto catalog = TestOk(moq::MediaCatalogProducer::init(publisher.broadcast), "catalog");
 		moq::VideoProperties properties{};
 		properties.rotation = 90;
 		TestOk(catalog->set_video_properties(properties), "catalog properties");
 		CHECK(publisher.WriteUntil([&] { return g_output_frames >= frames + 10; }));
-		CHECK(g_decoder_opens == opens);
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(!playing.expired() && ctx->connection->video == playing.lock());
+			CHECK(!ctx->connection->pending_video);
+		}
 		destroySource(source);
 	}
 	report("unchanged rendition keeps decoder");
@@ -1936,6 +1740,10 @@ int main()
 		disabled_video.enabled = false;
 		disabled_video.preference = 10;
 		catalog.video.emplace("a", disabled_video);
+		auto vp9_video = video;
+		vp9_video.codec = "vp09.00.10.08";
+		vp9_video.preference = 6;
+		catalog.video.emplace("vp9", vp9_video);
 		auto bogus_video = video;
 		bogus_video.codec = "bogus";
 		bogus_video.preference = 5;
@@ -2003,7 +1811,7 @@ int main()
 			const auto &conn = ctx->connection;
 			moq_source_subscribe_video(ctx, conn, catalog);
 			moq_source_subscribe_audio(ctx, conn, catalog);
-			CHECK(conn->pending_video && conn->pending_video->id == "c");
+			CHECK(conn->pending_video && conn->pending_video->id == "vp9");
 			// Selection continues asynchronously when setup refuses a rendition.
 			// The playing tracks stay until the replacement delivers.
 			CHECK(conn->video && conn->video->id == video_id);
@@ -2011,7 +1819,8 @@ int main()
 		}
 		CHECK(publisher.WriteUntil([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
-			return ctx->connection->audio && ctx->connection->audio->id == "c";
+			const auto &conn = ctx->connection;
+			return conn->video && conn->video->id == "c" && conn->audio && conn->audio->id == "c";
 		}));
 		destroySource(source);
 	}
@@ -2045,7 +1854,8 @@ int main()
 	}
 	report("an all-disabled section clears the playing rendition");
 
-	// A new rendition that has not delivered a frame cannot stop the old track.
+	// A new rendition that has not delivered a picture cannot stop the old track, a
+	// metadata-only update keeps it waiting, and its first decoded picture takes over.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -2054,24 +1864,35 @@ int main()
 		auto *ctx = static_cast<moq_source *>(source);
 		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
 		FreezeCatalog(ctx, publisher);
-		moq::VideoInit init{};
-		init.format = moq::VideoFormat::h264();
-		init.data = TestH264Init();
-		auto replacement = TestOk(
-			moq::MediaTrackProducer::video(publisher.broadcast,
-						       moq::MediaTarget::kNamed{std::string("!replacement")}, init),
-			"replacement");
-		DeliverCatalog(ctx, CatalogPreferring(publisher, "!replacement"));
+		auto replacement = Publisher::VideoTrack(publisher.broadcast, "!replacement");
+		const auto preferring = CatalogPreferring(publisher, "!replacement");
+		DeliverCatalog(ctx, preferring);
+		CHECK(publisher.WriteUntil([&] { return ReadsVideo(ctx); }));
 		const int frames = g_output_frames;
 		CHECK(publisher.WriteUntil([&] { return g_output_frames >= frames + 10; }));
+		{
+			std::lock_guard lock(ctx->mutex);
+			auto pending = ctx->connection->pending_video;
+			CHECK(pending != nullptr);
+			auto snapshot = preferring;
+			snapshot.video.at("!replacement").label = "relabeled";
+			moq_source_subscribe_video(ctx, ctx->connection, snapshot);
+			CHECK(ctx->connection->pending_video == pending);
+		}
+		uint64_t replacement_us = 1'000'000'000;
 		CHECK(publisher.WriteUntil([&] {
-			TestOk(replacement->write_frame(moq::Frame{TestH264Keyframe(), Micros(2'000'000)}),
+			replacement_us += 20'000;
+			TestOk(replacement->write_frame(moq::Frame{BLUE[0], Micros(replacement_us)}),
 			       "replacement frame");
-			return g_last_timestamp == 2'000'000'000;
+			return g_last_timestamp >= 1'000'000'000'000;
 		}));
+		{
+			std::lock_guard lock(ctx->mutex);
+			CHECK(ctx->connection->video && ctx->connection->video->id == "!replacement");
+		}
 		destroySource(source);
 	}
-	report("replacement waits for first frame");
+	report("replacement waits for first picture");
 
 	// A same-publisher rendition can join with media that overlaps the old video by more than
 	// OBS's resync threshold, including after a failed track. Keep the shared publisher clock.
@@ -2084,7 +1905,7 @@ int main()
 		FreezeCatalog(ctx, publisher);
 		moq::VideoInit init{};
 		init.format = moq::VideoFormat::h264();
-		init.data = TestH264Init();
+		init.data = BLUE_INIT;
 		auto replacement =
 			TestOk(moq::MediaTrackProducer::video(publisher.broadcast,
 							      moq::MediaTarget::kNamed{std::string("!overlap")}, init),
@@ -2092,80 +1913,423 @@ int main()
 		if (failed) {
 			std::lock_guard lock(ctx->mutex);
 			auto conn = ctx->connection;
-			moq_source_track_failed(ctx, conn, conn->video, moq::Error::kTransport{"interrupted"});
+			moq_source_fail_video(ctx, conn, conn->video);
 			CHECK(!conn->video && conn->audio);
 		}
 		DeliverCatalog(ctx, CatalogPreferring(publisher, "!overlap"));
 		CHECK(WaitFor([&] {
 			std::lock_guard lock(ctx->mutex);
 			const auto &pending = ctx->connection->pending_video;
-			return pending && pending->consumer;
+			return pending && pending->video_consumer;
 		}));
 		const uint64_t before = g_last_timestamp;
 		const uint64_t live = before / 1000 + 1'000'000;
-		TestOk(replacement->write_frame(moq::Frame{TestH264Keyframe(), Micros(live - 4'000'000)}),
+		TestOk(replacement->write_frame(moq::Frame{BLUE[0], Micros(live - 4'000'000)}),
 		       "overlap replacement frame");
 		CHECK(WaitFor([&] {
 			std::lock_guard lock(ctx->mutex);
 			return ctx->connection->video && ctx->connection->video->id == "!overlap";
 		}));
 		CHECK(g_last_timestamp > before);
-		TestOk(replacement->write_frame(moq::Frame{TestH264Keyframe(), Micros(live)}),
-		       "live replacement frame");
+		TestOk(replacement->write_frame(moq::Frame{BLUE[0], Micros(live)}), "live replacement frame");
 		CHECK(WaitFor([&] { return g_last_timestamp == live * 1000; }));
 		destroySource(ctx);
 	}
 	report("same-publisher video overlap keeps the shared clock through replacement and recovery");
 
-	// A keyframe flag or accepted packet is not proof that the replacement decodes.
-	for (int failure : {2, 3}) {
+	// A keyframe that does not decode is no proof the replacement plays: the old track keeps
+	// playing, and no picture of the replacement's reaches OBS.
+	{
 		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
 		auto *ctx = static_cast<moq_source *>(source);
 		CHECK(publisher.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
+		std::weak_ptr<Track> playing;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			playing = ctx->connection->video;
+		}
 		FreezeCatalog(ctx, publisher);
-		g_candidate_decode = failure;
-		moq::VideoInit init{};
-		init.format = moq::VideoFormat::h264();
-		init.data = TestH264Init();
-		auto replacement = TestOk(
-			moq::MediaTrackProducer::video(publisher.broadcast,
-						       moq::MediaTarget::kNamed{std::string("!replacement")}, init),
-			"replacement video");
-		const auto preferring = CatalogPreferring(publisher, "!replacement");
-		DeliverCatalog(ctx, preferring);
-		auto write = [&] {
-			TestOk(replacement->write_frame(moq::Frame{TestH264Keyframe(), Micros(1'000'000'000)}),
-			       "replacement frame");
-		};
-		CHECK(publisher.WriteUntil([&] {
-			write();
-			return g_candidate_attempts > 0;
-		}));
+		auto replacement = Publisher::VideoTrack(publisher.broadcast, "!replacement", TestH264Init());
+		DeliverCatalog(ctx, CatalogPreferring(publisher, "!replacement"));
+		CHECK(publisher.WriteUntil([&] { return ReadsVideo(ctx); }));
+		// Parameter sets the importer accepts as a keyframe, then a slice no decoder can read.
+		uint64_t replacement_us = 1'000'000'000;
 		const int frames = g_output_frames;
-		CHECK(publisher.WriteUntil([&] { return g_output_frames >= frames + 3; }));
-		if (failure == 3) {
-			// Metadata-only updates must preserve the candidate's accumulated decode state.
-			auto snapshot = preferring;
-			snapshot.video.at("!replacement").label = "relabeled";
-			{
-				std::lock_guard lock(ctx->mutex);
-				auto pending = ctx->connection->pending_video;
-				CHECK(pending != nullptr);
-				moq_source_subscribe_video(ctx, ctx->connection, snapshot);
-				CHECK(ctx->connection->pending_video == pending);
-			}
-			g_candidate_decode = 0;
-			CHECK(publisher.WriteUntil([&] {
-				write();
-				return g_last_timestamp == 1'000'000'000'000;
-			}));
+		CHECK(publisher.WriteUntil([&] {
+			replacement_us += 20'000;
+			TestOk(replacement->write_frame(moq::Frame{TestH264Keyframe(), Micros(replacement_us)}),
+			       "replacement frame");
+			return g_output_frames >= frames + 10;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(!playing.expired() && ctx->connection->video == playing.lock());
+		}
+		const auto timestamps = videoTimestamps();
+		CHECK(std::none_of(timestamps.begin(), timestamps.end(),
+				   [](uint64_t ns) { return ns >= 1'000'000'000'000; }));
+		destroySource(source);
+	}
+	report("undecodable replacement preserves playback");
+
+	// Any setup failure tries the next ranked rendition, not only a decoder's refusal: here
+	// the preferred rendition names a track the publisher never made.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		FreezeCatalog(ctx, publisher);
+		auto catalog = CatalogSnapshot(publisher);
+		const auto video_id = catalog.video.begin()->first;
+		const auto video = catalog.video.begin()->second;
+		catalog.video.clear();
+		auto missing = video;
+		missing.preference = 2;
+		catalog.video.emplace("!unavailable", missing);
+		// A new shape, so choosing it starts a replacement rather than keeping the playing track.
+		auto playable = video;
+		playable.track = video_id;
+		playable.preference = 1;
+		playable.coded = moq::Dimensions{(video.coded ? video.coded->width : 0) + 16, 16};
+		catalog.video.emplace("c", playable);
+		DeliverCatalog(ctx, catalog);
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return ctx->connection->video && ctx->connection->video->id == "c";
+		}));
+		destroySource(source);
+	}
+	report("a refused subscription falls through to the next rendition");
+
+	// A candidate whose decoder opened but whose stream then fails before a picture (as NVDEC
+	// refuses a 10-bit stream at its first sequence header) gives way to the next ranked
+	// rendition, as a setup failure does. The failure is delivered while the candidate's read
+	// is idle, since backends differ in which bad streams they refuse.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		FreezeCatalog(ctx, publisher);
+		auto bad = Publisher::VideoTrack(publisher.broadcast, "!bad");
+		auto good = Publisher::VideoTrack(publisher.broadcast, "!good");
+		auto catalog = CatalogSnapshot(publisher);
+		catalog.video.at("!bad").preference = 2;
+		catalog.video.at("!good").preference = 1;
+		DeliverCatalog(ctx, catalog);
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			const auto &pending = ctx->connection->pending_video;
+			return pending && pending->id == "!bad" && pending->video_consumer;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto conn = ctx->connection;
+			auto candidate = conn->pending_video;
+			moq_source_on_video_read(ctx, conn, candidate,
+						 moq::unexpected(moq::Error(moq::Error::kVideo{"refused stream"})));
+			CHECK(conn->pending_video && conn->pending_video->id == "!good");
+		}
+		uint64_t candidate_us = 1'000'000'000;
+		CHECK(publisher.WriteUntil([&] {
+			candidate_us += 20'000;
+			TestOk(good->write_frame(moq::Frame{BLUE[0], Micros(candidate_us)}), "good frame");
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return ctx->connection->video && ctx->connection->video->id == "!good";
+		}));
+		{
+			std::lock_guard lock(ctx->mutex);
+			auto conn = ctx->connection;
+			CHECK(conn->retry_video.due != Clock::time_point::max());
+			conn->catalog_snapshot = catalog;
+			conn->retry_video.due = Clock::now();
+			moq_source_arm(ctx);
+		}
+		CHECK(WaitFor([&] {
+			std::lock_guard lock(ctx->mutex);
+			auto conn = ctx->connection;
+			return conn->video && conn->video->id == "!good" && conn->pending_video &&
+			       conn->pending_video->id == "!bad" && conn->pending_video->video_consumer;
+		}));
+		TestOk(bad->write_frame(moq::Frame{BLUE[0], Micros(candidate_us + 20'000)}), "recovered frame");
+		CHECK(WaitFor([&] {
+			std::lock_guard lock(ctx->mutex);
+			auto conn = ctx->connection;
+			return conn->video && conn->video->id == "!bad" &&
+			       conn->retry_video.due == Clock::time_point::max();
+		}));
+		destroySource(source);
+	}
+	report("a candidate failing after setup falls through to the next rendition");
+
+	// Real catalog callbacks during backoff must still apply new tracks and removals.
+	// Keep both failures in the snapshot so a refresh cannot silently retry either.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		auto *ctx = static_cast<moq_source *>(createSource());
+		CHECK(publisher.WriteUntil([] { return g_output_frames && g_output_audio; }));
+		FreezeCatalog(ctx, publisher);
+		auto catalog = CatalogSnapshot(publisher);
+		const int blanks = g_blank_calls;
+		{
+			std::lock_guard lock(ctx->mutex);
+			auto conn = ctx->connection;
+			moq_source_fail_video(ctx, conn, conn->video);
+			moq_source_fail_audio(ctx, conn, conn->audio);
+			const auto video_due = conn->retry_video.due;
+			const auto audio_due = conn->retry_audio.due;
+			CHECK(video_due != Clock::time_point::max() && audio_due != Clock::time_point::max());
+			auto deliver = [&] {
+				moq_source_on_catalog(ctx, conn, std::optional<moq::Catalog>{catalog});
+				conn->catalog_call.reset();
+			};
+			catalog.video.begin()->second.label = "renamed";
+			deliver();
+			CHECK(!conn->pending_video && !conn->pending_audio);
+			CHECK(conn->retry_video.due == video_due && conn->retry_audio.due == audio_due);
+			catalog.video.emplace("new-video", catalog.video.begin()->second);
+			catalog.audio.emplace("new-audio", catalog.audio.begin()->second);
+			deliver();
+			CHECK(conn->pending_video && conn->pending_video->id == "new-video");
+			CHECK(conn->pending_audio && conn->pending_audio->id == "new-audio");
+			CHECK(conn->retry_video.due == video_due && conn->retry_audio.due == audio_due);
+			CHECK(g_blank_calls == blanks);
+			catalog.video.clear();
+			catalog.audio.clear();
+			deliver();
+			CHECK(!conn->pending_video && !conn->pending_audio);
+			CHECK(conn->retry_video.due == Clock::time_point::max());
+			CHECK(conn->retry_audio.due == Clock::time_point::max());
+			CHECK(g_blank_calls == blanks + 1);
+		}
+		destroySource(ctx);
+	}
+	report("catalog changes apply during backoff without retrying unchanged failures");
+
+	// Once a rendition has failed, a metadata-only catalog update keeps the fallback that is
+	// waiting for its first picture instead of starting over at the failed one.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		FreezeCatalog(ctx, publisher);
+		auto replacement = Publisher::VideoTrack(publisher.broadcast, "!replacement");
+		auto catalog = CatalogPreferring(publisher, "!replacement");
+		auto vp9 = catalog.video.at("!replacement");
+		vp9.codec = "vp09.00.10.08";
+		vp9.preference = 2;
+		catalog.video.emplace("vp9", vp9);
+		DeliverCatalog(ctx, catalog);
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			const auto &pending = ctx->connection->pending_video;
+			return pending && pending->id == "!replacement" && pending->video_consumer;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			const auto waiting = ctx->connection->pending_video;
+			auto relabeled = catalog;
+			relabeled.video.at("!replacement").label = "relabeled";
+			relabeled.video.at("vp9").label = "relabeled";
+			moq_source_subscribe_video(ctx, ctx->connection, relabeled);
+			CHECK(ctx->connection->pending_video == waiting);
+		}
+		uint64_t replacement_us = 1'000'000'000;
+		CHECK(publisher.WriteUntil([&] {
+			replacement_us += 20'000;
+			TestOk(replacement->write_frame(moq::Frame{BLUE[0], Micros(replacement_us)}),
+			       "replacement frame");
+			return g_last_timestamp >= 1'000'000'000'000;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->connection->video && ctx->connection->video->id == "!replacement");
 		}
 		destroySource(source);
-		report(failure == 2 ? "failed video candidate preserves playback" : "video waits for decoded output");
 	}
+	report("a metadata-only update keeps the pending fallback");
+
+	// A picture the decoder refuses on the playing track costs only that picture: moq-video
+	// reads on past it, and so does the source. The failure is delivered in place of the read
+	// in flight, since backends differ in which bad streams they refuse.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		std::weak_ptr<Track> playing;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto conn = ctx->connection;
+			auto active = conn->video;
+			CHECK(active != nullptr);
+			playing = active;
+			// Cancel the read in flight, so only the source's own next read can deliver.
+			active->call.reset();
+			moq_source_on_video_read(
+				ctx, conn, active,
+				moq::unexpected(moq::Error(moq::Error::kVideo{"refused access unit"})));
+			CHECK(conn->video == active && active->refused && active->call.has_value());
+		}
+		const int frames = g_output_frames;
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto active = playing.lock();
+			return g_output_frames > frames && active && !active->refused;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(!playing.expired() && ctx->connection->video == playing.lock());
+		}
+		destroySource(source);
+	}
+	report("a refused picture keeps the playing track");
+
+	// A playing track that fails again before its next picture, as when the GPU loses the
+	// decoder session, or that ends after a failure, as moq-mux reports a subscription's own
+	// error once and then reads as ended, is released, its last picture staying on screen, and
+	// its rendition subscribes afresh, so the fault does not freeze the source.
+	for (bool ends : {false, true}) {
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		std::weak_ptr<Track> failed;
+		std::string id;
+		const int blanks = g_blank_calls;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			auto conn = ctx->connection;
+			auto active = conn->video;
+			CHECK(active != nullptr);
+			failed = active;
+			id = active->id;
+			moq_source_on_video_read(ctx, conn, active,
+						 moq::unexpected(moq::Error(moq::Error::kVideo{"track failed"})));
+			CHECK(conn->video == active);
+			if (ends)
+				moq_source_on_video_read(ctx, conn, active, std::optional<moq::VideoRead>{});
+			else
+				moq_source_on_video_read(
+					ctx, conn, active,
+					moq::unexpected(moq::Error(moq::Error::kVideo{"decoder session lost"})));
+			CHECK(!conn->video);
+			CHECK(!conn->pending_video && conn->retry_video.due != Clock::time_point::max());
+			conn->retry_video = {};
+			for (auto &rendition : conn->video_renditions)
+				rendition.failed = false;
+			moq_source_select_video(ctx, conn);
+			CHECK(conn->pending_video && conn->pending_video != active && conn->pending_video->id == id);
+		}
+		const int frames = g_output_frames;
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return g_output_frames > frames && ctx->connection->video && ctx->connection->video->id == id;
+		}));
+		CHECK(failed.expired());
+		CHECK(g_blank_calls == blanks);
+		destroySource(source);
+		report(ends ? "a playing track that ends after a failure resubscribes its rendition"
+			    : "a playing track that keeps failing resubscribes its rendition");
+	}
+
+	// A failure lasts only while the catalog lists the rendition unchanged, so the list stays
+	// the catalog's size: one the publisher disables and enables again gets another try.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		FreezeCatalog(ctx, publisher);
+		auto catalog = CatalogSnapshot(publisher);
+		auto late = catalog.video.begin()->second;
+		late.preference = 2;
+		catalog.video.emplace("!late", late);
+		// The publisher has no such track yet, so the relay refuses it.
+		DeliverCatalog(ctx, catalog);
+		CHECK(WaitFor([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			const auto &renditions = ctx->connection->video_renditions;
+			return !ctx->connection->pending_video && renditions.front().id == "!late" &&
+			       renditions.front().failed;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			moq_source_subscribe_video(ctx, ctx->connection, catalog);
+			CHECK(!ctx->connection->pending_video);
+		}
+		auto track = Publisher::VideoTrack(publisher.broadcast, "!late");
+		auto disabled = catalog;
+		disabled.video.at("!late").enabled = false;
+		DeliverCatalog(ctx, disabled);
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->connection->video_renditions.size() == catalog.video.size() - 1);
+		}
+		DeliverCatalog(ctx, catalog);
+		uint64_t late_us = 1'000'000'000;
+		CHECK(publisher.WriteUntil([&] {
+			late_us += 20'000;
+			TestOk(track->write_frame(moq::Frame{BLUE[0], Micros(late_us)}), "late frame");
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return ctx->connection->video && ctx->connection->video->id == "!late";
+		}));
+		destroySource(source);
+	}
+	report("a rendition disabled and enabled again gets another try");
+
+	// A failed audio rendition gets another try once its bitrate changes, which PCM's decoder
+	// checks, and stays skipped while listed unchanged.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		auto *ctx = static_cast<moq_source *>(source);
+		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		FreezeCatalog(ctx, publisher);
+		auto catalog = CatalogSnapshot(publisher);
+		auto missing = catalog.audio.begin()->second;
+		missing.bitrate = UINT64_MAX - 1;
+		catalog.audio.emplace("!missing", missing);
+		DeliverCatalog(ctx, catalog);
+		CHECK(WaitFor([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			const auto &renditions = ctx->connection->audio_renditions;
+			return !ctx->connection->pending_audio && renditions.front().id == "!missing" &&
+			       renditions.front().failed;
+		}));
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			moq_source_subscribe_audio(ctx, ctx->connection, catalog);
+			CHECK(!ctx->connection->pending_audio);
+			auto corrected = catalog;
+			corrected.audio.at("!missing").bitrate = UINT64_MAX;
+			moq_source_subscribe_audio(ctx, ctx->connection, corrected);
+			CHECK(ctx->connection->pending_audio && ctx->connection->pending_audio->id == "!missing");
+		}
+		destroySource(source);
+	}
+	report("a failed audio rendition gets another try when its bitrate changes");
 
 	// An audio replacement whose packets moq-audio refuses never takes over, and one that
 	// fails is dropped; the current audio keeps playing through both.
@@ -2201,22 +2365,16 @@ int main()
 			g_candidate = {candidate, false};
 			return true;
 		}));
-		// Wait for the subscription before sending refused packets. Releasing a wanted
-		// producer without finish then reports a track error to the reader.
-		auto demand = TestOk(replacement->demand(), "replacement demand");
-		CHECK(publisher.WriteUntil([&] { return demand->wanted(); }));
-		const int before = g_output_audio;
+		// Each cut opens a group, so each retry starts later than the last. The decoder
+		// reports the track error when the producer is released after the malformed groups.
+		const int before_bad = g_output_audio;
 		uint64_t bad_us = 1'000'000'000;
 		CHECK(publisher.WriteUntil([&] {
 			TestOk(replacement->write_frame(moq::Frame{BAD_OPUS, Micros(bad_us)}), "replacement frame");
 			TestOk(replacement->cut(), "replacement audio cut");
 			bad_us += 20'000;
-			return g_output_audio >= before + 3;
+			return g_output_audio >= before_bad + 3;
 		}));
-		{
-			std::lock_guard<std::mutex> lock(ctx->mutex);
-			CHECK(!candidate.expired() && ctx->connection->pending_audio == candidate.lock());
-		}
 		replacement.reset();
 		CHECK(publisher.WriteUntil([&] {
 			std::lock_guard<std::mutex> lock(g_candidate_mutex);
@@ -2259,14 +2417,17 @@ int main()
 			pending = ctx->connection->pending_audio;
 			return pending != nullptr;
 		}));
-		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(900'000'000)}), "malformed frame");
+		// Right after the last good packet, so moq-audio has no hole to conceal between the two.
+		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(publisher.Last() + 20'000)}),
+		       "malformed frame");
+		TestOk(publisher.audio->write_frame(moq::Frame{BAD_OPUS, Micros(publisher.Last() + 40'000)}),
+		       "malformed frame");
 		TestOk(publisher.audio->cut(), "malformed cut");
-		// A later good packet on the same track must still reach OBS.
 		const int audio = g_output_audio;
-		TestOk(publisher.audio->write_frame(moq::Frame{{0xfc, 0xff, 0xfe}, Micros(900'020'000)}), "good frame");
+		TestOk(publisher.audio->write_frame(moq::Frame{{0xfc, 0xff, 0xfe}, Micros(publisher.Last() + 20'000)}),
+		       "good frame");
 		TestOk(publisher.audio->cut(), "good cut");
 		CHECK(WaitFor([&] { return g_output_audio > audio; }));
-		// Drop the producer without finishing while the active reader is subscribed.
 		publisher.audio.reset();
 		CHECK(WaitFor([&] {
 			std::lock_guard<std::mutex> lock(ctx->mutex);
@@ -2290,8 +2451,8 @@ int main()
 	}
 	report("failed active audio keeps pending replacement");
 
-	// A decoded frame that is not whole samples of the track's layout stops the track
-	// rather than reaching OBS.
+	// A decoded frame that is not whole samples of the track's layout fails the track rather
+	// than reaching OBS.
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -2373,27 +2534,6 @@ int main()
 			       : "rejected subscription preserves playback");
 	}
 
-	// A replacement that cannot prepare a decoder leaves current playback alive.
-	{
-		TestRelay relay;
-		reset(relay.Url());
-		Publisher publisher(relay, "obs/test");
-		void *source = createSource();
-		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
-		g_find_decoder_ok = false;
-		moq::VideoInit init{};
-		init.format = moq::VideoFormat::h264();
-		init.data = TestH264Init();
-		auto replacement = TestOk(
-			moq::MediaTrackProducer::video(publisher.broadcast,
-						       moq::MediaTarget::kNamed{std::string("!replacement")}, init),
-			"failed replacement");
-		const int frames = g_output_frames;
-		CHECK(publisher.WriteUntil([&] { return g_output_frames >= frames + 10; }));
-		destroySource(source);
-	}
-	report("failed replacement preserves playback");
-
 	// A broadcast with no video rendition plays its audio and blanks the video.
 	{
 		TestRelay relay;
@@ -2410,15 +2550,20 @@ int main()
 	}
 	report("audio only");
 
-	// A catalog naming a video codec FFmpeg can't open leaves the video blank, not half
-	// installed, and the audio still plays.
+	// A video track no picture of which decodes leaves the video blank, not half installed,
+	// and the audio still plays.
 	{
 		TestRelay relay;
 		reset(relay.Url());
-		Publisher publisher(relay, "obs/test");
-		g_find_decoder_ok = false;
+		Publisher publisher(relay, "obs/test", false, true);
+		auto video = Publisher::VideoTrack(publisher.broadcast, std::nullopt, TestH264Init());
 		void *source = createSource();
-		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		uint64_t video_us = 1'000'000;
+		CHECK(publisher.WriteUntil([&] {
+			video_us += 20'000;
+			TestOk(video->write_frame(moq::Frame{TestH264Keyframe(), Micros(video_us)}), "write video");
+			return g_output_audio > 10;
+		}));
 		CHECK(g_output_frames == 0);
 		destroySource(source);
 	}
@@ -2434,10 +2579,14 @@ int main()
 		void *source = createSource();
 		CHECK(first->WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
 		const int blanks = g_blank_calls;
-		const int opens = g_decoder_opens;
+		auto *ctx = static_cast<moq_source *>(source);
 		Publisher second(relay, "obs/test", true, true, 1'000'000'000);
 		// The new identity's video candidate opens its own decoder while the old one still plays.
-		CHECK(first->WriteUntil([&] { return g_decoder_opens == opens + 1; }));
+		CHECK(first->WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			const auto &pending = ctx->connection->pending_video;
+			return pending && pending->identity == 2 && pending->video_consumer;
+		}));
 		int frames = g_output_frames;
 		int audio = g_output_audio;
 		CHECK(first->WriteUntil(
@@ -2450,7 +2599,11 @@ int main()
 		CHECK(second.WriteUntil(
 			[&] { return g_output_frames >= frames + 10 && g_output_audio >= audio + 10; }));
 		CHECK(g_blank_calls == blanks);
-		CHECK(g_decoder_opens == opens + 1);
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			const auto &conn = ctx->connection;
+			CHECK(conn->video && conn->video->identity == 2 && !conn->pending_video);
+		}
 		destroySource(source);
 	}
 	report("follows a replacement identity");

@@ -11,11 +11,11 @@ if ! command -v "$cxx" >/dev/null; then
     echo "no C++ compiler at '$cxx'" >&2
     exit 1
 fi
-for pkgs in "Qt6Widgets Qt6Gui Qt6Core" "libavcodec libavutil libswscale libswresample"; do
+for pkgs in "Qt6Widgets Qt6Gui Qt6Core"; do
     # shellcheck disable=SC2086
     if ! pkg-config --exists $pkgs; then
         echo "missing headers for: $pkgs" >&2
-        echo "run inside 'nix develop', which supplies Qt6 and ffmpeg on every platform" >&2
+        echo "run inside 'nix develop', which supplies Qt6 on every platform" >&2
         exit 1
     fi
 done
@@ -28,13 +28,12 @@ includes=()
 while IFS= read -r flag; do includes+=("$flag"); done <<<"$includes_raw"
 
 qt=$(pkg-config --cflags Qt6Widgets Qt6Gui Qt6Core)
-ffmpeg=$(pkg-config --cflags libavcodec libavutil libswscale libswresample)
 
 for source in src/*.cpp test/*.cpp; do
     if ((${#running[@]} >= limit)); then wait_job; fi
     # shellcheck disable=SC2086
     start_job "$source" "$cxx" -std=c++17 -fsyntax-only -Werror -Wno-unused-command-line-argument \
-        "${includes[@]}" $qt $ffmpeg \
+        "${includes[@]}" $qt \
         -DMOQ_FRONTEND_API -DMOQ_FRONTEND_ENABLED -DMOQ_VERSION_STRING='"0.0.0"' "$source"
 done
 while ((${#running[@]})); do wait_job; done

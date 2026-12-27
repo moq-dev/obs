@@ -4,7 +4,7 @@
 
 Fix three concrete lifecycle bugs in `plugin/src/moq-source.cpp`: prevent stale error/retry callbacks from clobbering a newer connection after `moq_source_blank_video()` releases `ctx->mutex`, guard the `"reconnect"` properties button with `MoQGuard` and a strong `OBSSource` reference across the unlocked blanking window, and stop posting `obs_source_update_properties()` before `moq_source_create()` finishes attaching `ctx`.
 
-Non-goals: replacing FFmpeg video decoding with `moq-video` (owned by [Replace OBS source FFmpeg video decoding with moq-video](/quest/m1/obs-moq-video/source.md)).
+Non-goals: replacing FFmpeg video decoding with `moq-video`, which is complete.
 
 ## Plan
 
@@ -25,5 +25,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Replace OBS source FFmpeg video decoding with moq-video](/quest/m1/obs-moq-video/source.md) - replaces FFmpeg video decoding in `plugin/src/moq-source.cpp`
 - [Deduplicate libobs unit-test stubs into one shared header](/quest/m1/simplify/plugin-test-stubs.md) - shares stub infrastructure across `plugin/test/`

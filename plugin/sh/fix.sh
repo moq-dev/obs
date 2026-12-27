@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 if command -v clang-format >/dev/null; then
-    git ls-files 'src/*.cpp' 'src/*.h' 'test/*.cpp' | xargs -r clang-format -i
+    git ls-files 'src/*.cpp' 'src/*.mm' 'src/*.h' 'test/*.cpp' | xargs -r clang-format -i
 fi
 if command -v gersemi >/dev/null; then
     gersemi --in-place CMakeLists.txt cmake

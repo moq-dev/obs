@@ -24,8 +24,8 @@ list for your NixOS system.
 })
 ```
 
-The overlay builds the plugin with your nixpkgs versions of OBS, Qt, FFmpeg,
-and glibc. Outside NixOS, apply the same overlay when importing nixpkgs and
+The overlay builds the plugin with your nixpkgs versions of OBS, Qt, and glibc.
+Outside NixOS, apply the same overlay when importing nixpkgs and
 install `pkgs.wrapOBS { plugins = [ pkgs.obs-moq ]; }`.
 
 To build just the plugin, run `nix build github:moq-dev/obs#obs-moq`.
@@ -126,13 +126,13 @@ Run all commands from the repository root. On Linux, Nix provides everything. ma
 - a [`moq-dev/moq`](https://github.com/moq-dev/moq) checkout at the revision [`flake.nix`](../flake.nix) pins
 
 ```bash
-# Linux: `.#obs` supplies obs-studio, Qt6, FFmpeg, and the pinned moq source
+# Linux: `.#obs` supplies obs-studio, Qt6 and the pinned moq source
 nix develop .#obs
 just plugin setup
 just plugin build
 
 # macOS (run outside `nix develop`; needs full Xcode) / Windows (Visual Studio 2022, Git Bash):
-# `just plugin setup` downloads libobs, Qt6, and FFmpeg via buildspec.json (obs-deps)
+# `just plugin setup` downloads libobs and Qt6 via buildspec.json (obs-deps)
 just plugin setup "" /path/to/moq
 just plugin build
 ```

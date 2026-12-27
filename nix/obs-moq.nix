@@ -6,7 +6,6 @@
   pkg-config,
   obs-studio,
   qt6,
-  ffmpeg-headless,
   moq,
   moq-ffi-prebuilt,
   bindgen,
@@ -26,7 +25,6 @@ stdenv.mkDerivation {
   buildInputs = [
     obs-studio
     qt6.qtbase
-    ffmpeg-headless
   ];
 
   dontWrapQtApps = true;

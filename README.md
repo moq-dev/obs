@@ -152,7 +152,7 @@ Run `moq-relay relay.toml`, then use `http://localhost:4443` in place of `https:
 
 ## Development
 
-Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on `PATH`, then enter the Nix development shell (Rust, Bun, CMake, Qt6, FFmpeg, libobs headers, and prebuilt `moq-ffi`) and run every check:
+Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on `PATH`, then enter the Nix development shell (Rust, Bun, CMake, Qt6, libobs headers, and prebuilt `moq-ffi`) and run every check:
 
 ```sh
 nix develop

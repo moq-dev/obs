@@ -28,5 +28,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Replace OBS source FFmpeg video decoding with moq-video](/quest/m1/obs-moq-video/source.md) - touches `moq-source.cpp` video decode path
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - updates how `moq-cpp` is pinned

@@ -38,10 +38,6 @@ set(
 )
 # gersemi: on
 
-# Find the vendored FFmpeg module and obs-deps helper. The latter is only used
-# on macOS and Windows, where OBS and its dependencies are downloaded together.
-list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/common")
-
 # Keep environment-provided MoQ inputs in the cache while allowing an explicit
 # CMake value to override them. This matters when a build tree is reused for a
 # different checkout or archive.
@@ -408,7 +404,7 @@ else()
 endif()
 
 # Download and install the macOS or Windows OBS dependency bundle before
-# package discovery. Linux builds use the OBS and FFmpeg packages in the shell.
+# package discovery. Linux builds use the OBS packages in the shell.
 if(APPLE OR WIN32)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/buildspec_common.cmake")
   set(dependencies_dir "${CMAKE_CURRENT_SOURCE_DIR}/.deps")
@@ -476,21 +472,20 @@ add_library(obs-moq MODULE)
 find_package(libobs REQUIRED)
 target_link_libraries(obs-moq PRIVATE OBS::libobs)
 
-# FFmpeg is provided by obs-deps on macOS and Windows. Linux uses the system
-# packages from the OBS development shell.
-if(WIN32 OR APPLE)
-  find_package(FFmpeg 5.1 REQUIRED COMPONENTS avcodec avutil swscale swresample)
-  target_link_libraries(obs-moq PRIVATE FFmpeg::avcodec FFmpeg::avutil FFmpeg::swscale FFmpeg::swresample)
-else()
-  include(FindPkgConfig)
-  pkg_check_modules(FFMPEG REQUIRED libavcodec>=59.37 libavutil>=57.28 libswscale>=6.7 libswresample>=4.7)
-  target_include_directories(obs-moq PRIVATE ${FFMPEG_INCLUDE_DIRS})
-  target_link_directories(obs-moq PRIVATE ${FFMPEG_LIBRARY_DIRS})
-  target_link_libraries(obs-moq PRIVATE ${FFMPEG_LIBRARIES})
+if(APPLE)
+  enable_language(OBJCXX)
+  # Xcode otherwise turns the absolute .a path into -lmoq_ffi and picks the
+  # adjacent bindgen dylib, whose install name points into the build machine.
+  set_property(TARGET obs-moq PROPERTY XCODE_LINK_BUILD_PHASE_MODE BUILT_ONLY)
+  target_sources(obs-moq PRIVATE src/moq-video-mac.h src/moq-video-mac.mm)
+  target_compile_definitions(obs-moq PRIVATE MOQ_OBS_GRAPHICS)
+  set_source_files_properties(src/moq-video-mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries(obs-moq PRIVATE "-framework CoreImage" "-framework Metal" "-framework CoreVideo")
 endif()
 
 if(_moq_local_build)
   add_subdirectory("${MOQ_LOCAL}/cpp/moq" moq-cpp)
+  set(_moq_include "${CMAKE_CURRENT_BINARY_DIR}/moq-cpp/include")
 else()
   include(FetchContent)
   if(MOQ_ARCHIVE_FILE)
@@ -506,7 +501,25 @@ else()
   FetchContent_Declare(moq-cpp URL "${_moq_archive}" ${_moq_archive_options})
   FetchContent_MakeAvailable(moq-cpp)
   find_package(moq-cpp REQUIRED PATHS ${moq-cpp_SOURCE_DIR} NO_DEFAULT_PATH)
+  set(_moq_include "${moq-cpp_SOURCE_DIR}/include")
 endif()
+
+# Both packages compile a wrapper that includes <moq/ffi/moq.cpp>. Shadow only
+# that file, keeping the generator's copy_if_different and the archive intact.
+set(_patched "${CMAKE_CURRENT_BINARY_DIR}/patched/moq/ffi/moq.cpp")
+set(_patch "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch-moq-bindings.cmake")
+add_custom_command(
+  OUTPUT "${_patched}"
+  COMMAND ${CMAKE_COMMAND} "-DBINDINGS=${_moq_include}/moq/ffi/moq.cpp" "-DOUTPUT=${_patched}" -P "${_patch}"
+  DEPENDS "${_moq_include}/moq/ffi/moq.cpp" "${_patch}"
+  VERBATIM
+)
+add_custom_target(obs-moq-bindings DEPENDS "${_patched}")
+if(_moq_local_build)
+  add_dependencies(obs-moq-bindings moq_ffi)
+endif()
+add_dependencies(moq-cpp obs-moq-bindings)
+target_include_directories(moq-cpp BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/patched" "${_moq_include}/moq/ffi")
 target_link_libraries(obs-moq PRIVATE moq::cpp)
 
 if(ENABLE_FRONTEND_API)

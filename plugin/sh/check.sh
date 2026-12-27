@@ -107,7 +107,7 @@ if command -v cmake >/dev/null; then
     MOQ_LOCAL="$pinned" MOQ_FFI_DIR="$ffi" check_inputs "$pinned" "$ffi" -DMOQ_LOCAL="$pinned"
 fi
 if command -v clang-format >/dev/null; then
-    git ls-files 'src/*.cpp' 'src/*.h' 'test/*.cpp' | xargs -r clang-format --dry-run --Werror
+    git ls-files 'src/*.cpp' 'src/*.mm' 'src/*.h' 'test/*.cpp' | xargs -r clang-format --dry-run --Werror
 fi
 if command -v gersemi >/dev/null; then
     gersemi --check CMakeLists.txt cmake

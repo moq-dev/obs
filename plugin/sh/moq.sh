@@ -32,7 +32,7 @@ stamp="$cache/stamp"
 fingerprint() {
     local local_repo=$1 ffi_dir=$2
     printf '%s\0%s\0%s\0' "$local_repo" "$ffi_dir" "$bindgen"
-    sha256sum "$bindgen"
+    sha256sum "$bindgen" "$repo_root/plugin/cmake/patch-moq-bindings.cmake"
     (
         cd "$local_repo"
         paths=(cpp/moq)
@@ -73,6 +73,7 @@ resolve_ffi_dir() {
     cmake --build "$build" --config Release
 
     cmake --install "$build" --config Release --prefix "$prefix"
+    cmake -DBINDINGS="$prefix/include/moq/ffi/moq.cpp" -P "$repo_root/plugin/cmake/patch-moq-bindings.cmake"
     printf '%s\n' "$key" >"$stamp"
 ) 9>"$cache/lock" >&2
 echo "$prefix"

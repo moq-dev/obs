@@ -53,7 +53,22 @@ in
   '';
 
   bindgen = pkgs.writeShellScriptBin "uniffi-bindgen-cpp" ''
+    set -euo pipefail
     export CARGO=${cargoMetadata}
-    exec ${uniffi-bindgen-cpp}/bin/uniffi-bindgen-cpp "$@"
+    out_dir=
+    previous=
+    for argument in "$@"; do
+      if [[ $previous == --out-dir ]]; then
+        out_dir=$argument
+        break
+      fi
+      previous=$argument
+    done
+    ${uniffi-bindgen-cpp}/bin/uniffi-bindgen-cpp "$@"
+    if [[ -n $out_dir ]]; then
+      ${pkgs.cmake}/bin/cmake \
+        -DBINDINGS="$out_dir/moq.cpp" \
+        -P ${../plugin/cmake/patch-moq-bindings.cmake}
+    fi
   '';
 }

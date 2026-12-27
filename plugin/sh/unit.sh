@@ -22,17 +22,10 @@ if ! command -v "$cxx" >/dev/null; then
     echo "no C++ compiler at '$cxx'" >&2
     exit 1
 fi
-if ! pkg-config --exists libavcodec libavutil libswscale; then
-    echo "missing ffmpeg headers" >&2
-    echo "run inside 'nix develop', which supplies ffmpeg on every platform" >&2
-    exit 1
-fi
-
 moq_prefix=$("$here/moq.sh")
 includes_raw=$(MOQ_PREFIX="$moq_prefix" "$here/includes.sh")
 includes=()
 while IFS= read -r flag; do includes+=("$flag"); done <<<"$includes_raw"
-ffmpeg=$(pkg-config --cflags libavcodec libavutil libswscale)
 moq_pc="$moq_prefix/lib/pkgconfig/moq-cpp.pc"
 moq_libs=$(pkg-config --libs "$moq_pc")
 
@@ -44,7 +37,11 @@ run_test() {
 }
 
 standalone=(moq-encoder-latency moq-encoder-rate moq-dial moq-token-refusal)
-linked=(moq-audio-encoder moq-output moq-settings moq-source obs-moq)
+linked=(moq-audio-encoder moq-output moq-settings moq-source moq-ffi-bytes obs-moq)
+if [[ $(uname -s) == Darwin ]]; then
+    start_job moq-video-mac run_test moq-video-mac -fobjc-arc src/moq-video-mac.mm \
+        -framework CoreVideo -framework CoreImage -framework CoreFoundation -framework CoreGraphics -framework Metal -framework Foundation
+fi
 
 # Only moq.sh's pinned fast path returns the store prefix. Check compiler
 # identity too: the shell sets CXX to g++ or clang++, aliases of c++.
@@ -67,9 +64,9 @@ while true; do
         if $ready && ((i < ${#linked[@]})); then
             name=${linked[i++]}
             sources=()
-            if [[ $name != moq-source ]]; then sources+=("src/$name.cpp"); fi
+            if [[ $name != moq-source && $name != moq-ffi-bytes ]]; then sources+=("src/$name.cpp"); fi
             # shellcheck disable=SC2086
-            start_job "$name" run_test "$name" $ffmpeg "${sources[@]}" "$obj" $moq_libs
+            start_job "$name" run_test "$name" "${sources[@]}" "$obj" $moq_libs
         elif ((j < ${#standalone[@]})); then
             name=${standalone[j++]}
             start_job "$name" run_test "$name"
