@@ -60,4 +60,5 @@ moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts 
 - Flags: `-c/--config`, `--rtmp-bind`, `--admin-bind`, `--admin-token`, `--log-json`, `--check-config` (validate and exit), `--healthcheck` (probe a running server's `/healthz` and exit). Environment: `MOQ_INGEST_CONFIG`, `MOQ_INGEST_RTMP_BIND`, `MOQ_INGEST_ADMIN_BIND`, `MOQ_INGEST_ADMIN_TOKEN`, `MOQ_INGEST_LOG_JSON`, `RUST_LOG`.
 - Listeners: RTMP(S) on `0.0.0.0:1935`, admin API on `127.0.0.1:8080`.
 - Admin routes: `GET /healthz`, `GET /metrics`, `GET /v1/streams`, `PUT /v1/streams/{id}/targets`, `DELETE /v1/streams/{id}`, and `GET`, `POST`, `DELETE /v1/break-glass`. All but `/healthz` need `Authorization: Bearer <token>` when a token is set.
+- In `[[routes.targets]]`, only `kind = "moq"` accepts `broadcast` and only `kind = "rtmp"` accepts `stream_key`. Omit misplaced fields even when empty. The incoming `[[routes]]` still requires `stream_key`.
 - Target `state`: `standby`, `connecting`, `connected`, `reconnecting`, `disabled`, `failed`.

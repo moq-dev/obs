@@ -160,6 +160,15 @@ Check the config first. This starts no listeners:
 moq-ingest --config config.toml --check-config
 ```
 
+### The configuration is rejected
+
+Use the zero-based indices in `invalid routes[i].targets[j]` to find the affected `[[routes.targets]]` entry. Remove the misplaced field even if its value is empty.
+
+| Error | Fix |
+| --- | --- |
+| `stream_key is only valid for kind = "rtmp"` | Remove `stream_key` from the MoQ target. Keep the incoming key on `[[routes]]`. |
+| `broadcast is only valid for kind = "moq"` | Remove `broadcast` from the RTMP target. |
+
 ### The encoder is rejected
 
 The reason goes to the encoder and to the `moq-ingest` log:

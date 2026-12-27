@@ -326,14 +326,23 @@ pub(crate) fn expand_static_target(tmpl: &StaticTarget, app: &str, stream_key: &
 	let interpolate = |s: &str| s.replace("{app}", app).replace("{stream_key}", stream_key);
 	let url = Url::parse(&interpolate(&tmpl.url))?;
 	let destination = match tmpl.kind.as_str() {
-		"moq" => Destination::Moq {
-			url,
-			broadcast: interpolate(&tmpl.broadcast),
-		},
-		"rtmp" => Destination::Rtmp {
-			url,
-			stream_key: tmpl.stream_key.as_deref().map(interpolate),
-		},
+		"moq" => {
+			anyhow::ensure!(
+				tmpl.stream_key.is_none(),
+				"stream_key is only valid for kind = \"rtmp\""
+			);
+			Destination::Moq {
+				url,
+				broadcast: interpolate(tmpl.broadcast.as_deref().unwrap_or_default()),
+			}
+		}
+		"rtmp" => {
+			anyhow::ensure!(tmpl.broadcast.is_none(), "broadcast is only valid for kind = \"moq\"");
+			Destination::Rtmp {
+				url,
+				stream_key: tmpl.stream_key.as_deref().map(interpolate),
+			}
+		}
 		other => anyhow::bail!("unsupported target kind `{other}` (expected `moq` or `rtmp`)"),
 	};
 	Ok(TargetSpec {

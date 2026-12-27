@@ -195,7 +195,7 @@ pub struct TargetSpec {
 	pub destination: Destination,
 }
 
-fn default_group() -> String {
+pub(crate) fn default_group() -> String {
 	"default".to_string()
 }
 

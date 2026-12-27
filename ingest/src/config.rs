@@ -8,7 +8,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::target::{Destination, TargetRole};
+use crate::target::{Destination, TargetRole, default_group};
 
 /// Root configuration loaded from TOML (with CLI/env overrides).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -99,7 +99,7 @@ pub struct AdminConfig {
 	/// HTTP bind address (bind to loopback or private VPC interface).
 	#[serde(default = "default_admin_bind")]
 	pub bind: SocketAddr,
-	/// Optional Bearer token required on `/v1/*` routes (`/healthz` stays open for load balancers).
+	/// Optional Bearer token for `/metrics` and `/v1/*` (`/healthz` stays open for load balancers).
 	#[serde(default)]
 	pub token: Option<String>,
 }
@@ -263,7 +263,7 @@ pub struct StaticTarget {
 	pub url: String,
 	/// Broadcast path template for `kind = "moq"`.
 	#[serde(default)]
-	pub broadcast: String,
+	pub broadcast: Option<String>,
 	/// Explicit stream key template for `kind = "rtmp"`.
 	#[serde(default)]
 	pub stream_key: Option<String>,
@@ -317,9 +317,6 @@ fn default_target_queue_capacity() -> usize {
 }
 fn default_webhook_timeout_ms() -> u64 {
 	3_000
-}
-fn default_group() -> String {
-	"default".to_string()
 }
 fn default_true() -> bool {
 	true

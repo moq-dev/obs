@@ -43,3 +43,62 @@ fn accepts_broadcast_in_relay_url() {
 		config.validate().unwrap();
 	}
 }
+
+#[test]
+fn rejects_empty_fields_for_the_other_protocol() {
+	for (target, expected) in [
+		(
+			"kind = 'moq'\nurl = 'https://relay'\nstream_key = ''",
+			"stream_key is only valid for kind = \"rtmp\"",
+		),
+		(
+			"kind = 'rtmp'\nurl = 'rtmp://host/app/key'\nbroadcast = ''",
+			"broadcast is only valid for kind = \"moq\"",
+		),
+	] {
+		let config: Config = toml::from_str(&format!(
+			"[[routes]]\nstream_key = '*'\n[[routes.targets]]\nid = 'target'\n{target}"
+		))
+		.unwrap();
+		let error = config.validate().unwrap_err();
+		assert_eq!(
+			format!("{error:#}"),
+			format!("invalid routes[0].targets[0]: {expected}")
+		);
+	}
+}
+
+#[test]
+fn rejects_unknown_target_kind_cleanly() {
+	let config: Config = toml::from_str(
+		"[[routes]]\nstream_key = '*'\n[[routes.targets]]\nid = 'target'\nkind = 'unknown'\nurl = 'https://relay'",
+	)
+	.unwrap();
+	let error = config.validate().unwrap_err();
+	assert_eq!(
+		format!("{error:#}"),
+		"invalid routes[0].targets[0]: unsupported target kind `unknown` (expected `moq` or `rtmp`)"
+	);
+}
+
+#[test]
+fn unknown_target_key_in_later_entry_reports_its_line() {
+	let text = r#"
+		[[routes]]
+		stream_key = '*'
+		[[routes.targets]]
+		id = 'first'
+		kind = 'moq'
+		url = 'https://relay'
+
+		[[routes.targets]]
+		id = 'second'
+		kind = 'rtmp'
+		url = 'rtmp://host/app'
+		streamkey = 'value'
+	"#;
+	let error = toml::from_str::<Config>(text).unwrap_err();
+	let span = error.span().expect("unknown field has a source span");
+	assert_eq!(&text[span], "streamkey", "{error}");
+	assert!(error.message().contains("unknown field `streamkey`"), "{error}");
+}

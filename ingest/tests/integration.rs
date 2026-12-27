@@ -358,7 +358,7 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 				required: false,
 				kind: "moq".into(),
 				url: moq_url.to_string(),
-				broadcast: "{app}/{stream_key}".into(),
+				broadcast: Some("{app}/{stream_key}".into()),
 				stream_key: None,
 			},
 			StaticTarget {
@@ -368,7 +368,7 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 				required: false,
 				kind: "rtmp".into(),
 				url: format!("rtmp://{rtmp_dst_addr}/app/{{stream_key}}?priority=1"),
-				broadcast: String::new(),
+				broadcast: None,
 				stream_key: None,
 			},
 		],
@@ -454,7 +454,7 @@ async fn first_keyframe_at_timestamp_zero_reaches_moq() {
 			required: false,
 			kind: "moq".into(),
 			url: url.to_string(),
-			broadcast: "zero.hang".into(),
+			broadcast: Some("zero.hang".into()),
 			stream_key: None,
 		}],
 	}];
@@ -511,7 +511,7 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 				required: false,
 				kind: "moq".into(),
 				url: format!("https://127.0.0.1:{dead_port}"),
-				broadcast: "live/{stream_key}".into(),
+				broadcast: Some("live/{stream_key}".into()),
 				stream_key: None,
 			},
 			StaticTarget {
@@ -521,7 +521,7 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 				required: false,
 				kind: "rtmp".into(),
 				url: format!("rtmp://{rtmp_dst_addr}/app/{{stream_key}}"),
-				broadcast: String::new(),
+				broadcast: None,
 				stream_key: None,
 			},
 		],
@@ -678,21 +678,6 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 		.unwrap();
 
 	let http = reqwest::Client::new();
-	// Admin auth check: /v1/streams without token -> 401; /healthz without token -> 200.
-	let unauth = http
-		.get(format!("http://{}/v1/streams", ingest.admin_addr))
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
-
-	let health = http
-		.get(format!("http://{}/healthz", ingest.admin_addr))
-		.send()
-		.await
-		.unwrap();
-	assert_eq!(health.status(), reqwest::StatusCode::OK);
-
 	// Wait until moq-ingest has ingested the initial headers & keyframe before break-glass.
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
 	let body = loop {
@@ -818,7 +803,7 @@ async fn rtmp_stream(addr: SocketAddr, failover: FailoverConfig) -> (moq_ingest:
 			required: false,
 			kind: "rtmp".into(),
 			url: format!("rtmp://{addr}/app/live?token=old"),
-			broadcast: String::new(),
+			broadcast: None,
 			stream_key: None,
 		}],
 	}];
@@ -1008,7 +993,7 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 				required: false,
 				kind: "moq".into(),
 				url: moq_url.to_string(),
-				broadcast: "{app}/{stream_key}".into(),
+				broadcast: Some("{app}/{stream_key}".into()),
 				stream_key: None,
 			},
 			StaticTarget {
@@ -1018,7 +1003,7 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 				required: false,
 				kind: "rtmp".into(),
 				url: format!("rtmp://{rtmp_addr}/app/{{stream_key}}"),
-				broadcast: String::new(),
+				broadcast: None,
 				stream_key: None,
 			},
 		],

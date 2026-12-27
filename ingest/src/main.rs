@@ -24,7 +24,7 @@ struct Cli {
 	#[usage(long, env = "MOQ_INGEST_ADMIN_BIND")]
 	admin_bind: Option<SocketAddr>,
 
-	/// Override Bearer token for `/v1/*` admin endpoints.
+	/// Override Bearer token for `/metrics` and `/v1/*` admin endpoints.
 	#[usage(long, env = "MOQ_INGEST_ADMIN_TOKEN")]
 	admin_token: Option<String>,
 
