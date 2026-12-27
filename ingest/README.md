@@ -76,6 +76,32 @@ Then confirm that media arrives, not only that the encoder connected:
 
 If something fails, see [Troubleshooting](../docs/troubleshooting.md#moq-ingest-problems).
 
+### Install a release
+
+Each [`ingest-v*` release](https://github.com/moq-dev/obs/releases?q=ingest-v) publishes a container image and prebuilt binaries, so you do not need a Rust toolchain.
+
+**Docker** (`linux/amd64` and `linux/arm64`). Pin a version such as `:v0.1.0` in production:
+
+```bash
+docker pull ghcr.io/moq-dev/moq-ingest:latest
+docker run --rm \
+  -p 1935:1935 -p 127.0.0.1:8080:8080 \
+  -v "$PWD/ingest/config.toml:/etc/moq-ingest/config.toml:ro" \
+  -e MOQ_INGEST_CONFIG=/etc/moq-ingest/config.toml \
+  -e MOQ_INGEST_ADMIN_BIND=0.0.0.0:8080 \
+  ghcr.io/moq-dev/moq-ingest:latest
+```
+
+The image runs as uid 10001, which must be able to read the mounted config.
+
+**Binary** for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (both need glibc 2.34 or newer), or `aarch64-apple-darwin`:
+
+```bash
+VERSION=0.1.0 TARGET=x86_64-unknown-linux-gnu
+curl -fsSL "https://github.com/moq-dev/obs/releases/download/ingest-v$VERSION/moq-ingest-v$VERSION-$TARGET.tar.gz" | tar -xz moq-ingest
+./moq-ingest --config ingest/config.toml
+```
+
 ### Nix
 
 On Linux or macOS, run `moq-ingest` directly with your [configuration](config.example.toml).
@@ -344,6 +370,7 @@ aws cloudformation deploy \
   --capabilities CAPABILITY_IAM \
   --parameter-overrides \
     InstanceType=c7g.medium \
+    BinaryUrl=https://github.com/moq-dev/obs/releases/download/ingest-v0.1.0/moq-ingest-v0.1.0-aarch64-unknown-linux-gnu.tar.gz \
     AdminToken="$ADMIN_TOKEN" \
     IngestStreamKey="$INGEST_KEY" \
     MoqTargetUrl="https://cdn.moq.pro/my-project?jwt=$PUBLISH_JWT" \
@@ -352,6 +379,8 @@ aws cloudformation deploy \
     RtmpBackupRole=standby \
     EnableGlobalAccelerator=false
 ```
+
+`BinaryUrl` installs a prebuilt [release](#install-a-release) in seconds. The instances are ARM64, so use the `aarch64-unknown-linux-gnu` tarball. Without it, each new instance compiles `SourceRef` from source on first boot.
 
 These parameters build one static route for a single channel: only `IngestStreamKey` is accepted, and it publishes to the public `MoqTargetBroadcast` name. To route many broadcasters, set `RouteWebhookUrl` (or a full config with `ConfigTomlBase64`) instead.
 

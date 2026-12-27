@@ -35,6 +35,14 @@ just fix
 Bump `version` in `js/package.json`, merge it, then push a matching `js-v<version>` tag from `main`.
 `.github/workflows/release-js.yml` publishes it to npm with trusted publishing and provenance; running that workflow by hand only builds and packs (`js/release.sh dry-run`, also part of `just ci`).
 
+## Releasing `moq-ingest`
+
+Bump `version` in `ingest/Cargo.toml` (and `Cargo.lock`), merge it, then push a matching `ingest-v<version>` tag from `main`.
+`.github/workflows/release-ingest.yml` publishes the Linux and macOS tarballs to GitHub Releases, and `ghcr.io/moq-dev/moq-ingest` as `v<version>` and `latest`. It never takes the repository's "Latest" release badge, which belongs to the plugin.
+Running that workflow by hand builds and checks everything but publishes nothing. To build one tarball locally, run `ingest/release.sh package <target>` on a matching host; Linux targets need Docker.
+
+GHCR creates a new package as private. After the first release, set its visibility to public in the package settings, then check that `docker logout ghcr.io && docker pull ghcr.io/moq-dev/moq-ingest:latest` succeeds.
+
 ## Licensing
 
 The repository as a whole (`ingest/`, `js/`, and tooling) is dual-licensed under **MIT** or **Apache-2.0** (`LICENSE-MIT`, `LICENSE-APACHE`).

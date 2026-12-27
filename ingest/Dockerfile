@@ -19,6 +19,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry/cache \
 
 FROM debian:bookworm-slim AS runtime
 
+# Links the GHCR package to this repository.
+LABEL org.opencontainers.image.source=https://github.com/moq-dev/obs
+
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends ca-certificates \
 	&& rm -rf /var/lib/apt/lists/* \

@@ -16,3 +16,5 @@ Low is tests, docs, benchmarks, or quest plans with no shipped behavior impact.
 - `quest.toml` - defines the merge gate checks
 - `ingest/deploy/` - AWS CloudFormation IAM, networking, and secret-delivery templates
 - `js/release.sh` - publishes `@moq/obs` to npm from `.github/workflows/release-js.yml`
+- `.github/workflows/release-ingest.yml` - publishes `moq-ingest` binaries to GitHub Releases and images to GHCR
+- `ingest/release.sh` - builds the `moq-ingest` binaries that `.github/workflows/release-ingest.yml` publishes

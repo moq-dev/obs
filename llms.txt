@@ -58,6 +58,7 @@ moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts 
 
 ## `moq-ingest`
 
+- Install: `docker pull ghcr.io/moq-dev/moq-ingest:latest` (amd64, arm64), or the `moq-ingest-v<version>-<target>.tar.gz` assets on `ingest-v<version>` GitHub releases for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`.
 - Flags: `-c/--config`, `--rtmp-bind`, `--admin-bind`, `--admin-token`, `--log-json`, `--check-config` (validate and exit), `--healthcheck` (probe a running server's `/healthz` and exit). Environment: `MOQ_INGEST_CONFIG`, `MOQ_INGEST_RTMP_BIND`, `MOQ_INGEST_ADMIN_BIND`, `MOQ_INGEST_ADMIN_TOKEN`, `MOQ_INGEST_LOG_JSON`, `RUST_LOG`.
 - Listeners: RTMP(S) on `0.0.0.0:1935`, admin API on `127.0.0.1:8080`.
 - Admin routes: `GET /healthz`, `GET /metrics`, `GET /v1/streams`, `PUT /v1/streams/{id}/targets`, `DELETE /v1/streams/{id}`, and `GET`, `POST`, `DELETE /v1/break-glass`. All but `/healthz` need `Authorization: Bearer <token>` when a token is set.
