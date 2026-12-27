@@ -19,7 +19,7 @@ default:
 # Configure via CMake presets. MOQ_LOCAL defaults to the dev shell's pinned moq source;
 # pass `"" /some/moq` to override it.
 setup preset="" path="":
-    cmake --preset "$(sh/preset.sh '{{ preset }}')" {{ if path == "" { "-UMOQ_LOCAL -UMOQ_FFI_DIR" } else { "-DMOQ_LOCAL=" + quote(path) + " -DMOQ_FFI_DIR=" } }}
+    cmake --fresh --preset "$(sh/preset.sh '{{ preset }}')" {{ if path == "" { "-UMOQ_LOCAL -UMOQ_FFI_DIR" } else { "-DMOQ_LOCAL=" + quote(path) + " -DMOQ_FFI_DIR=" } }}
 
 # Build via CMake presets. Run `just plugin setup` first.
 build preset="":
@@ -33,7 +33,7 @@ compile:
 # Compile and link the plugin the way CI does, against the `.#obs` shell's own
 # libobs/Qt6/ffmpeg, then run the unit tests (Linux-only: nixpkgs has obs-studio).
 ci preset="":
-    cmake --preset "$(sh/preset.sh '{{ preset }}')" -UMOQ_LOCAL -UMOQ_FFI_DIR -DCMAKE_BUILD_TYPE=Release
+    cmake --fresh --preset "$(sh/preset.sh '{{ preset }}')" -UMOQ_LOCAL -UMOQ_FFI_DIR -DCMAKE_BUILD_TYPE=Release
     cmake --build --preset "$(sh/preset.sh '{{ preset }}')"
     sh/unit.sh
 

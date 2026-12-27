@@ -141,7 +141,7 @@ export class FakeObs {
 		this.log.push({ type, data });
 		switch (type) {
 			case "GetVersion":
-				return { obsVersion: this.options.obsVersion ?? "32.2.2", obsWebSocketVersion: "5.7.4", rpcVersion: 1 };
+				return { obsVersion: this.options.obsVersion ?? "33.0.3", obsWebSocketVersion: "5.7.4", rpcVersion: 1 };
 			case "GetInputDefaultSettings":
 				return { defaultInputSettings: this.options.sourceToken === false ? {} : { bearer_token: "" } };
 			case "GetInputKindList":

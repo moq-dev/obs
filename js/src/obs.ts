@@ -8,7 +8,7 @@ import { Session } from "./session.ts";
 export const PORT = 4455;
 
 // The OBS release plugin/buildspec.json builds the plugin against; `just plugin check` keeps them equal.
-const PLUGIN_OBS = "32.2.2";
+const PLUGIN_OBS = "33.0.3";
 
 // The profile `configure` uses unless told otherwise.
 const PROFILE = "MoQ";

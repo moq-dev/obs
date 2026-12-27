@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every `obs-moq` release attaches a Linux x86_64 tarball that loads into a stock distro's OBS matching the `major.minor` floor of `plugin/buildspec.json`'s `obs-studio` pin (`32.2+` today), so Linux users install the plugin the same way macOS and Windows users do instead of building from source.
+Every `obs-moq` release attaches a Linux x86_64 tarball that loads into a stock distro's OBS matching the `major.minor` floor of `plugin/buildspec.json`'s `obs-studio` pin (`33.0+` today), so Linux users install the plugin the same way macOS and Windows users do instead of building from source.
 
 ## Plan
 
@@ -12,7 +12,7 @@ Migrated from `moq-dev/moq` (`quest/m3/obs-moq-video/linux-bundle.md`).
 - Build on `ubuntu-24.04` (glibc 2.39, the floor OBS's own Linux packages target) against the `libobs` and Qt6 headers OBS's plugin template uses. Ship `obs-moq-*-x86_64-unknown-linux-gnu.tar.gz` staged flat at archive root (`obs-moq/bin/64bit/obs-moq.so`, plus `obs-moq/data/` if still present, with no versioned wrapper directory) so extracting directly into `~/.config/obs-studio/plugins/` works on the first try.
 - Verify Flatpak OBS and support it only if the sandbox's runtime ABI matches, documenting `~/.var/app/com.obsproject.Studio/config/obs-studio/plugins/` or stating plainly that Flatpak is unsupported.
 - `plugin/build.sh --target x86_64-unknown-linux-gnu` produces the tarball (ensuring `plugin/build.sh` matches `x86_64-linux-*|x86_64-*-linux-*` explicitly so vendorless `cc -dumpmachine` triples like `x86_64-linux-gnu` work while non-x86_64 Linux targets are not silently aliased to `ubuntu-x86_64`), and the release workflow adds the Linux matrix row.
-- Verify by loading the tarball into the oldest OBS release matching `plugin/buildspec.json`'s `major.minor` (`32.2.0` today) and current stable on Ubuntu 24.04 and Fedora, publishing and subscribing against a relay, and inspecting the `.so` with `ldd` for nothing beyond `libobs`, Qt6, glibc, and OS libraries.
+- Verify by loading the tarball into the oldest OBS release matching `plugin/buildspec.json`'s `major.minor` (`33.0.0` today) and current stable on Ubuntu 24.04 and Fedora, publishing and subscribing against a relay, and inspecting the `.so` with `ldd` for nothing beyond `libobs`, Qt6, glibc, and OS libraries.
 
 ## Closes
 

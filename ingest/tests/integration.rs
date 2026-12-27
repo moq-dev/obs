@@ -1074,8 +1074,11 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 
 #[tokio::test]
 async fn insecure_moq_still_verifies_webhook_and_rtmps_certificates() {
+	// Dial the bound addresses directly. localhost can resolve to ::1 instead.
 	let webhook = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let rtmps = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let webhook_addr = webhook.local_addr().unwrap();
+	let rtmps_addr = rtmps.local_addr().unwrap();
 	let config: Config = toml::from_str(&format!(
 		r#"
 		[rtmp]
@@ -1085,24 +1088,22 @@ async fn insecure_moq_still_verifies_webhook_and_rtmps_certificates() {
 		[moq]
 		tls_disable_verify = true
 		[webhook]
-		route_url = "https://localhost:{}/route"
+		route_url = "https://{webhook_addr}/route"
 		fallback_to_static = true
 		[[routes]]
 		stream_key = "cam"
 		[[routes.targets]]
 		id = "backup"
 		kind = "rtmp"
-		url = "rtmps://localhost:{}/live/key"
-		"#,
-		webhook.local_addr().unwrap().port(),
-		rtmps.local_addr().unwrap().port(),
+		url = "rtmps://{rtmps_addr}/live/key"
+		"#
 	))
 	.unwrap();
 	let ingest = moq_ingest::start(config).await.unwrap();
 
 	// The failed webhook triggers static fallback, so one publish exercises both clients.
 	let mut tls = moq_tokio::tls::Listen::default();
-	tls.generate = vec!["localhost".into()];
+	tls.generate = vec![webhook_addr.ip().to_string()];
 	let server = tls.server_config(vec![]).unwrap();
 	let reject = async |listener: TcpListener| {
 		let (socket, _) = listener.accept().await.unwrap();

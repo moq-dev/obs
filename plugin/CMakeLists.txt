@@ -218,8 +218,8 @@ if(APPLE)
 
   # Keep the OBS minimum SDK check here because macOS dependencies are built
   # for that SDK and cannot be linked by older Xcode installations.
-  set(_obs_macos_minimum_sdk 15.0)
-  set(_obs_macos_minimum_xcode 16.0)
+  set(_obs_macos_minimum_sdk 26.5)
+  set(_obs_macos_minimum_xcode 26.5)
   execute_process(
     COMMAND xcrun --sdk macosx --show-sdk-platform-version
     OUTPUT_VARIABLE _obs_macos_current_sdk
@@ -487,36 +487,6 @@ else()
   target_include_directories(obs-moq PRIVATE ${FFMPEG_INCLUDE_DIRS})
   target_link_directories(obs-moq PRIVATE ${FFMPEG_LIBRARY_DIRS})
   target_link_libraries(obs-moq PRIVATE ${FFMPEG_LIBRARIES})
-endif()
-
-# The obs-deps Qt6 build references the AGL framework transitively via
-# WrapOpenGL, but recent macOS SDKs ship no linkable AGL binary. Generate a stub
-# whose install name points at the real framework so the link succeeds while
-# dyld resolves AGL at load time.
-if(
-  (ENABLE_QT OR ENABLE_FRONTEND_API)
-  AND APPLE
-  AND NOT EXISTS "${CMAKE_OSX_SYSROOT}/System/Library/Frameworks/AGL.framework/Versions/A/AGL"
-)
-  set(_agl_stub_dir "${CMAKE_BINARY_DIR}/agl-stub")
-  set(_agl_stub_lib "${_agl_stub_dir}/AGL.framework/AGL")
-  if(NOT EXISTS "${_agl_stub_lib}")
-    file(MAKE_DIRECTORY "${_agl_stub_dir}/AGL.framework")
-    set(_agl_arch_flags "")
-    foreach(_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
-      list(APPEND _agl_arch_flags "-arch" "${_arch}")
-    endforeach()
-    execute_process(
-      COMMAND
-        xcrun clang -dynamiclib ${_agl_arch_flags} -install_name /System/Library/Frameworks/AGL.framework/Versions/A/AGL
-        -o "${_agl_stub_lib}" -x c /dev/null
-      RESULT_VARIABLE _agl_stub_result
-    )
-    if(NOT _agl_stub_result EQUAL 0)
-      message(WARNING "Failed to build AGL stub (${_agl_stub_result}); Qt link may fail")
-    endif()
-  endif()
-  target_link_options(obs-moq PRIVATE "-F${_agl_stub_dir}")
 endif()
 
 if(_moq_local_build)

@@ -43,7 +43,7 @@ const RTMP: Config["destination"] = { kind: "rtmp", server: "rtmps://live.exampl
 test("authenticates with the password", async () => {
 	obs({ password: "secret" });
 	const client = await connect({ password: "secret" });
-	expect(client.version).toEqual({ obs: "32.2.2", websocket: "5.7.4" });
+	expect(client.version).toEqual({ obs: "33.0.3", websocket: "5.7.4" });
 	expect(client.plugin).toBe(true);
 	expect(client.stream.peek()).toBe("stopped");
 	client.close();

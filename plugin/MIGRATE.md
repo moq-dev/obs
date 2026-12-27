@@ -4,6 +4,12 @@ How to update your OBS setup for each breaking change, newest first.
 
 ## 0.6 -> 0.22
 
+### OBS Studio 33.0 or newer is required ([#120](https://github.com/moq-dev/obs/pull/120))
+
+The plugin is built against OBS Studio 33.0.3. An older OBS skips it at startup, logging `compiled with newer libobs 33.0`, and the MoQ service, dock, and source are missing. Update OBS Studio to 33.0 or newer before updating the plugin.
+
+On Apple silicon, the plugin now requires macOS 13 or newer to match OBS 33 and its Qt libraries.
+
 ### MoQ Sources start disconnected
 
 The default **URL** is now empty. If your source relied on the old default, enter `http://localhost:4443` in its properties. Saved URLs keep working and **Broadcast name** still defaults to `obs/test`. Sources retry connection failures automatically. Check **Status** for errors or click **Reconnect** to try immediately.

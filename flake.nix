@@ -53,15 +53,15 @@
       # Keep rust-toolchain.toml's components only.
       rust.extensions = [ ];
       perSystem =
-        { pkgs, system }:
+        { pkgs, system, ... }:
         let
           obs-headers = pkgs.stdenvNoCC.mkDerivation rec {
             pname = "libobs-headers";
-            version = "32.2.2";
+            version = "33.0.3";
 
             src = pkgs.fetchzip {
               url = "https://github.com/obsproject/obs-studio/archive/refs/tags/${version}.tar.gz";
-              hash = "sha256-miLe4MhiVhLlPvwzDjL31BwdcjVhgWvmcSzH9pgZV6U=";
+              hash = "sha256-9IFEAxx/8PPPN88DEgCbZeCWE715FDmqy3STwPJHPW0=";
             };
 
             dontBuild = true;

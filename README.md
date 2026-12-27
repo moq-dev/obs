@@ -146,7 +146,7 @@ Run `moq-relay relay.toml`, then use `http://localhost:4443` in place of `https:
 
 | Component | Path | Purpose |
 | --- | --- | --- |
-| **OBS Studio plugin** (`obs-moq`) | [`plugin/`](plugin/README.md) | Native MoQ output, MoQ Source, and Qt dock for stock OBS Studio 32+ (H.264, HEVC, AV1, AAC, Opus). Install and usage: [OBS plugin docs](https://doc.moq.dev/bin/obs). |
+| **OBS Studio plugin** (`obs-moq`) | [`plugin/`](plugin/README.md) | Native MoQ output, MoQ Source, and Qt dock for stock OBS Studio 33.0 or newer (H.264, HEVC, AV1, AAC, Opus). Install and usage: [OBS plugin docs](https://doc.moq.dev/bin/obs). |
 | **Browser setup SDK** (`@moq/obs`) | [`js/`](js/README.md) | Configure a broadcaster's local OBS Studio from a web page over `obs-websocket` for MoQ or RTMP(S), read live stats, and add MoQ sources. |
 | **Self-hosted RTMP(S) ingest router** (`moq-ingest`) | [`ingest/`](ingest/README.md) | Edge RTMP(S)-to-MoQ converter and verbatim RTMP(S) splitter with per-stream routing webhooks, active-standby failover, zero-disconnect `/v1/break-glass`, Docker, and AWS CloudFormation templates. |
 

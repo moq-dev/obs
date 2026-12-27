@@ -25,7 +25,7 @@ import * as Obs from "@moq/obs";
 
 // The password from OBS's Tools > WebSocket Server Settings. It stays in memory.
 const obs = await Obs.connect({ password });
-console.log(obs.version.obs, obs.plugin); // "32.2.2", true when the MoQ plugin is loaded
+console.log(obs.version.obs, obs.plugin); // "33.0.3", true when the MoQ plugin is loaded
 
 // A dedicated "MoQ" profile, tuned for low latency, with three simulcast renditions.
 const { ignored } = await obs.configure({

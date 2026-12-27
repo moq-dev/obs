@@ -133,7 +133,7 @@ if [[ -n "$MOQ_RELEASE" ]]; then
     echo "Linking moq-cpp v$MOQ_RELEASE ($TARGET)${MOQ_ARCHIVE_FILE:+ from $MOQ_ARCHIVE_FILE}"
     CONFIGURE_ARGS+=(-DMOQ_LOCAL= "-DMOQ_VERSION=$MOQ_RELEASE" "-DMOQ_TARGET=$TARGET")
 fi
-cmake --preset "$PRESET" ${CONFIGURE_ARGS[@]+"${CONFIGURE_ARGS[@]}"}
+cmake --fresh --preset "$PRESET" ${CONFIGURE_ARGS[@]+"${CONFIGURE_ARGS[@]}"}
 cmake --build --preset "$PRESET" --parallel
 
 NAME="obs-moq-${VERSION}-${TARGET}"
@@ -165,6 +165,7 @@ cp "$SCRIPT_DIR/LICENSE" "$STAGE/"
 # The plugin statically links moq-ffi, whose Opus (kodecs-opus) requires its BSD notice.
 cp "$SCRIPT_DIR/LICENSE-OPUS" "$STAGE/LICENSE-OPUS"
 cp "$SCRIPT_DIR/README.md" "$STAGE/"
+cp "$SCRIPT_DIR/MIGRATE.md" "$STAGE/"
 
 # Archive with CMake's tar so we don't depend on zip/gtar being present
 # (notably on the Windows runner). tar.gz on unix, zip on macOS/Windows.

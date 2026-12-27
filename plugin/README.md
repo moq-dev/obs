@@ -2,7 +2,8 @@
 
 An OBS Studio plugin for publishing to and subscribing from MoQ relays.
 
-It loads into a stock OBS Studio install (no OBS source build required) and links
+It requires OBS Studio 33.0 or newer: an older OBS refuses to load it (see
+[MIGRATE.md](MIGRATE.md)). It loads into a stock install (no OBS source build required) and links
 the `moq-cpp` C++ package from [`moq-dev/moq`](https://github.com/moq-dev/moq)
 (`cpp/moq` over `rs/moq-ffi`). Usage, feature details, and prebuilt install
 links live in the [OBS plugin documentation](https://doc.moq.dev/bin/obs).
@@ -40,7 +41,7 @@ You need OBS Studio at the `major.minor` version the plugin was built against, o
 | System | Architecture |
 | --- | --- |
 | Windows | x64 |
-| macOS | Apple silicon (`arm64`) only, not Intel |
+| macOS 13 or newer | Apple silicon (`arm64`) |
 | Linux | x86_64 and aarch64 |
 
 1. From the repository root, build the archive into `dist/`. macOS and Windows also need the [prerequisites](#building-from-source) below:
@@ -117,7 +118,7 @@ Use an encrypted `server` URL, such as `https://`, whenever you set a token. Che
 
 Run all commands from the repository root. On Linux, Nix provides everything. macOS and Windows need:
 
-- Xcode on macOS, or Visual Studio 2022 and Git Bash on Windows
+- Xcode 26.5 or newer on macOS, or Visual Studio 2022 with Windows SDK 10.0.26100.0 and Git Bash on Windows
 - CMake, [just](https://just.systems), and a Rust toolchain
 - [`uniffi-bindgen-cpp`](https://github.com/moq-dev/moq/tree/main/cpp/moq#readme), the pinned fork that `moq-dev/moq` describes how to install
 - a [`moq-dev/moq`](https://github.com/moq-dev/moq) checkout at the revision [`flake.nix`](../flake.nix) pins
