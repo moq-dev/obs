@@ -3,40 +3,42 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 
-// The relay's refusal of the token presented last, if any. Each presented token
-// gets a ticket, and an answer for an older one is stale: it may already be queued
-// on the worker when the next token is presented.
-class MoQTokenRefusal {
+// An answer may already be queued on the worker when another token replaces it.
+class MoQTokenPresentation {
 public:
-	// Starts waiting on a newly presented token, clearing any earlier refusal, and
-	// returns the ticket its answer carries.
+	enum class State { Idle, Pending, Accepted, Refused };
+	struct Status {
+		State state = State::Idle;
+		std::string reason;
+	};
+
 	uint64_t Present()
 	{
-		reason.clear();
+		status = {State::Pending, {}};
 		return ++generation;
 	}
 
-	// Records the refusal unless a later token replaced `ticket`'s, returning whether it did.
-	bool Refuse(uint64_t ticket, std::string refusal)
+	bool Answer(uint64_t ticket, Status answer)
 	{
-		if (ticket != generation)
+		if (ticket != generation || status.state != State::Pending)
 			return false;
-		reason = std::move(refusal);
+		status = std::move(answer);
 		return true;
 	}
 
-	// Forgets the refusal and turns every outstanding ticket stale.
-	void Clear()
+	// Show acceptance for one dock refresh. Pending and refused stay visible.
+	Status Poll()
 	{
-		reason.clear();
-		++generation;
+		if (status.state == State::Accepted)
+			return std::exchange(status, Status{});
+		return status;
 	}
 
-	// Empty unless the relay refused the token presented last.
-	const std::string &Reason() const { return reason; }
+	void Clear() { status = {}; }
 
 private:
 	uint64_t generation = 0;
-	std::string reason;
+	Status status;
 };

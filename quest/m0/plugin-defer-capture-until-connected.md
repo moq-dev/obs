@@ -4,7 +4,7 @@
 
 Defer `obs_output_begin_data_capture()` in `MoQOutput` until the MoQ session reaches its first live relay connection, matching OBS's built-in RTMP and WHIP outputs so OBS's live state, `MoQDock`, and `@moq/obs`'s `obs.start()` only transition to live once the relay accepts the session and stop/reject cleanly on initial connect failure or force-stop/teardown cancellation.
 
-Non-goals: changing in-session `moq-ffi` reconnect behavior after a stream has gone live, polling `outputBytes > 0` as a workaround in `@moq/obs`, or rewriting `MoQDock` (owned by [Replace MoQDock's parallel streaming engine with OBS's native streaming service](/quest/m1/simplify/thin-moq-dock.md)).
+Non-goals: changing in-session `moq-ffi` reconnect behavior after a stream has gone live, polling `outputBytes > 0` as a workaround in `@moq/obs`, or rewriting `MoQDock` (owned by [Replace MoQDock's parallel streaming engine with OBS's native streaming service](https://github.com/moq-dev/obs/pull/131)).
 
 ## Plan
 
@@ -28,7 +28,7 @@ Steps:
    - Reconnects:
      - In-session `moq-ffi` reconnects stay inside the same `Attempt` (`capture_started == true`), so `obs_output_begin_data_capture()` is never called twice.
      - OBS-driven reconnects (after `Fail()` signals `OBS_OUTPUT_DISCONNECTED`): OBS only clears `output->reconnecting` inside `obs_output_begin_data_capture()`, so an OBS-driven redial that fails before connecting will be retried by OBS's `can_reconnect()` (`libobs/obs-output.c:3008-3017`, which retries every non-`SUCCESS` code). This intentionally matches OBS's built-in RTMP/WHIP outputs; update the stale `"CONNECT_FAILED is terminal"` comment at `plugin/src/moq-output.cpp:447` and verify the behavior in tests.
-   - `MoQDock`: if [Replace MoQDock's parallel streaming engine with OBS's native streaming service](/quest/m1/simplify/thin-moq-dock.md) has already landed, ensure its `STARTING` 1 Hz poll does not reset the dock to idle while `obs_frontend_streaming_active()` is `false` during a pending connect, and keep Stop disabled until `STARTED`.
+   - `MoQDock`: if [Replace MoQDock's parallel streaming engine with OBS's native streaming service](https://github.com/moq-dev/obs/pull/131) has already landed, ensure its `STARTING` 1 Hz poll does not reset the dock to idle while `obs_frontend_streaming_active()` is `false` during a pending connect, and keep Stop disabled until `STARTED`.
 
 3. **Update unit tests and documentation (`plugin/test/moq-output-test.cpp`, `js/README.md`, `docs/troubleshooting.md`, `llms.txt`).**
    - Update existing `plugin/test/moq-output-test.cpp` assertions that expect synchronous `begin_capture_at == 1` on `BAD_URL`, failing first dial, and OBS-driven `BAD_URL` restart (they must now assert `begin_capture_at == 0`), and adapt the `g_capture_ok = false` test to connect to `TestRelay` so async capture failure on `MoQWorker` is tested and asserts `OBS_OUTPUT_ERROR` + rollback.
@@ -47,4 +47,4 @@ Public API: `@moq/obs` callers will now see `obs.start()` reject on unreachable 
 
 ## Related
 
-- [Replace MoQDock's parallel streaming engine with OBS's native streaming service](/quest/m1/simplify/thin-moq-dock.md) - also edits `plugin/src/moq-output.{h,cpp}` and `plugin/src/moq-dock.cpp`
+- [Replace MoQDock's parallel streaming engine with OBS's native streaming service](https://github.com/moq-dev/obs/pull/131) - also edits `plugin/src/moq-output.{h,cpp}` and `plugin/src/moq-dock.cpp`

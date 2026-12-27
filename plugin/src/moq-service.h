@@ -9,6 +9,9 @@ struct MoQService {
 	std::string path;
 	// The dock's publish token, which the output presents through the client's tokens.
 	std::string token;
+	enum class Startup { Idle, Checking, Refused };
+	Startup startup = Startup::Idle;
+	bool invalid_url_credentials = false;
 
 	MoQService(obs_data_t *settings, obs_service_t *service);
 

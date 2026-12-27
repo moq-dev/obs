@@ -1,580 +1,175 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "moq-dock.h"
-#include "moq-advanced-dialog.h"
-#include "moq-output.h"
-#include "moq-error.h"
-#include "moq-dial.h"
-#include "moq-spark-data.h"
-#include "moq-encoder-latency.h"
-#include "moq-encoder-rate.h"
-#include "moq-quality-defaults.h"
-#include "moq-settings.h"
-#include "logger.h"
 
-#include <obs-module.h>
+#include "logger.h"
+#include "moq-dial.h"
+#include "moq-guard.h"
+#include "moq-output.h"
+#include "moq-service.h"
+#include "moq-url.h"
+
 #include <obs-frontend-api.h>
+#include <obs-module.h>
 #include <util/config-file.h>
 
-#include <QComboBox>
-#include <QCoreApplication>
-#include <QFormLayout>
-#include <QVBoxLayout>
-#include <QLineEdit>
-#include <QPushButton>
-#include <QScrollArea>
-#include <QLabel>
-#include <QGroupBox>
-#include <QFont>
-#include <QTimer>
 #include <QDir>
 #include <QFileInfo>
-#include <QMetaObject>
-#include <QPointer>
-#include <QSignalBlocker>
+#include <QFormLayout>
+#include <QFont>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPushButton>
 #include <QStringList>
-#include <QTabWidget>
+#include <QTimer>
 #include <QUrl>
-#include <QUrlQuery>
-#include <QPainter>
-#include <QPainterPath>
-#include <QPen>
-#include <QColor>
-#include <QPaintEvent>
+#include <QVBoxLayout>
 
-#include <algorithm>
 #include <cstring>
-#include <deque>
 #include <string>
-#include <vector>
-
-#ifndef MOQ_VERSION_STRING
-#define MOQ_VERSION_STRING "unknown"
-#endif
-#ifndef PLUGIN_VERSION_STRING
-#define PLUGIN_VERSION_STRING "unknown"
-#endif
+#include <utility>
 
 namespace {
 
-struct EncoderOffer {
-	QString id;
-	QString display;
-	QString codec; // h264, hevc, av1, aac, opus, …
-	bool hardware = false;
-	bool video = true;
+OBSService CurrentService()
+{
+	return OBSService(obs_frontend_get_streaming_service());
+}
+
+bool OutputActive(obs_output_t *output)
+{
+	return output && obs_output_active(output);
+}
+
+bool IsMoQService(obs_service_t *service)
+{
+	const char *type = service ? obs_service_get_type(service) : nullptr;
+	return type && strcmp(type, "moq_service") == 0;
+}
+
+// OBS retains stopped outputs. During Stream Delay the output is already active
+// even though the frontend still reports streaming inactive.
+struct Stream {
+	OBSOutputAutoRelease output{obs_frontend_get_streaming_output()};
+	OBSService service = CurrentService();
+
+	bool Active() const { return OutputActive(output) || obs_frontend_streaming_active(); }
+
+	MoQOutput *MoQ() const
+	{
+		const char *id = output ? obs_output_get_id(output) : nullptr;
+		if (!id || strcmp(id, "moq_output") != 0 || !IsMoQService(service) ||
+		    obs_output_get_service(output) != service.Get())
+			return nullptr;
+		return static_cast<MoQOutput *>(obs_obj_get_data(output));
+	}
 };
 
-const char *SimpleAudioEncoderId(const char *name)
+bool ConcurrentOutputActive()
 {
-	if (name && strcmp(name, "opus") == 0)
-		return "ffmpeg_opus";
-	return "ffmpeg_aac";
+	OBSOutputAutoRelease recording(obs_frontend_get_recording_output());
+	OBSOutputAutoRelease replay(obs_frontend_get_replay_buffer_output());
+	OBSOutputAutoRelease virtualcam(obs_frontend_get_virtualcam_output());
+	return OutputActive(recording) || OutputActive(replay) || OutputActive(virtualcam);
 }
 
-std::string SettingsPath()
+QString SettingsPath()
 {
-	char *p = obs_module_config_path("dock.json");
-	std::string s = p ? p : "";
-	bfree(p);
-	return s;
+	char *path = obs_module_config_path("dock.json");
+	std::string result = path ? path : "";
+	bfree(path);
+	return QString::fromStdString(result);
 }
 
-QString FormatBitrate(double bps)
+// Never show credentials, query parameters, or fragments from a configured service.
+QString RedactRelay(const QString &value)
 {
-	if (bps >= 1'000'000.0)
-		return QString("%1 Mbps").arg(bps / 1'000'000.0, 0, 'f', 1);
-	if (bps >= 1'000.0)
-		return QString("%1 kbps").arg(bps / 1'000.0, 0, 'f', 0);
-	return QString("%1 bps").arg(bps, 0, 'f', 0);
+	QUrl url(value.trimmed());
+	if (!url.isValid() || url.scheme().isEmpty())
+		return QStringLiteral("(invalid relay URL)");
+	url.setUserName({});
+	url.setPassword({});
+	url.setQuery(QString());
+	url.setFragment(QString());
+	return url.toString(QUrl::FullyEncoded);
 }
 
-QString FormatBytes(uint64_t bytes)
+QString RedactBroadcast(const QString &value)
 {
-	if (bytes >= 1'000'000'000ULL)
-		return QString("%1 GB").arg(bytes / 1'000'000'000.0, 0, 'f', 1);
-	if (bytes >= 1'000'000ULL)
-		return QString("%1 MB").arg(bytes / 1'000'000.0, 0, 'f', 1);
-	if (bytes >= 1'000ULL)
-		return QString("%1 KB").arg(bytes / 1'000.0, 0, 'f', 0);
-	return QString("%1 B").arg(bytes);
+	QString result = value;
+	const int query = result.indexOf(QLatin1Char('?'));
+	if (query >= 0)
+		result.truncate(query);
+	const int fragment = result.indexOf(QLatin1Char('#'));
+	if (fragment >= 0)
+		result.truncate(fragment);
+	return result;
 }
 
-static QString ExtractTimeout(const QString &raw)
+QString LastError(MoQOutput *moq, obs_output_t *output)
 {
-	const int at = raw.indexOf(QStringLiteral("after "));
-	if (at < 0)
-		return {};
-	QString rest = raw.mid(at + 6);
-	int end = 0;
-	while (end < rest.size() && (rest[end].isDigit() || rest[end] == QLatin1Char('.')))
-		end++;
-	if (end == 0)
-		return {};
-	QString value = rest.left(end);
-	if (rest.mid(end).startsWith(QLatin1Char('s')))
-		return value + QStringLiteral("s");
-	return value;
-}
-
-// Short status-line copy for the dock. Prefer the innermost cause (unauthorized)
-// over the reconnect wrapper so the publisher knows what to fix.
-QString ExplainFailure(int code, const std::string &reason)
-{
-	const QString timeout = ExtractTimeout(QString::fromStdString(reason).toLower());
-	switch (MoQError::Classify(code, reason)) {
-	case MoQError::Kind::Unauthorized: {
-		QString text = QStringLiteral("Unauthorized · relay rejected this URL or token");
-		if (!timeout.isEmpty())
-			text += QStringLiteral(" · gave up after ") + timeout;
-		return text;
-	}
-	case MoQError::Kind::Forbidden:
-		return QStringLiteral("Forbidden · this broadcast path is not allowed");
-	case MoQError::Kind::Certificate:
-		return QStringLiteral("Could not trust the relay certificate");
-	case MoQError::Kind::Timeout: {
-		QString text = QStringLiteral("Timed out reaching the relay");
-		if (!timeout.isEmpty())
-			text += QStringLiteral(" · gave up after ") + timeout;
-		return text;
-	}
-	case MoQError::Kind::Network:
-		return QStringLiteral("Could not reach the relay · check the URL and network");
-	case MoQError::Kind::Connect:
-		return QStringLiteral("Connect failed · the relay did not accept the session");
-	case MoQError::Kind::Offline:
-		return {};
-	case MoQError::Kind::TooManyRequests:
-		return QStringLiteral(
-			"Relay request limit reached · reduce tracks or ask the operator to raise the limit");
-	case MoQError::Kind::Other:
+	std::string reason;
+	if (moq)
+		moq->CopyLastFailure(&reason);
+	if (!reason.empty())
 		return QString::fromStdString(reason);
-	}
-	return {};
-}
-
-QString NormalizeCodec(const char *codec)
-{
-	if (!codec || !*codec)
-		return {};
-	QString c = QString::fromUtf8(codec).toLower();
-	if (c == "h264" || c == "avc")
-		return "h264";
-	if (c == "h265" || c == "hevc")
-		return "hevc";
-	if (c == "av1")
-		return "av1";
-	if (c == "aac")
-		return "aac";
-	if (c == "opus")
-		return "opus";
-	return c;
-}
-
-bool LooksHardware(const char *id, uint32_t caps)
-{
-	if (caps & OBS_ENCODER_CAP_PASS_TEXTURE)
-		return true;
-	if (!id)
-		return false;
-	QString s = QString::fromUtf8(id).toLower();
-	return s.contains("nvenc") || s.contains("qsv") || s.contains("amf") || s.contains("videotoolbox") ||
-	       s.contains("apple") || s.contains("vaapi") || s.contains("mfx");
-}
-
-std::vector<EncoderOffer> EnumerateEncoders()
-{
-	std::vector<EncoderOffer> out;
-	const char *id = nullptr;
-	for (size_t i = 0; obs_enum_encoder_types(i, &id); i++) {
-		if (!id || !*id)
-			continue;
-		const uint32_t caps = obs_get_encoder_caps(id);
-		if (caps & OBS_ENCODER_CAP_DEPRECATED)
-			continue;
-		if (caps & OBS_ENCODER_CAP_INTERNAL)
-			continue;
-
-		const enum obs_encoder_type type = obs_get_encoder_type(id);
-		const bool video = type == OBS_ENCODER_VIDEO;
-		const bool audio = type == OBS_ENCODER_AUDIO;
-		if (!video && !audio)
-			continue;
-
-		const QString codec = NormalizeCodec(obs_get_encoder_codec(id));
-		if (video && codec != "h264" && codec != "hevc" && codec != "av1")
-			continue;
-		if (audio && codec != "aac" && codec != "opus")
-			continue;
-
-		EncoderOffer offer;
-		offer.id = QString::fromUtf8(id);
-		const char *display = obs_encoder_get_display_name(id);
-		offer.display = display && *display ? QString::fromUtf8(display) : offer.id;
-		offer.codec = codec;
-		offer.hardware = video && LooksHardware(id, caps);
-		offer.video = video;
-		out.push_back(std::move(offer));
-	}
-	return out;
-}
-
-void SelectComboData(QComboBox *combo, const QString &data)
-{
-	const int idx = combo->findData(data);
-	if (idx >= 0)
-		combo->setCurrentIndex(idx);
+	const char *error = output ? obs_output_get_last_error(output) : nullptr;
+	return error && *error ? QString::fromUtf8(error) : QString();
 }
 
 } // namespace
 
-enum class SparkUnit { Bitrate, Millis, Percent, Bytes };
-
-QString FormatSpark(SparkUnit unit, double value)
-{
-	switch (unit) {
-	case SparkUnit::Bitrate:
-		return FormatBitrate(value);
-	case SparkUnit::Millis:
-		return QString("%1 ms").arg(value, 0, 'f', value < 10.0 ? 1 : 0);
-	case SparkUnit::Percent:
-		return QString("%1%").arg(value, 0, 'f', value < 10.0 ? 1 : 0);
-	case SparkUnit::Bytes:
-		return FormatBytes(static_cast<uint64_t>(value < 0 ? 0 : value));
-	}
-	return {};
-}
-
-// One compact sparkline row: title, 60s plot, current value.
-class MoQSpark : public QWidget {
-public:
-	MoQSpark(const QString &title, SparkUnit unit, QColor color, QWidget *parent = nullptr)
-		: QWidget(parent),
-		  title_(title),
-		  unit_(unit),
-		  color_(color)
-	{
-		setMinimumHeight(28);
-		setMaximumHeight(32);
-		setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-		setToolTip(title);
-	}
-
-	void Clear()
-	{
-		data_.samples.clear();
-		update();
-	}
-
-	void Push(bool valid, double value)
-	{
-		data_.push(valid, value);
-		update();
-	}
-
-protected:
-	void paintEvent(QPaintEvent *) override
-	{
-		QPainter p(this);
-		p.setRenderHint(QPainter::Antialiasing);
-		p.fillRect(rect(), QColor("#1c1c1c"));
-		p.setPen(QColor("#3a3a3a"));
-		p.drawRect(rect().adjusted(0, 0, -1, -1));
-
-		const int labelW = 36;
-		const int valueW = 58;
-		const QRect plot = rect().adjusted(labelW + 4, 5, -(valueW + 4), -5);
-
-		p.setPen(QColor("#a8a8a8"));
-		QFont f = font();
-		f.setPointSize(9);
-		p.setFont(f);
-		p.drawText(QRect(6, 0, labelW, height()), Qt::AlignVCenter | Qt::AlignLeft, title_);
-
-		size_t validCount = 0;
-		for (const MoQSparkData::Sample &s : data_.samples) {
-			if (s.valid)
-				validCount++;
-		}
-		if (validCount >= 2 && plot.width() > 8 && plot.height() > 4) {
-			double lo = 0;
-			double hi = 0;
-			bool haveRange = false;
-			for (const MoQSparkData::Sample &s : data_.samples) {
-				if (!s.valid)
-					continue;
-				if (!haveRange) {
-					lo = hi = s.value;
-					haveRange = true;
-				} else {
-					lo = std::min(lo, s.value);
-					hi = std::max(hi, s.value);
-				}
-			}
-			if (unit_ != SparkUnit::Bytes)
-				lo = 0;
-			const double span = std::max(hi - lo, 1e-9);
-			QPainterPath path;
-			bool drawing = false;
-			for (size_t i = 0; i < data_.samples.size(); i++) {
-				if (!data_.samples[i].valid) {
-					drawing = false;
-					continue;
-				}
-				const double x = plot.left() + (plot.width() * static_cast<double>(i) /
-								static_cast<double>(data_.samples.size() - 1));
-				const double y =
-					plot.bottom() - (plot.height() * ((data_.samples[i].value - lo) / span));
-				if (!drawing) {
-					path.moveTo(x, y);
-					drawing = true;
-				} else {
-					path.lineTo(x, y);
-				}
-			}
-			p.setPen(QPen(color_, 1.25));
-			p.drawPath(path);
-		}
-
-		p.setPen(QColor("#e0e0e0"));
-		f.setPointSize(9);
-		p.setFont(f);
-		const auto latest = data_.latest();
-		const QString value = latest ? FormatSpark(unit_, *latest) : QStringLiteral("-");
-		p.drawText(QRect(width() - valueW - 4, 0, valueW, height()), Qt::AlignVCenter | Qt::AlignRight, value);
-	}
-
-private:
-	QString title_;
-	SparkUnit unit_;
-	QColor color_;
-	MoQSparkData data_;
-};
-
-// Each tab scrolls on its own. A QTabWidget's minimum height is its tallest page,
-// and the Encoding page alone (mode, note, latency, and a five-row group box) is
-// taller than a typical dock slot, so OBS refused to shrink the dock below it.
-// Behind a scroll area the tab's minimum is a few rows and the rest scrolls.
-static QScrollArea *Scrollable(QWidget *page)
-{
-	auto *area = new QScrollArea();
-	area->setWidget(page);
-	area->setWidgetResizable(true);
-	area->setFrameShape(QFrame::NoFrame);
-	area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-	// Keep the dock's own background rather than the scroll area's base color.
-	area->viewport()->setAutoFillBackground(false);
-	page->setAutoFillBackground(false);
-	return area;
-}
-
 MoQDock::MoQDock(QWidget *parent) : QWidget(parent)
 {
-	tabs = new QTabWidget(this);
-	auto *streamPage = new QWidget(tabs);
-
-	urlEdit = new QLineEdit(streamPage);
+	urlEdit = new QLineEdit(this);
 	urlEdit->setPlaceholderText("https://cdn.moq.dev/anon/your-stream");
-	const QString urlHelp =
-		"Relay URL including your unique path, for example https://cdn.moq.dev/anon/your-stream. "
-		"Paste a URL with ?jwt= and the token is moved into Publish token.";
-	urlEdit->setToolTip(urlHelp);
+	urlEdit->setToolTip("Relay URL. A ?jwt= query is moved to Publish token.");
 
-	tokenEdit = new QLineEdit(streamPage);
+	tokenEdit = new QLineEdit(this);
 	tokenEdit->setPlaceholderText("(optional) publish JWT");
 	tokenEdit->setEchoMode(QLineEdit::Password);
-	const QString tokenHelp = "Optional relay publish token. Leave empty for public relays such as /anon. "
-				  "Pasting a URL with ?jwt= into Relay URL fills this and strips it from the URL. "
-				  "Editing it while live presents the new token without reconnecting, on a session "
-				  "that carries in-band authorization.";
-	tokenEdit->setToolTip(tokenHelp);
+	tokenEdit->setToolTip("Publish token. It can be renewed while a MoQ stream is live.");
 
-	pathEdit = new QLineEdit(streamPage);
+	pathEdit = new QLineEdit(this);
 	pathEdit->setPlaceholderText("(optional) broadcast name");
-	const QString pathHelp = "Broadcast path on the relay. Viewers subscribe to this name. "
-				 "Leave empty to publish at the relay URL path.";
-	pathEdit->setToolTip(pathHelp);
+	pathEdit->setToolTip("Broadcast name on the relay. Leave empty to use the relay URL path.");
 
 	auto *form = new QFormLayout();
 	form->setRowWrapPolicy(QFormLayout::WrapAllRows);
 	form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-	form->setContentsMargins(0, 0, 0, 0);
-	form->addRow(MoQHintLabel("Relay URL", urlHelp, streamPage), urlEdit);
-	form->addRow(MoQHintLabel("Publish token", tokenHelp, streamPage), tokenEdit);
-	form->addRow(MoQHintLabel("Broadcast name (optional)", pathHelp, streamPage), pathEdit);
+	form->addRow("Relay URL", urlEdit);
+	form->addRow("Publish token", tokenEdit);
+	form->addRow("Broadcast name (optional)", pathEdit);
 
-	button = new QPushButton("Go Live", streamPage);
+	button = new QPushButton("Go Live", this);
 	button->setCursor(Qt::PointingHandCursor);
-	button->setToolTip("Start or stop publishing this broadcast to the relay.");
+	button->setToolTip("Start or stop publishing with OBS's native streaming controls.");
 	connect(button, &QPushButton::clicked, this, &MoQDock::ToggleStream);
 
-	advancedButton = new QPushButton("Advanced…", streamPage);
-	advancedButton->setCursor(Qt::PointingHandCursor);
-	advancedButton->setToolTip("Protocol pin, TLS, reconnect, QUIC and WebSocket settings. "
-				   "Opens them in a window. Changes apply on the next Go Live.");
-	connect(advancedButton, &QPushButton::clicked, this, &MoQDock::OpenAdvanced);
-
-	advanced = OBSDataAutoRelease(obs_data_create());
-	MoQSettings::Defaults(advanced);
-
-	status = new QLabel(streamPage);
+	status = new QLabel(this);
 	status->setWordWrap(true);
 	status->setTextFormat(Qt::PlainText);
-	status->setToolTip("Live session state: connecting, connected, reconnecting, or the last failure.");
 	QFont statusFont = status->font();
 	statusFont.setBold(true);
 	status->setFont(statusFont);
 
-	auto *statsPage = new QWidget(tabs);
-	statsBox = new QLabel(statsPage);
+	statsBox = new QLabel(this);
 	statsBox->setWordWrap(true);
 	statsBox->setTextFormat(Qt::PlainText);
 	statsBox->setTextInteractionFlags(Qt::TextSelectableByMouse);
-	statsBox->setMinimumHeight(40);
 	statsBox->setAlignment(Qt::AlignTop | Qt::AlignLeft);
-	statsBox->setStyleSheet("QLabel { color: #d0d0d0; font-size: 11px; background: #1c1c1c; "
-				"border: 1px solid #464646; border-radius: 4px; padding: 6px; }");
-	statsBox->setText("Waiting for the first connect.");
-
-	sparkBox = new QWidget(statsPage);
-	auto *sparkLayout = new QVBoxLayout(sparkBox);
-	sparkLayout->setContentsMargins(0, 0, 0, 0);
-	sparkLayout->setSpacing(3);
-	rttSpark = new MoQSpark("RTT", SparkUnit::Millis, QColor("#6cb6ff"), sparkBox);
-	sendSpark = new MoQSpark("Send", SparkUnit::Bitrate, QColor("#36a45e"), sparkBox);
-	recvSpark = new MoQSpark("Recv", SparkUnit::Bitrate, QColor("#c9a227"), sparkBox);
-	lossSpark = new MoQSpark("Loss", SparkUnit::Percent, QColor("#e07a5f"), sparkBox);
-	sentSpark = new MoQSpark("Sent", SparkUnit::Bytes, QColor("#9b8ec4"), sparkBox);
-	rttSpark->setToolTip("Smoothed round-trip time from the QUIC congestion controller.");
-	sendSpark->setToolTip("Estimated send bandwidth.");
-	recvSpark->setToolTip("Estimated receive bandwidth from MoQ PROBE, when the draft supports it.");
-	lossSpark->setToolTip("Detected packet loss as a percent of packets sent.");
-	sentSpark->setToolTip("Total bytes sent on the connection, including retransmits.");
-	sparkLayout->addWidget(rttSpark);
-	sparkLayout->addWidget(sendSpark);
-	sparkLayout->addWidget(recvSpark);
-	sparkLayout->addWidget(lossSpark);
-	sparkLayout->addWidget(sentSpark);
-
-	auto *streamLayout = new QVBoxLayout(streamPage);
-	streamLayout->setContentsMargins(0, 8, 0, 0);
-	streamLayout->setSpacing(10);
-	streamLayout->addLayout(form);
-	streamLayout->addWidget(button);
-	streamLayout->addWidget(advancedButton);
-	streamLayout->addWidget(status);
-	streamLayout->addStretch();
-
-	auto *statsLayout = new QVBoxLayout(statsPage);
-	statsLayout->setContentsMargins(0, 8, 0, 0);
-	statsLayout->setSpacing(10);
-	statsLayout->addWidget(statsBox);
-	statsLayout->addWidget(sparkBox);
-	statsLayout->addStretch();
-
-	auto *encodingPage = new QWidget(tabs);
-	encodingMode = new QComboBox(encodingPage);
-	encodingMode->addItem("Use OBS Output settings");
-	encodingMode->addItem("Custom settings for MoQ");
-
-	latencyMode = new QComboBox(encodingPage);
-	latencyMode->addItem("Low latency (recommended)", "low");
-	latencyMode->addItem("Keep encoder settings", "unchanged");
-	latencyMode->setToolTip("Reduce encoder lookahead and frame reordering where supported. "
-				"May reduce compression efficiency. Applies to this MoQ stream only; "
-				"Stats shows which controls were applied. This is not an end-to-end latency target.");
-	auto *encodingForm = new QFormLayout();
-	encodingForm->setRowWrapPolicy(QFormLayout::WrapAllRows);
-	encodingForm->addRow("Encoder latency", latencyMode);
-
-	encodingBox = new QGroupBox("Custom encoding settings", encodingPage);
-	auto *qForm = new QFormLayout(encodingBox);
-	qForm->setRowWrapPolicy(QFormLayout::WrapAllRows);
-	qForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-
-	profileCombo = new QComboBox(encodingBox);
-	profileCombo->addItem("Auto", "auto");
-	profileCombo->addItem("Quality", "high");
-	profileCombo->addItem("Performance", "low");
-
-	pathCombo = new QComboBox(encodingBox);
-	pathCombo->addItem("Hardware preferred", "hardware");
-	pathCombo->addItem("Software preferred", "software");
-
-	videoCodecCombo = new QComboBox(encodingBox);
-	videoEncoderCombo = new QComboBox(encodingBox);
-	audioCodecCombo = new QComboBox(encodingBox);
-
-	qForm->addRow("Profile", profileCombo);
-	qForm->addRow("Encoder path", pathCombo);
-	qForm->addRow("Video codec", videoCodecCombo);
-	qForm->addRow("Video encoder", videoEncoderCombo);
-	qForm->addRow("Audio codec", audioCodecCombo);
-
-	auto *encodingNote = new QLabel(encodingPage);
-	encodingNote->setWordWrap(true);
-	encodingNote->setStyleSheet("color: #888888;");
-	encodingNote->setText("Both options use OBS encoders. Use your OBS Settings → Output configuration, "
-			      "or choose separate settings for this MoQ stream.");
-
-	auto *encodingLayout = new QVBoxLayout(encodingPage);
-	encodingLayout->setContentsMargins(0, 8, 0, 0);
-	encodingLayout->setSpacing(10);
-	encodingLayout->addWidget(encodingMode);
-	encodingLayout->addWidget(encodingNote);
-	encodingLayout->addLayout(encodingForm);
-	encodingLayout->addWidget(encodingBox);
-	encodingLayout->addStretch();
-	encodingBox->setEnabled(false);
-
-	auto *aboutPage = new QWidget(tabs);
-	auto *verForm = new QFormLayout(aboutPage);
-	verForm->setRowWrapPolicy(QFormLayout::WrapAllRows);
-	verForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-	verForm->setContentsMargins(0, 8, 0, 0);
-
-	auto *pluginVer = new QLabel(aboutPage);
-	pluginVer->setOpenExternalLinks(true);
-	pluginVer->setTextInteractionFlags(Qt::TextBrowserInteraction);
-	pluginVer->setText(
-		QString("<a href=\"https://doc.moq.dev/bin/obs\">%1</a>").arg(QString::fromUtf8(PLUGIN_VERSION_STRING)));
-	pluginVer->setToolTip("OBS plugin docs on doc.moq.dev");
-
-	auto *moqVer = new QLabel(aboutPage);
-	moqVer->setOpenExternalLinks(true);
-	moqVer->setTextInteractionFlags(Qt::TextBrowserInteraction);
-	moqVer->setText(
-		QString("<a href=\"https://doc.moq.dev/lib/cpp/\">%1</a>").arg(QString::fromUtf8(MOQ_VERSION_STRING)));
-	moqVer->setToolTip("moq C++ API docs on doc.moq.dev");
-
-	auto *moqDevLink = new QLabel(aboutPage);
-	moqDevLink->setOpenExternalLinks(true);
-	moqDevLink->setTextInteractionFlags(Qt::TextBrowserInteraction);
-	moqDevLink->setText("<a href=\"https://moq.dev\">moq.dev</a>");
-
-	auto *moqProLink = new QLabel(aboutPage);
-	moqProLink->setOpenExternalLinks(true);
-	moqProLink->setTextInteractionFlags(Qt::TextBrowserInteraction);
-	moqProLink->setText("<a href=\"https://moq.pro\">moq.pro</a>");
-
-	detectedLabel = new QLabel(aboutPage);
-	detectedLabel->setWordWrap(true);
-	detectedLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-
-	verForm->addRow("Plugin", pluginVer);
-	verForm->addRow("moq-cpp", moqVer);
-	verForm->addRow("moq.dev", moqDevLink);
-	verForm->addRow("moq.pro", moqProLink);
-	verForm->addRow("Available video encoders", detectedLabel);
-
-	tabs->addTab(Scrollable(streamPage), "Stream");
-	tabs->addTab(Scrollable(encodingPage), "Encoding");
-	tabs->addTab(Scrollable(statsPage), "Stats");
-	tabs->addTab(Scrollable(aboutPage), "About");
+	statsBox->setMinimumHeight(48);
+	statsBox->setStyleSheet("QLabel { color: #d0d0d0; background: #1c1c1c; border: 1px solid #464646; "
+				"border-radius: 4px; padding: 6px; }");
 
 	auto *layout = new QVBoxLayout(this);
 	layout->setContentsMargins(8, 8, 8, 8);
-	layout->addWidget(tabs);
+	layout->setSpacing(10);
+	layout->addLayout(form);
+	layout->addWidget(button);
+	layout->addWidget(status);
+	layout->addWidget(statsBox);
+	layout->addStretch();
 
 	pollTimer = new QTimer(this);
 	pollTimer->setInterval(1000);
@@ -584,574 +179,284 @@ MoQDock::MoQDock(QWidget *parent) : QWidget(parent)
 	connect(tokenEdit, &QLineEdit::textEdited, this, [this] { tokenEdited = true; });
 	connect(tokenEdit, &QLineEdit::editingFinished, this, &MoQDock::OnTokenEdited);
 	connect(pathEdit, &QLineEdit::editingFinished, this, &MoQDock::SaveSettings);
-	connect(encodingMode, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MoQDock::OnEncodingChanged);
-	connect(latencyMode, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MoQDock::SaveSettings);
-	connect(profileCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
-		// Profile owns the recommended path / codec / encoder / audio. Path and
-		// codec edits only rebuild the dependent lists without wiping those picks.
-		RefreshEncodingOptions(true);
-		SaveSettings();
-	});
-	connect(pathCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
-		RefreshEncodingOptions();
-		SaveSettings();
-	});
-	connect(videoCodecCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
-		RefreshEncodingOptions();
-		SaveSettings();
-	});
-	connect(videoEncoderCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MoQDock::SaveSettings);
-	connect(audioCodecCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MoQDock::SaveSettings);
 
-	RefreshEncodingOptions(true);
 	LoadSettings();
+	obs_frontend_add_event_callback(OnFrontendEvent, this);
+	callbackRegistered = true;
 	SetRunning(false);
-
-	{
-		std::lock_guard<std::mutex> lock(stopCookie->dockMutex);
-		stopCookie->dock = this;
-	}
+	status->setText("● Disconnected");
+	status->setStyleSheet("color: #888888;");
+	statsBox->setText("Waiting for the first connect.");
 }
 
 MoQDock::~MoQDock()
 {
-	// OBS disconnect takes the dispatch mutex, so StopStream waits for active
-	// stop callbacks before the cookie can be freed. Queued work uses QPointer.
-	stopCookie->bridge->markClosing();
+	if (callbackRegistered)
+		obs_frontend_remove_event_callback(OnFrontendEvent, this);
+	pollTimer->stop();
+	if (!frontendReady)
+		return;
+
 	StopStream();
-	{
-		std::lock_guard<std::mutex> lock(stopCookie->dockMutex);
-		stopCookie->dock = nullptr;
-	}
-	stopCookie->bridge->waitIdle(std::chrono::seconds(2));
 }
 
 void MoQDock::ToggleStream()
 {
-	if (running) {
+	if (running || pendingMoqStart)
 		StopStream();
-	} else {
+	else
 		StartStream();
-	}
-}
-
-void MoQDock::OpenAdvanced()
-{
-	MoQAdvancedDialog dialog(advanced, this);
-	if (dialog.exec() == QDialog::Accepted)
-		SaveSettings();
 }
 
 void MoQDock::OnRelayUrlEdited()
 {
-	PeelJwtFromRelayUrl();
+	if (!PeelJwtFromRelayUrl())
+		return;
 	SaveSettings();
 }
 
 void MoQDock::OnTokenEdited()
 {
-	SaveSettings();
-
-	const QString token = tokenEdit->text().trimmed();
-	if (!running || !output || token.isEmpty() || !tokenEdited)
-		return;
-
-	// The same refusal as Go Live: the URL is fixed while running, but the token
-	// may be new.
-	const QUrl dial(urlEdit->text().trimmed());
-	if (dial.isValid() && MoQDial::IsCleartext(dial.scheme().toStdString())) {
-		tokenNotice = "Publish token requires an encrypted relay URL (not http://, ws://, or tcp://)";
-		status->setText(tokenNotice);
+	if (!running) {
+		tokenEdited = false;
+		SaveSettings();
 		return;
 	}
-
-	// Presented in band, so the stream keeps going while the relay checks it.
-	auto *moq = static_cast<MoQOutput *>(obs_obj_get_data(output));
-	if (!moq || !moq->PresentToken(token.toStdString())) {
-		tokenNotice = "Not connected yet; edit the token again once live";
-		status->setText(tokenNotice);
+	if (!tokenEdited)
 		return;
-	}
-	tokenNotice.clear();
 	tokenEdited = false;
-}
-
-void MoQDock::PeelJwtFromRelayUrl()
-{
-	QString text = urlEdit->text().trimmed();
-	QUrl url(text);
-	if (!url.isValid() || url.scheme().isEmpty())
+	const QString token = tokenEdit->text().trimmed();
+	if (token.isEmpty())
 		return;
 
-	QUrlQuery query(url);
-	if (!query.hasQueryItem("jwt"))
+	Stream stream;
+	MoQOutput *moq = stream.MoQ();
+	if (!moq || !OutputActive(stream.output) || pendingMoqStart || foreignStreamPending)
 		return;
 
-	const QString jwt = query.queryItemValue("jwt", QUrl::FullyDecoded).trimmed();
-	if (jwt.isEmpty())
+	OBSDataAutoRelease settings = obs_service_get_settings(stream.service);
+	const QString relay = QString::fromUtf8(MoQString(settings, "server"));
+	const QString broadcast = QString::fromUtf8(MoQString(settings, "key"));
+	if (relay != liveRelay || broadcast != livePath) {
+		tokenNotice = QStringLiteral("Stream destination changed. Restart before renewing the token.");
+		status->setText(tokenNotice);
 		return;
+	}
+	const QUrl dial(relay);
+	if (!dial.isValid() || dial.scheme().isEmpty() || MoQDial::IsCleartext(dial.scheme().toStdString())) {
+		tokenNotice = QStringLiteral("Publish token requires an encrypted relay URL");
+		status->setText(tokenNotice);
+		return;
+	}
 
-	tokenEdit->setText(jwt);
-	query.removeAllQueryItems("jwt");
-	url.setQuery(query);
-	QSignalBlocker block(urlEdit);
-	urlEdit->setText(url.toString());
+	// MoQService moved any URL credential into bearer_token before dialing.
+	obs_data_set_string(settings, "bearer_token", token.toUtf8().constData());
+	obs_service_update(stream.service, settings);
+	obs_frontend_save_streaming_service();
+	if (relay == draftRelay && broadcast == draftPath) {
+		draftToken = token;
+		SaveSettings();
+	}
+
+	tokenNotice.clear();
+	// A dial in progress may already have copied the previous token.
+	const bool presented = moq->PresentToken(token.toStdString());
+	queuedToken = presented ? QString() : token;
+	status->setText(presented ? "New publish token pending relay acceptance" : "Token saved for the next connect");
 }
 
-void MoQDock::OnEncodingChanged(int mode)
+bool MoQDock::PeelJwtFromRelayUrl()
 {
-	const bool enabled = mode == 1;
-	encodingBox->setEnabled(enabled);
-	if (enabled)
-		RefreshEncodingOptions();
-	SaveSettings();
-}
-
-void MoQDock::RefreshEncodingOptions(bool applyProfileDefaults)
-{
-	const auto offers = EnumerateEncoders();
-
-	std::vector<MoQEncoderCapability> caps;
-	caps.reserve(offers.size());
-	QStringList encoderNames;
-	for (const auto &o : offers) {
-		caps.push_back({o.codec.toStdString(), o.hardware, o.video});
-		if (o.video && !encoderNames.contains(o.display))
-			encoderNames.append(o.display);
-	}
-
-	const QString profile = profileCombo->currentData().toString();
-	const MoQQualityDefaults recommended = RecommendQualityDefaults(profile.toStdString(), caps);
-
-	// Only reset path when the profile itself changed. Auto must not wipe a
-	// manual Software/Hardware pick on every dependent refresh.
-	if (applyProfileDefaults) {
-		QSignalBlocker bPath(pathCombo);
-		SelectComboData(pathCombo, QString::fromStdString(recommended.path));
-	}
-
-	const QString savedCodec = videoCodecCombo->currentData().toString();
-	const QString savedEncoder = videoEncoderCombo->currentData().toString();
-	const QString savedAudio = audioCodecCombo->currentData().toString();
-	const QString pathPref = pathCombo->currentData().toString();
-	const bool preferHw = pathPref != "software";
-
-	QSignalBlocker bCodec(videoCodecCombo);
-	QSignalBlocker bEnc(videoEncoderCombo);
-	QSignalBlocker bAud(audioCodecCombo);
-
-	videoCodecCombo->clear();
-	videoEncoderCombo->clear();
-	audioCodecCombo->clear();
-
-	bool haveH264 = false, haveHevc = false, haveAv1 = false;
-	for (const auto &o : offers) {
-		if (!o.video)
-			continue;
-		if (o.codec == "h264")
-			haveH264 = true;
-		else if (o.codec == "hevc")
-			haveHevc = true;
-		else if (o.codec == "av1")
-			haveAv1 = true;
-	}
-
-	if (haveH264)
-		videoCodecCombo->addItem("H.264", "h264");
-	if (haveHevc)
-		videoCodecCombo->addItem("HEVC", "hevc");
-	if (haveAv1)
-		videoCodecCombo->addItem("AV1", "av1");
-	if (videoCodecCombo->count() == 0)
-		videoCodecCombo->addItem("H.264 (fallback)", "h264");
-
-	if (applyProfileDefaults)
-		SelectComboData(videoCodecCombo, QString::fromStdString(recommended.video_codec));
-	else if (!savedCodec.isEmpty())
-		SelectComboData(videoCodecCombo, savedCodec);
-	else
-		videoCodecCombo->setCurrentIndex(0);
-
-	const QString codec = videoCodecCombo->currentData().toString();
-	videoEncoderCombo->addItem("Auto", "auto");
-	for (const auto &o : offers) {
-		if (!o.video || o.codec != codec)
-			continue;
-		if (preferHw && !o.hardware)
-			continue;
-		if (!preferHw && o.hardware)
-			continue;
-		videoEncoderCombo->addItem(o.display, o.id);
-	}
-	// If the preference filter left only Auto, list every matching codec encoder.
-	if (videoEncoderCombo->count() == 1) {
-		for (const auto &o : offers) {
-			if (!o.video || o.codec != codec)
-				continue;
-			videoEncoderCombo->addItem(o.display, o.id);
-		}
-	}
-
-	if (applyProfileDefaults)
-		SelectComboData(videoEncoderCombo, QString::fromStdString(recommended.video_encoder));
-	else if (!savedEncoder.isEmpty())
-		SelectComboData(videoEncoderCombo, savedEncoder);
-	else
-		videoEncoderCombo->setCurrentIndex(0);
-
-	bool haveAac = false, haveOpus = false;
-	for (const auto &o : offers) {
-		if (o.video)
-			continue;
-		if (o.codec == "aac")
-			haveAac = true;
-		else if (o.codec == "opus")
-			haveOpus = true;
-	}
-	if (haveAac)
-		audioCodecCombo->addItem("AAC", "aac");
-	if (haveOpus)
-		audioCodecCombo->addItem("Opus", "opus");
-	if (audioCodecCombo->count() == 0)
-		audioCodecCombo->addItem("AAC (fallback)", "aac");
-
-	if (applyProfileDefaults)
-		SelectComboData(audioCodecCombo, QString::fromStdString(recommended.audio_codec));
-	else if (!savedAudio.isEmpty())
-		SelectComboData(audioCodecCombo, savedAudio);
-	else
-		audioCodecCombo->setCurrentIndex(0);
-
-	detectedLabel->setText(encoderNames.isEmpty() ? QString("None available") : encoderNames.join("\n"));
-}
-
-bool MoQDock::CreateConfiguredEncoders()
-{
-	if (encodingMode->currentIndex() == 1)
-		return CreateCustomEncoders();
-
-	config_t *config = obs_frontend_get_profile_config();
-	if (!config) {
-		LOG_ERROR("No profile config available");
+	const QString relay = urlEdit->text().trimmed();
+	std::string normalized = relay.toStdString();
+	std::string token;
+	if (!MoQPeelJwt(normalized, token)) {
+		status->setText("Relay URL contains an invalid or duplicate jwt parameter");
 		return false;
 	}
-
-	const char *mode = config_get_string(config, "Output", "Mode");
-	const bool advancedMode = mode && strcmp(mode, "Advanced") == 0;
-
-	OBSDataAutoRelease videoSettings = obs_data_create();
-	OBSDataAutoRelease audioSettings = obs_data_create();
-	const char *videoId = nullptr;
-	const char *audioId = nullptr;
-	int audioBitrate = 0;
-	size_t audioMixerIdx = 0;
-
-	if (advancedMode) {
-		videoId = config_get_string(config, "AdvOut", "Encoder");
-
-		// Advanced video encoder settings live in a JSON file in the profile dir.
-		char *profilePath = obs_frontend_get_current_profile_path();
-		if (profilePath) {
-			std::string file = std::string(profilePath) + "/streamEncoder.json";
-			bfree(profilePath);
-			OBSDataAutoRelease loaded = obs_data_create_from_json_file(file.c_str());
-			if (loaded)
-				obs_data_apply(videoSettings, loaded);
-		}
-
-		audioId = config_get_string(config, "AdvOut", "AudioEncoder");
-		int track = (int)config_get_int(config, "AdvOut", "TrackIndex");
-		if (track < 1)
-			track = 1;
-		// OBS config tracks are 1-based; libobs mixer indices are 0-based.
-		audioMixerIdx = (size_t)(track - 1);
-		char key[32];
-		snprintf(key, sizeof(key), "Track%dBitrate", track);
-		audioBitrate = (int)config_get_int(config, "AdvOut", key);
-	} else {
-		videoId = SimpleVideoEncoderId(config_get_string(config, "SimpleOutput", "StreamEncoder"));
-		int videoBitrate = (int)config_get_int(config, "SimpleOutput", "VBitrate");
-		if (videoBitrate <= 0)
-			videoBitrate = 2500;
-		obs_data_set_int(videoSettings, "bitrate", videoBitrate);
-		obs_data_set_string(videoSettings, "rate_control", "CBR");
-		const char *preset = config_get_string(config, "SimpleOutput", "Preset");
-		if (preset)
-			obs_data_set_string(videoSettings, "preset", preset);
-
-		audioId = SimpleAudioEncoderId(config_get_string(config, "SimpleOutput", "StreamAudioEncoder"));
-		audioBitrate = (int)config_get_int(config, "SimpleOutput", "ABitrate");
-	}
-
-	if (!videoId || !*videoId)
-		videoId = "obs_x264";
-	if (!audioId || !*audioId)
-		audioId = "ffmpeg_aac";
-	if (audioBitrate <= 0)
-		audioBitrate = 160;
-
-	// MoQ publishes inline headers (avc3/hev1), so force repeat_headers
-	obs_data_set_bool(videoSettings, "repeat_headers", true);
-	obs_data_set_int(audioSettings, "bitrate", audioBitrate);
-
-	CreateVideoEncoder(videoId, videoSettings);
-	audioEncoder = OBSEncoderAutoRelease(
-		obs_audio_encoder_create(audioId, "moq_dock_audio", audioSettings, audioMixerIdx, nullptr));
-	if (!videoEncoder || !audioEncoder) {
-		LOG_ERROR("Failed to create encoders (%s / %s)", videoId, audioId);
-		return false;
-	}
-
-	obs_encoder_set_video(videoEncoder, obs_get_video());
-	obs_encoder_set_audio(audioEncoder, obs_get_audio());
-
-	LOG_INFO("Using configured stream encoders: %s / %s", videoId, audioId);
-	const QString videoCodec = NormalizeCodec(obs_get_encoder_codec(videoId));
-	const QString audioCodec = NormalizeCodec(obs_get_encoder_codec(audioId));
-	const char *videoDisplay = obs_encoder_get_display_name(videoId);
-	const char *audioDisplay = obs_encoder_get_display_name(audioId);
-	publishSummary = QString("Preset OBS Output\nVideo %1 · %2\nAudio %3 · %4 · %5 kbps")
-				 .arg(videoCodec.isEmpty() ? QStringLiteral("video") : videoCodec.toUpper(),
-				      videoDisplay && *videoDisplay ? QString::fromUtf8(videoDisplay)
-								    : QString::fromUtf8(videoId),
-				      audioCodec.isEmpty() ? QStringLiteral("audio") : audioCodec.toUpper(),
-				      audioDisplay && *audioDisplay ? QString::fromUtf8(audioDisplay)
-								    : QString::fromUtf8(audioId))
-				 .arg(audioBitrate);
-	publishSummary += "\n" + latencySummary;
+	if (token.empty() && normalized == relay.toStdString())
+		return true;
+	tokenEdit->setText(QString::fromStdString(token));
+	urlEdit->setText(QString::fromStdString(normalized));
 	return true;
-}
-
-bool MoQDock::CreateCustomEncoders()
-{
-	const auto offers = EnumerateEncoders();
-	const QString profile = profileCombo->currentData().toString();
-	const bool preferHw = pathCombo->currentData().toString() != "software";
-	const bool high = profile == "high" || (profile == "auto" && preferHw);
-	const QString codec = videoCodecCombo->currentData().toString();
-	const QString encoderChoice = videoEncoderCombo->currentData().toString();
-	const QString audioChoice = audioCodecCombo->currentData().toString();
-
-	QString videoId;
-	if (encoderChoice != "auto" && !encoderChoice.isEmpty()) {
-		videoId = encoderChoice;
-	} else {
-		const EncoderOffer *pick = nullptr;
-		for (const auto &o : offers) {
-			if (!o.video || o.codec != codec)
-				continue;
-			if (!pick) {
-				pick = &o;
-				continue;
-			}
-			if (preferHw && o.hardware && !pick->hardware)
-				pick = &o;
-			else if (!preferHw && !o.hardware && pick->hardware)
-				pick = &o;
-		}
-		if (pick)
-			videoId = pick->id;
-	}
-	if (videoId.isEmpty())
-		videoId = "obs_x264";
-
-	QString audioId = audioChoice == "opus" ? "ffmpeg_opus" : "ffmpeg_aac";
-	for (const auto &o : offers) {
-		if (!o.video && o.codec == audioChoice) {
-			audioId = o.id;
-			break;
-		}
-	}
-
-	const int videoBitrate = high ? 8000 : 2500;
-	const int audioBitrate = high ? 192 : 96;
-
-	OBSDataAutoRelease videoSettings = obs_data_create();
-	OBSDataAutoRelease audioSettings = obs_data_create();
-	const bool capped = ApplyEncoderRate(videoId.toStdString(), videoSettings, videoBitrate);
-	obs_data_set_bool(videoSettings, "repeat_headers", true);
-	obs_data_set_int(audioSettings, "bitrate", audioBitrate);
-
-	CreateVideoEncoder(videoId.toUtf8().constData(), videoSettings);
-	size_t audioMixerIdx = 0;
-	if (config_t *config = obs_frontend_get_profile_config()) {
-		const char *mode = config_get_string(config, "Output", "Mode");
-		if (mode && strcmp(mode, "Advanced") == 0) {
-			int track = (int)config_get_int(config, "AdvOut", "TrackIndex");
-			if (track < 1 || track > 6)
-				track = 1;
-			audioMixerIdx = (size_t)(track - 1);
-		}
-	}
-
-	audioEncoder = OBSEncoderAutoRelease(obs_audio_encoder_create(audioId.toUtf8().constData(), "moq_dock_audio",
-								      audioSettings, audioMixerIdx, nullptr));
-	if (!videoEncoder || !audioEncoder) {
-		LOG_ERROR("Failed to create custom encoders (%s / %s)", videoId.toUtf8().constData(),
-			  audioId.toUtf8().constData());
-		return false;
-	}
-
-	obs_encoder_set_video(videoEncoder, obs_get_video());
-	obs_encoder_set_audio(audioEncoder, obs_get_audio());
-
-	LOG_INFO("Using dock custom encoders: %s / %s (profile %s, %s %d kbps)", videoId.toUtf8().constData(),
-		 audioId.toUtf8().constData(), high ? "quality" : "performance", capped ? "capped VBR, peak" : "CBR",
-		 videoBitrate);
-
-	QString profileLabel = high ? QStringLiteral("Quality") : QStringLiteral("Performance");
-	if (profile == "auto")
-		profileLabel = high ? QStringLiteral("Auto → Quality") : QStringLiteral("Auto → Performance");
-	const char *videoDisplay = obs_encoder_get_display_name(videoId.toUtf8().constData());
-	const char *audioDisplay = obs_encoder_get_display_name(audioId.toUtf8().constData());
-	const QString pathLabel = preferHw ? QStringLiteral("Hardware") : QStringLiteral("Software");
-	publishSummary = QString("Preset %1 · %2\nVideo %3 · %4 · %5 %6 kbps\nAudio %7 · %8 · %9 kbps")
-				 .arg(profileLabel, pathLabel,
-				      codec.isEmpty() ? QStringLiteral("video") : codec.toUpper(),
-				      videoDisplay && *videoDisplay ? QString::fromUtf8(videoDisplay) : videoId,
-				      capped ? QStringLiteral("up to") : QStringLiteral("CBR"))
-				 .arg(videoBitrate)
-				 .arg(audioChoice.isEmpty() ? QStringLiteral("audio") : audioChoice.toUpper(),
-				      audioDisplay && *audioDisplay ? QString::fromUtf8(audioDisplay) : audioId)
-				 .arg(audioBitrate);
-	publishSummary += "\n" + latencySummary;
-	return true;
-}
-
-void MoQDock::CreateVideoEncoder(const char *id, obs_data_t *settings)
-{
-	obs_video_info ovi = {};
-	const double fps = obs_get_video_info(&ovi) && ovi.fps_den ? (double)ovi.fps_num / ovi.fps_den : 0;
-	latencySummary = QString::fromUtf8(latencyMode->currentData() == "low" ? ApplyEncoderLatency(id, settings, fps)
-									       : "Encoder settings unchanged");
-	LOG_INFO("%s", latencySummary.toUtf8().constData());
-	videoEncoder = OBSEncoderAutoRelease(obs_video_encoder_create(id, "moq_dock_video", settings, nullptr));
 }
 
 void MoQDock::StartStream()
 {
-	PeelJwtFromRelayUrl();
-
-	const QString relayText = urlEdit->text().trimmed();
-	if (relayText.isEmpty()) {
-		status->setText("Relay URL is required");
+	if (!frontendReady)
+		return;
+	OBSService current = CurrentService();
+	const bool currentMoq = IsMoQService(current);
+	auto canStart = [&] {
+		if (streamingPreparing || startupServicePending || foreignStreamPending || pendingMoqStart ||
+		    Stream{}.Active() || current.Get() != obs_frontend_get_streaming_service()) {
+			UpdateStatus();
+			return false;
+		}
+		if (!currentMoq && ConcurrentOutputActive()) {
+			status->setText("Stop recording, replay buffer and virtual camera before switching to MoQ");
+			return false;
+		}
+		// Even a previous SetService (e.g. via obs-websocket) leaves OBS's
+		// multitrack handler in place. It logs the entire relay URL.
+		config_t *config = obs_frontend_get_profile_config();
+		if (config && config_get_bool(config, "Stream1", "EnableMultitrackVideo")) {
+			status->setText(
+				"Disable Enhanced Broadcasting in Settings → Stream or use a separate OBS Profile");
+			return false;
+		}
+		return true;
+	};
+	if (!canStart())
+		return;
+	if (!PeelJwtFromRelayUrl())
+		return;
+	const QString relay = urlEdit->text().trimmed();
+	const QUrl dial(relay);
+	if (relay.isEmpty() || !dial.isValid() || dial.scheme().isEmpty()) {
+		status->setText("A valid relay URL is required");
 		return;
 	}
 
 	const QString token = tokenEdit->text().trimmed();
-	if (!token.isEmpty()) {
-		const QUrl dial(relayText);
-		if (dial.isValid() && MoQDial::IsCleartext(dial.scheme().toStdString())) {
-			status->setText(
-				"Publish token requires an encrypted relay URL (not http://, ws://, or tcp://)");
+	if (!token.isEmpty() && MoQDial::IsCleartext(dial.scheme().toStdString())) {
+		status->setText("Publish token requires an encrypted relay URL");
+		return;
+	}
+	if (config_t *config = obs_frontend_get_profile_config()) {
+		const char *auth = config_get_string(config, "Auth", "Type");
+		if (auth && *auth) {
+			QMessageBox::warning(this, "Disconnect streaming account",
+					     "This OBS Profile has a connected streaming account. Disconnect it or "
+					     "use a separate OBS Profile before going live with MoQ.");
 			return;
 		}
 	}
 
-	const std::string url = relayText.toStdString();
-	const std::string path = pathEdit->text().toStdString();
 	tokenEdited = false;
 	tokenNotice.clear();
 
-	SaveSettings();
+	if (!currentMoq && current) {
+		OBSDataAutoRelease currentSettings = obs_service_get_settings(current);
+		const char *server = obs_data_get_string(currentSettings, "server");
+		const char *key = obs_data_get_string(currentSettings, "key");
+		if ((server && *server) || (key && *key)) {
+			const auto answer = QMessageBox::question(
+				this, "Replace streaming service",
+				"Go Live will replace this profile's configured streaming service with MoQ. "
+				"Use a separate OBS Profile to keep the existing service and key intact. Continue?",
+				QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+			if (answer != QMessageBox::Yes)
+				return;
+		}
+	}
+	// The confirmation dialog pumps events. A stream or recording may have
+	// started, or the profile may have changed while it was open.
+	if (!canStart())
+		return;
 
-	// The MoQ output reads the server URL / path from its attached service, so
-	// build a throwaway service from the dock fields.
-	OBSDataAutoRelease serviceSettings = obs_data_create();
-	// The advanced settings ride along on the service, which is where the output reads
-	// them from regardless of whether the dock or Settings -> Stream configured it.
-	obs_data_apply(serviceSettings, advanced);
-	obs_data_set_string(serviceSettings, "server", url.c_str());
-	obs_data_set_string(serviceSettings, "key", path.c_str());
-	obs_data_set_string(serviceSettings, "bearer_token", token.toStdString().c_str());
-	service =
-		OBSServiceAutoRelease(obs_service_create("moq_service", "moq_dock_service", serviceSettings, nullptr));
+	// Keep the profile recoverable if an in-memory account rewrites the key.
+	// Only the settings can outlive the swap. Keeping the old service alive
+	// would let its destructor detach the new service from a reused output.
+	const std::string previousType = current ? obs_service_get_type(current) : "";
+	const std::string previousName = current ? obs_service_get_name(current) : "";
+	OBSDataAutoRelease previous = current ? obs_service_get_settings(current) : nullptr;
+	OBSDataAutoRelease settings = obs_data_create();
+	if (currentMoq)
+		obs_data_apply(settings, previous);
+	obs_data_set_string(settings, "server", relay.toUtf8().constData());
+	obs_data_set_string(settings, "key", pathEdit->text().trimmed().toUtf8().constData());
+	obs_data_set_string(settings, "bearer_token", token.toUtf8().constData());
+
+	OBSServiceAutoRelease service = obs_service_create("moq_service", "moq_dock_service", settings, nullptr);
 	if (!service) {
-		status->setText("Failed to create service");
+		status->setText("Failed to create the MoQ streaming service");
+		return;
+	}
+	auto *native = static_cast<MoQService *>(obs_obj_get_data(service));
+	if (!native) {
+		status->setText("Failed to create the MoQ streaming service");
 		return;
 	}
 
-	if (!CreateConfiguredEncoders()) {
-		status->setText("Failed to set up encoders");
+	startupPreviousType = previousType;
+	startupPreviousName = previousName;
+	startupPreviousSettings = std::move(previous);
+	startupServicePending = true;
+	streamingPreparing = false;
+	SaveSettings();
+	obs_frontend_set_streaming_service(service);
+	current = nullptr;
+	// OBS runs setup synchronously on the UI thread without Enhanced
+	// Broadcasting. A cancelled broadcast dialog returns before STARTING.
+	button->setEnabled(false);
+	status->clear();
+	native->startup = MoQService::Startup::Checking;
+	obs_frontend_streaming_start();
+	const bool refused = native->startup == MoQService::Startup::Refused;
+	if (!frontendReady || obs_frontend_get_streaming_service() != service.Get()) {
+		DiscardStartupService();
+		if (refused)
+			status->setText("Disconnect the streaming account or use a separate OBS Profile");
 		return;
 	}
-
-	output = OBSOutputAutoRelease(obs_output_create("moq_output", "moq_dock_output", nullptr, nullptr));
-	if (!output) {
-		status->setText("Failed to create output");
-		return;
+	if (refused || (!running && !streamingPreparing)) {
+		RestoreStartupService();
+		if (refused)
+			status->setText("Disconnect the streaming account or use a separate OBS Profile");
+		else if (status->text().isEmpty())
+			status->setText("OBS did not activate the MoQ output");
 	}
-
-	obs_output_set_service(output, service);
-	obs_output_set_video_encoder(output, videoEncoder);
-	obs_output_set_audio_encoder(output, audioEncoder, 0);
-
-	signal_handler_connect(obs_output_get_signal_handler(output), "stop", OnOutputStopped, stopCookie.get());
-
-	if (!obs_output_start(output)) {
-		const char *err = obs_output_get_last_error(output);
-		const QString failure = err && *err ? ExplainFailure(0, err) : QString("Failed to start");
-		LOG_ERROR("Failed to start MoQ dock output: %s", err ? err : "(no error)");
-		StopStream();
-		status->setText(failure);
-		status->setStyleSheet("color: #c0392b;");
-		return;
-	}
-
-	if (auto *moq = static_cast<MoQOutput *>(obs_obj_get_data(output))) {
-		const auto identity = moq->GetIdentity();
-		if (!identity.empty())
-			publishSummary += QStringLiteral("\nIdentity ") + QString::fromStdString(identity);
-	}
-	pollTimer->start();
-
-	SetRunning(true);
-	status->setText("● Connecting…");
-	status->setStyleSheet("color: #d08b1d;");
 }
 
 void MoQDock::StopStream()
 {
-	pollTimer->stop();
-
-	if (output) {
-		signal_handler_disconnect(obs_output_get_signal_handler(output), "stop", OnOutputStopped,
-					  stopCookie.get());
-		obs_output_stop(output);
-	}
-
-	// Disconnect waits for OBS callbacks before invalidating their queued work.
-	stopCookie->bridge->invalidateStops();
-	output = nullptr;
-	service = nullptr;
-	videoEncoder = nullptr;
-	audioEncoder = nullptr;
-
-	SetRunning(false);
+	Stream stream;
+	// STARTING alone cannot authorize a stop. OBS may have switched outputs.
+	if (pendingMoqStart || foreignStreamPending || !OutputActive(stream.output) || !stream.MoQ())
+		return;
+	stopRequested = true;
+	obs_frontend_streaming_stop();
 }
 
-void MoQDock::SetRunning(bool isRunning)
+void MoQDock::SetRunning(bool value)
 {
-	running = isRunning;
-
-	button->setText(isRunning ? "Stop" : "Go Live");
+	const bool changed = running != value;
+	if (changed) {
+		tokenEdited = false;
+		tokenNotice.clear();
+		queuedToken.clear();
+		if (value) {
+			draftRelay = urlEdit->text().trimmed();
+			draftToken = tokenEdit->text().trimmed();
+			draftPath = pathEdit->text().trimmed();
+			OBSDataAutoRelease settings = obs_service_get_settings(obs_frontend_get_streaming_service());
+			liveRelay = QString::fromUtf8(MoQString(settings, "server"));
+			livePath = QString::fromUtf8(MoQString(settings, "key"));
+			urlEdit->setText(RedactRelay(liveRelay));
+			pathEdit->setText(RedactBroadcast(livePath));
+			tokenEdit->clear();
+		} else {
+			urlEdit->setText(draftRelay);
+			pathEdit->setText(draftPath);
+			tokenEdit->setText(draftToken);
+			liveRelay.clear();
+			livePath.clear();
+		}
+	}
+	running = value;
+	button->setEnabled(!pendingMoqStart);
+	button->setText(value ? "Stop" : "Go Live");
 	button->setStyleSheet(QString("QPushButton { padding: 8px; border-radius: 4px; font-weight: bold; "
 				      "color: white; background-color: %1; }"
 				      "QPushButton:hover { background-color: %2; }")
-				      .arg(isRunning ? "#c0392b" : "#2d8a4e")
-				      .arg(isRunning ? "#e04434" : "#36a45e"));
-
-	urlEdit->setEnabled(!isRunning);
-	pathEdit->setEnabled(!isRunning);
-	// The settings are read once at connect, so editing them mid-stream would look
-	// like it applied when it hadn't. The token stays editable: a new one is
-	// presented on the live session.
-	advancedButton->setEnabled(!isRunning);
-	encodingMode->setEnabled(!isRunning);
-	latencyMode->setEnabled(!isRunning);
-	encodingBox->setEnabled(!isRunning && (encodingMode->currentIndex() == 1));
-
-	if (!isRunning) {
+				      .arg(value ? "#c0392b" : "#2d8a4e")
+				      .arg(value ? "#e04434" : "#36a45e"));
+	urlEdit->setEnabled(!value);
+	pathEdit->setEnabled(!value);
+	// Tokens remain editable while a MoQ session is live for in-band renewal.
+	tokenEdit->setEnabled(!pendingMoqStart);
+	if (!value && changed) {
 		status->setText("● Disconnected");
 		status->setStyleSheet("color: #888888;");
 		ClearLiveStats();
@@ -1161,291 +466,380 @@ void MoQDock::SetRunning(bool isRunning)
 void MoQDock::ClearLiveStats()
 {
 	statsBox->setText("Waiting for the first connect.");
-	rttSpark->Clear();
-	sendSpark->Clear();
-	recvSpark->Clear();
-	lossSpark->Clear();
-	sentSpark->Clear();
-	publishSummary.clear();
+	tokenNotice.clear();
+}
+
+void MoQDock::OnStreamingStopped(bool withDelay)
+{
+	// OBS 33.0.3's DisplayStreamStartError emits the Qt signal but skips
+	// STREAMING_STOPPED. A connecting RTMP output can still be inactive,
+	// so only a lifecycle signal can release the pending guard.
+	if (!frontendReady || withDelay)
+		return;
+	if (startupServicePending && !pendingMoqStart && !running) {
+		RestoreStartupService();
+		status->setText("OBS did not activate the MoQ output");
+		return;
+	}
+	if (foreignStreamPending) {
+		foreignStreamPending = false;
+		UpdateStatus();
+	} else if (pendingMoqStart) {
+		OnFrontendEvent(OBS_FRONTEND_EVENT_STREAMING_STOPPED, this);
+	}
+}
+
+void MoQDock::OnStreamingPreparing()
+{
+	if (frontendReady && startupServicePending)
+		streamingPreparing = true;
+}
+
+void MoQDock::CommitStartupService()
+{
+	if (!startupServicePending)
+		return;
+	if (auto *service = obs_frontend_get_streaming_service(); IsMoQService(service)) {
+		if (auto *native = static_cast<MoQService *>(obs_obj_get_data(service));
+		    native && native->startup == MoQService::Startup::Refused)
+			return;
+	}
+	startupServicePending = false;
+	streamingPreparing = false;
+	startupPreviousType.clear();
+	startupPreviousName.clear();
+	startupPreviousSettings = nullptr;
+	if (auto *service = obs_frontend_get_streaming_service(); IsMoQService(service)) {
+		if (auto *native = static_cast<MoQService *>(obs_obj_get_data(service)))
+			native->startup = MoQService::Startup::Idle;
+	}
+	obs_frontend_save_streaming_service();
+}
+
+void MoQDock::RestoreStartupService()
+{
+	if (!startupServicePending)
+		return;
+	startupServicePending = false;
+	streamingPreparing = false;
+	pendingMoqStart = false;
+	pollTimer->stop();
+	SetRunning(false);
+	if (startupPreviousSettings) {
+		OBSServiceAutoRelease restored = obs_service_create(
+			startupPreviousType.c_str(), startupPreviousName.c_str(), startupPreviousSettings, nullptr);
+		if (!restored || !obs_obj_get_data(restored)) {
+			status->setText("Could not restore the previous streaming service. Reload the profile.");
+			startupPreviousType.clear();
+			startupPreviousName.clear();
+			startupPreviousSettings = nullptr;
+			return;
+		}
+		obs_frontend_set_streaming_service(restored);
+		obs_frontend_save_streaming_service();
+	}
+	startupPreviousType.clear();
+	startupPreviousName.clear();
+	startupPreviousSettings = nullptr;
+}
+
+void MoQDock::DiscardStartupService()
+{
+	startupServicePending = false;
+	streamingPreparing = false;
+	startupPreviousType.clear();
+	startupPreviousName.clear();
+	startupPreviousSettings = nullptr;
 }
 
 void MoQDock::UpdateStatus()
 {
-	if (!output || !running)
+	if (!frontendReady || streamingPreparing)
 		return;
 
-	auto *moq = static_cast<MoQOutput *>(obs_obj_get_data(output));
-	const int reconnects = moq ? moq->GetReconnectCount() : 0;
-
-	int failCode = 0;
-	std::string failReason;
-	if (moq)
-		moq->CopyLastFailure(&failCode, &failReason);
-	const QString failText = ExplainFailure(failCode, failReason);
-
-	const bool everConnected = moq && (moq->IsLiveSession() || obs_output_get_connect_time_ms(output) > 0);
-	if (!everConnected) {
-		if (!failText.isEmpty()) {
-			// A first dial that reaches no session stops the output, so this shows only
-			// until that stop lands.
-			status->setText(QString("● Connecting… · %1").arg(failText));
-			status->setStyleSheet("color: #d08b1d;");
-			statsBox->setText(failText);
+	Stream stream;
+	MoQOutput *moq = stream.MoQ();
+	obs_output_t *output = stream.output;
+	if (foreignStreamPending || (!moq && stream.Active())) {
+		pendingMoqStart = false;
+		pollTimer->start();
+		SetRunning(false);
+		button->setEnabled(false);
+		urlEdit->setEnabled(false);
+		tokenEdit->setEnabled(false);
+		pathEdit->setEnabled(false);
+		status->setText("● Another streaming service is active");
+		status->setStyleSheet("color: #d08b1d;");
+		statsBox->setText("The MoQ dock is idle while another OBS stream is active.");
+		return;
+	}
+	// A deferred dial may be inactive, and stream delay can be active
+	// before STARTED. Neither flag authorizes another start or a stop.
+	if (pendingMoqStart) {
+		if (moq && !OutputActive(output) && !LastError(moq, output).isEmpty())
+			OnFrontendEvent(OBS_FRONTEND_EVENT_STREAMING_STOPPED, this);
+		return;
+	}
+	if (!moq || !OutputActive(output)) {
+		const QString failure = moq ? LastError(moq, output) : QString();
+		pollTimer->stop();
+		SetRunning(false);
+		if (!failure.isEmpty()) {
+			status->setText(QString("● %1").arg(failure));
+			status->setStyleSheet("color: #c0392b;");
+			statsBox->setText(failure);
 		} else {
-			status->setText("● Connecting…");
-			status->setStyleSheet("color: #d08b1d;");
-			if (!publishSummary.isEmpty())
-				statsBox->setText(publishSummary + QStringLiteral("\nConnecting…"));
+			status->setText("● Disconnected");
+			status->setStyleSheet("color: #888888;");
+			ClearLiveStats();
 		}
 		return;
 	}
 
-	auto pushGap = [this]() {
-		rttSpark->Push(false, 0);
-		sendSpark->Push(false, 0);
-		recvSpark->Push(false, 0);
-		lossSpark->Push(false, 0);
-		sentSpark->Push(false, 0);
-	};
+	SetRunning(true);
+	pollTimer->start();
+
+	std::string failureReason;
+	moq->CopyLastFailure(&failureReason);
+	const bool connected = moq->IsLiveSession() || obs_output_get_connect_time_ms(output) > 0;
+	if (!connected) {
+		const QString failure = failureReason.empty() ? QString() : QString::fromStdString(failureReason);
+		status->setText(failure.isEmpty() ? "● Connecting…" : QString("● Connecting… · %1").arg(failure));
+		status->setStyleSheet("color: #d08b1d;");
+		if (!failure.isEmpty())
+			statsBox->setText(failure);
+		return;
+	}
 
 	MoQOutput::ConnectionStats stats;
-	if (!moq || !moq->TryGetConnectionStats(&stats)) {
-		// Refresh failure text after the stats call; it may have just recorded one.
-		if (moq)
-			moq->CopyLastFailure(&failCode, &failReason);
-		const QString latest = ExplainFailure(failCode, failReason);
-
-		if (!latest.isEmpty() &&
-		    (latest.contains(QStringLiteral("Unauthorized")) || latest.contains(QStringLiteral("Forbidden")))) {
-			QString text = QString("● %1").arg(latest);
-			if (reconnects > 0)
-				text += QString(" · reconnects %1").arg(reconnects);
-			status->setText(text);
-			status->setStyleSheet("color: #c0392b;");
-			statsBox->setText(latest);
-			pushGap();
-			return;
-		}
-
-		QString text = "● Reconnecting…";
-		if (reconnects > 0)
-			text += QString(" · reconnects %1").arg(reconnects);
-		if (!latest.isEmpty())
-			text += QString(" · ") + latest;
-		status->setText(text);
+	const bool haveStats = moq->TryGetConnectionStats(&stats);
+	if (!haveStats) {
+		QString message = failureReason.empty() ? QStringLiteral("Relay connection is unavailable")
+							: QString::fromStdString(failureReason);
+		status->setText(QString("● Reconnecting… · %1").arg(message));
 		status->setStyleSheet("color: #d08b1d;");
-		{
-			QStringList lines;
-			if (!publishSummary.isEmpty())
-				lines << publishSummary;
-			lines << (latest.isEmpty() ? QString("Offline · waiting for reconnect.") : latest);
-			statsBox->setText(lines.join('\n'));
-		}
-		pushGap();
+		statsBox->setText(message);
 		return;
 	}
-
-	// Why the last token edit did not take, so the next refresh does not hide it.
-	QString tokenProblem = tokenNotice;
-	const QString tokenRefusal = QString::fromStdString(moq->TokenRefusal());
-	if (tokenProblem.isEmpty() && !tokenRefusal.isEmpty())
-		tokenProblem = QString("New publish token refused: %1").arg(tokenRefusal);
-	QString connectedText = stats.reconnects > 0 ? QString("● Connected · reconnects %1").arg(stats.reconnects)
-						     : QString("● Connected");
-	if (!tokenProblem.isEmpty())
-		connectedText += QStringLiteral(" · new token not in use");
-	status->setText(connectedText);
-	status->setStyleSheet(tokenProblem.isEmpty() ? "color: #36a45e;" : "color: #d08b1d;");
-
-	{
-		QStringList lines;
-		if (!publishSummary.isEmpty())
-			lines << publishSummary;
-		if (!tokenProblem.isEmpty())
-			lines << tokenProblem;
-		if (!stats.protocol.empty())
-			lines << QString("Protocol %1").arg(QString::fromStdString(stats.protocol));
-		if (!stats.dial.empty())
-			lines << QString("Dial %1").arg(QString::fromStdString(stats.dial));
-		MoQOutput::VideoRate rate;
-		if (moq->TryGetVideoRate(&rate))
-			lines << QString("Video target %1 of %2 configured")
-					 .arg(FormatBitrate(static_cast<double>(rate.target_bps)),
-					      FormatBitrate(static_cast<double>(rate.configured_bps)));
-		statsBox->setText(lines.isEmpty() ? QString("Connected.") : lines.join('\n'));
+	if (!queuedToken.isEmpty()) {
+		OBSDataAutoRelease settings = obs_service_get_settings(stream.service);
+		const QString relay = QString::fromUtf8(MoQString(settings, "server"));
+		const QString broadcast = QString::fromUtf8(MoQString(settings, "key"));
+		const QString savedToken = QString::fromUtf8(MoQString(settings, "bearer_token"));
+		if (relay != liveRelay || broadcast != livePath || savedToken != queuedToken)
+			queuedToken.clear();
+		else if (moq->PresentToken(queuedToken.toStdString()))
+			queuedToken.clear();
 	}
-
-	{
-		rttSpark->Push(stats.rtt_valid, stats.rtt_ms);
-		sendSpark->Push(stats.estimated_send_rate_valid, stats.estimated_send_rate_bps);
-		recvSpark->Push(stats.estimated_recv_rate_valid, stats.estimated_recv_rate_bps);
-		lossSpark->Push(stats.loss_valid, stats.loss_pct);
-		sentSpark->Push(stats.bytes_sent_valid, static_cast<double>(stats.bytes_sent));
+	QStringList lines;
+	lines << QString("Relay %1").arg(RedactRelay(liveRelay));
+	QString broadcast = livePath;
+	if (broadcast.isEmpty()) {
+		broadcast = QUrl(liveRelay).path();
+		if (broadcast.startsWith(QLatin1Char('/')))
+			broadcast.remove(0, 1);
 	}
+	if (!broadcast.isEmpty())
+		lines << QString("Broadcast %1").arg(RedactBroadcast(broadcast));
+	if (!stats.protocol.empty())
+		lines << QString("Protocol %1").arg(QString::fromStdString(stats.protocol));
+	if (!stats.dial.empty())
+		lines << QString("Dial %1").arg(QString::fromStdString(stats.dial));
+	if (stats.reconnects > 0)
+		lines << QString("Reconnects %1").arg(stats.reconnects);
+	if (stats.rtt_valid)
+		lines << QString("RTT %1 ms").arg(stats.rtt_ms, 0, 'f', 1);
+	if (stats.loss_valid)
+		lines << QString("Loss %1%").arg(stats.loss_pct, 0, 'f', 2);
+	if (stats.estimated_send_rate_valid)
+		lines << QString("Estimated send rate %1 kbps").arg(stats.estimated_send_rate_bps / 1000, 0, 'f', 1);
+	if (stats.bytes_sent_valid)
+		lines << QString("Bytes sent %1").arg(stats.bytes_sent);
+	MoQOutput::VideoRate rate;
+	if (moq->TryGetVideoRate(&rate))
+		lines << QString("Video target %1 of %2 configured")
+				 .arg(QString::number(rate.target_bps / 1000) + " kbps",
+				      QString::number(rate.configured_bps / 1000) + " kbps");
+
+	const auto tokenStatus = moq->PollToken();
+	using State = MoQTokenPresentation::State;
+	QString summary = "● Connected";
+	bool warning = false;
+	if (!tokenNotice.isEmpty()) {
+		lines << tokenNotice;
+		summary += " · new token not in use";
+		warning = true;
+	} else if (tokenStatus.state == State::Pending) {
+		lines << "New publish token pending relay acceptance";
+		summary += " · token pending";
+		warning = true;
+	} else if (tokenStatus.state == State::Accepted) {
+		lines << "New publish token accepted";
+		summary += " · new token accepted";
+	} else if (tokenStatus.state == State::Refused) {
+		lines << QString("New publish token refused: %1").arg(QString::fromStdString(tokenStatus.reason));
+		summary += " · new token not in use";
+		warning = true;
+	}
+	status->setText(summary);
+	status->setStyleSheet(warning ? "color: #d08b1d;" : "color: #36a45e;");
+	statsBox->setText(lines.isEmpty() ? "Connected." : lines.join('\n'));
+}
+
+void MoQDock::OnFrontendEvent(enum obs_frontend_event event, void *private_data)
+{
+	auto *dock = static_cast<MoQDock *>(private_data);
+	if (!dock)
+		return;
+
+	MoQGuard([&] {
+		switch (event) {
+		case OBS_FRONTEND_EVENT_STREAMING_STARTING: {
+			if (!dock->frontendReady)
+				return;
+			dock->streamingPreparing = false;
+			dock->stopRequested = false;
+			OBSOutputAutoRelease output(obs_frontend_get_streaming_output());
+			const char *id = output ? obs_output_get_id(output) : nullptr;
+			if (!IsMoQService(CurrentService()) || (output && (!id || strcmp(id, "moq_output") != 0))) {
+				dock->foreignStreamPending = true;
+				dock->UpdateStatus();
+				return;
+			}
+			dock->tokenEdited = false;
+			dock->tokenNotice.clear();
+			dock->pendingMoqStart = true;
+			dock->SetRunning(true);
+			dock->pollTimer->start();
+			dock->status->setText("● Connecting…");
+			dock->status->setStyleSheet("color: #d08b1d;");
+			break;
+		}
+		case OBS_FRONTEND_EVENT_STREAMING_STARTED:
+			dock->foreignStreamPending = false;
+			dock->pendingMoqStart = false;
+			dock->CommitStartupService();
+			dock->UpdateStatus();
+			break;
+		case OBS_FRONTEND_EVENT_STREAMING_STOPPING:
+			if (dock->running || dock->pendingMoqStart) {
+				dock->status->setText("● Stopping…");
+				dock->status->setStyleSheet("color: #d08b1d;");
+			}
+			break;
+		case OBS_FRONTEND_EVENT_STREAMING_STOPPED: {
+			const bool foreignStreamPending = dock->foreignStreamPending;
+			dock->foreignStreamPending = false;
+			if (!dock->running && !dock->pendingMoqStart) {
+				if (dock->startupServicePending)
+					dock->RestoreStartupService();
+				if (foreignStreamPending || Stream{}.Active())
+					dock->UpdateStatus();
+				else
+					dock->SetRunning(false);
+				break;
+			}
+			Stream stream;
+			MoQOutput *moq = stream.MoQ();
+			QString failure = moq ? LastError(moq, stream.output) : QString();
+			if (dock->pendingMoqStart && failure.isEmpty())
+				failure = QStringLiteral("OBS did not activate the MoQ output");
+			const bool intentional = dock->stopRequested;
+			const bool restoreStartupService = dock->startupServicePending;
+			dock->stopRequested = false;
+			dock->pendingMoqStart = false;
+			dock->pollTimer->stop();
+			dock->SetRunning(false);
+			if (restoreStartupService)
+				dock->RestoreStartupService();
+			if (!failure.isEmpty() && !intentional) {
+				dock->status->setText(QString("● %1").arg(failure));
+				dock->status->setStyleSheet("color: #c0392b;");
+				dock->statsBox->setText(failure);
+			}
+			break;
+		}
+		case OBS_FRONTEND_EVENT_FINISHED_LOADING:
+			connect(static_cast<QWidget *>(obs_frontend_get_main_window()), SIGNAL(StreamingPreparing()),
+				dock, SLOT(OnStreamingPreparing()), Qt::UniqueConnection);
+			connect(static_cast<QWidget *>(obs_frontend_get_main_window()), SIGNAL(StreamingStopped(bool)),
+				dock, SLOT(OnStreamingStopped(bool)), Qt::UniqueConnection);
+			dock->frontendReady = true;
+			dock->UpdateStatus();
+			break;
+		case OBS_FRONTEND_EVENT_EXIT:
+			dock->frontendReady = false;
+			dock->callbackRegistered = false;
+			dock->pollTimer->stop();
+			obs_frontend_remove_event_callback(OnFrontendEvent, dock);
+			dock->DiscardStartupService();
+			dock->pendingMoqStart = false;
+			dock->running = false;
+			break;
+		case OBS_FRONTEND_EVENT_PROFILE_CHANGING:
+			dock->foreignStreamPending = false;
+			dock->DiscardStartupService();
+			dock->pendingMoqStart = false;
+			dock->pollTimer->stop();
+			dock->SetRunning(false);
+			break;
+		case OBS_FRONTEND_EVENT_PROFILE_CHANGED:
+			dock->UpdateStatus();
+			break;
+		default:
+			break;
+		}
+	});
 }
 
 void MoQDock::LoadSettings()
 {
-	const std::string path = SettingsPath();
-	if (path.empty())
+	const QString path = SettingsPath();
+	if (path.isEmpty())
 		return;
-
-	OBSDataAutoRelease data = obs_data_create_from_json_file(path.c_str());
+	OBSDataAutoRelease data = obs_data_create_from_json_file(path.toUtf8().constData());
 	if (!data)
 		return;
-
 	const char *url = obs_data_get_string(data, "url");
 	const char *token = obs_data_get_string(data, "token");
 	const char *broadcast = obs_data_get_string(data, "path");
 	if (url && *url)
-		urlEdit->setText(url);
+		urlEdit->setText(QString::fromUtf8(url));
 	if (obs_data_has_user_value(data, "token"))
-		tokenEdit->setText(token ? token : "");
+		tokenEdit->setText(token ? QString::fromUtf8(token) : QString());
 	if (obs_data_has_user_value(data, "path"))
-		pathEdit->setText(broadcast ? broadcast : "");
-
-	// Older dock.json may still store ?jwt= on the URL; peel it into the token field.
+		pathEdit->setText(broadcast ? QString::fromUtf8(broadcast) : QString());
 	PeelJwtFromRelayUrl();
-
-	// Applied over the defaults set in the constructor, so a settings file written by
-	// an older build (missing keys that have since been added) still loads.
-	OBSDataAutoRelease saved = obs_data_get_obj(data, "advanced");
-	if (saved)
-		obs_data_apply(advanced, saved);
-	MoQSettings::Migrate(advanced);
-
-	if (obs_data_has_user_value(data, "encoder_latency")) {
-		QSignalBlocker block(latencyMode);
-		SelectComboData(latencyMode, QString::fromUtf8(obs_data_get_string(data, "encoder_latency")));
-	}
-
-	obs_data_t *qualityRaw = obs_data_get_obj(data, "quality");
-	if (!qualityRaw)
-		qualityRaw = obs_data_get_obj(data, "transcode");
-	if (qualityRaw) {
-		OBSDataAutoRelease quality(qualityRaw);
-		QSignalBlocker bToggle(encodingMode);
-		QSignalBlocker bProfile(profileCombo);
-		QSignalBlocker bPath(pathCombo);
-		QSignalBlocker bCodec(videoCodecCombo);
-		QSignalBlocker bEnc(videoEncoderCombo);
-		QSignalBlocker bAud(audioCodecCombo);
-		const bool enabled = obs_data_get_bool(quality, "enabled");
-		encodingMode->setCurrentIndex(enabled ? 1 : 0);
-		encodingBox->setEnabled(enabled);
-
-		SelectComboData(profileCombo, QString::fromUtf8(obs_data_get_string(quality, "profile")));
-		SelectComboData(pathCombo, QString::fromUtf8(obs_data_get_string(quality, "path")));
-		RefreshEncodingOptions();
-		SelectComboData(videoCodecCombo, QString::fromUtf8(obs_data_get_string(quality, "video_codec")));
-		RefreshEncodingOptions();
-		SelectComboData(videoEncoderCombo, QString::fromUtf8(obs_data_get_string(quality, "video_encoder")));
-		SelectComboData(audioCodecCombo, QString::fromUtf8(obs_data_get_string(quality, "audio_codec")));
-	}
+	draftRelay = urlEdit->text().trimmed();
+	draftToken = tokenEdit->text().trimmed();
+	draftPath = pathEdit->text().trimmed();
 }
 
 void MoQDock::SaveSettings()
 {
-	const std::string path = SettingsPath();
-	if (path.empty())
+	const QString path = SettingsPath();
+	if (path.isEmpty())
 		return;
-
-	QDir().mkpath(QFileInfo(QString::fromStdString(path)).absolutePath());
-
+	QDir().mkpath(QFileInfo(path).absolutePath());
 	OBSDataAutoRelease data = obs_data_create();
-	obs_data_set_string(data, "url", urlEdit->text().toUtf8().constData());
-	obs_data_set_string(data, "token", tokenEdit->text().toUtf8().constData());
-	obs_data_set_string(data, "path", pathEdit->text().toUtf8().constData());
-	obs_data_set_obj(data, "advanced", advanced);
-	obs_data_set_string(data, "encoder_latency", latencyMode->currentData().toString().toUtf8().constData());
-
-	OBSDataAutoRelease quality = obs_data_create();
-	obs_data_set_bool(quality, "enabled", (encodingMode->currentIndex() == 1));
-	obs_data_set_string(quality, "profile", profileCombo->currentData().toString().toUtf8().constData());
-	obs_data_set_string(quality, "path", pathCombo->currentData().toString().toUtf8().constData());
-	obs_data_set_string(quality, "video_codec", videoCodecCombo->currentData().toString().toUtf8().constData());
-	obs_data_set_string(quality, "video_encoder", videoEncoderCombo->currentData().toString().toUtf8().constData());
-	obs_data_set_string(quality, "audio_codec", audioCodecCombo->currentData().toString().toUtf8().constData());
-	obs_data_set_obj(data, "quality", quality);
-
-	obs_data_save_json(data, path.c_str());
-}
-
-void MoQDock::OnOutputStopped(void *data, calldata_t *params)
-{
-	auto *cookie = static_cast<StopCookie *>(data);
-	if (!cookie || !cookie->bridge || !cookie->bridge->begin())
-		return;
-
-	// Covers only the OBS-thread read of the dock pointer and failure text.
-	// The queued Qt work uses QPointer, so it must not hold the activity count
-	// or destruction would wait on the event loop.
-	struct EndBridge {
-		std::shared_ptr<MoQDockStopBridge> bridge;
-		~EndBridge()
-		{
-			if (bridge)
-				bridge->end();
-		}
-	} endBridge{cookie->bridge};
-
-	MoQDock *self = nullptr;
-	{
-		std::lock_guard<std::mutex> lock(cookie->dockMutex);
-		self = cookie->dock;
+	if (!running) {
+		draftRelay = urlEdit->text().trimmed();
+		draftToken = tokenEdit->text().trimmed();
+		draftPath = pathEdit->text().trimmed();
 	}
-	if (!self)
-		return;
-
-	const long long code = calldata_int(params, "code");
-	auto *stopped = static_cast<obs_output_t *>(calldata_ptr(params, "output"));
-
-	// Capture failure text from the stopped output on this thread. Do not read
-	// self->output here: a concurrent StartStream may already have replaced it.
-	int failCode = 0;
-	std::string failReason;
-	auto *moq = stopped ? static_cast<MoQOutput *>(obs_obj_get_data(stopped)) : nullptr;
-	if (moq)
-		moq->CopyLastFailure(&failCode, &failReason);
-	if (failReason.empty()) {
-		const char *err = calldata_string(params, "last_error");
-		if ((!err || !*err) && stopped)
-			err = obs_output_get_last_error(stopped);
-		if (err && *err)
-			failReason = err;
-	}
-	const QString failText = ExplainFailure(failCode, failReason);
-
-	// Queue onto the application object, not the dock: the dock may be destroyed
-	// before the event runs. QPointer makes a late delivery a no-op.
-	const QPointer<MoQDock> dock(self);
-	const auto ticket = cookie->bridge->stopTicket();
-	QMetaObject::invokeMethod(
-		qApp,
-		[dock, code, failText, ticket]() {
-			if (!dock)
-				return;
-			// A late stop for a superseded output must not tear down a newer Go Live.
-			if (!dock->stopCookie->bridge->acceptsStop(ticket))
-				return;
-			dock->StopStream();
-			if (code == OBS_OUTPUT_SUCCESS)
-				return;
-			if (!failText.isEmpty()) {
-				dock->status->setText(QString("● %1").arg(failText));
-				dock->status->setStyleSheet("color: #c0392b;");
-				dock->statsBox->setText(failText);
-			} else {
-				dock->status->setText(QString("● Stopped (code %1)").arg(code));
-				dock->status->setStyleSheet("color: #c0392b;");
-			}
-		},
-		Qt::QueuedConnection);
+	obs_data_set_string(data, "url", draftRelay.toUtf8().constData());
+	obs_data_set_string(data, "token", draftToken.toUtf8().constData());
+	obs_data_set_string(data, "path", draftPath.toUtf8().constData());
+	if (!obs_data_save_json_safe(data, path.toUtf8().constData(), "tmp", "bak"))
+		LOG_ERROR("Failed to save MoQ dock settings");
 }
 
 void register_moq_dock()
 {
-	// OBS takes ownership of the widget; create it without a parent.
+	// OBS takes ownership of the widget when registration succeeds.
 	auto *dock = new MoQDock();
-	obs_frontend_add_dock_by_id("moq_dock", "MoQ", dock);
+	if (!obs_frontend_add_dock_by_id("moq_dock", "MoQ", dock)) {
+		LOG_ERROR("Failed to register MoQ dock");
+		delete dock;
+	}
 }

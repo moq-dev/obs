@@ -28,4 +28,3 @@ Public API: plugin stops rewriting stock OBS encoders' `rate_control` (documente
 ## Required
 
 - [Back OBS video encoders with moq-video](/quest/m1/obs-moq-video/adapter.md) - ships `moq_h264` and `moq_hevc` with native low-latency presets and rate control first
-- [Replace MoQDock's parallel streaming engine with OBS's native streaming service](/quest/m1/simplify/thin-moq-dock.md) - removes the dock's uses of `moq-encoder-rate.h` and `moq-encoder-latency.h`

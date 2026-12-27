@@ -2,6 +2,31 @@
 
 How to update your OBS setup for each breaking change, newest first.
 
+## Thin MoQ dock
+
+The MoQ dock now configures OBS's native streaming service and uses OBS's Start
+Streaming lifecycle. Its Custom Encoding tab, Quality and Performance profiles,
+and private background output were removed. Configure encoders in OBS Settings →
+Output instead. Go Live may ask to replace the current profile's streaming
+service. Use a separate OBS Profile when you need to keep an existing service or
+stream key. If the profile has a connected streaming account, Go Live requires
+you to disconnect it or switch to a separate profile first. Before switching
+from another service to MoQ, stop recording, the replay buffer, and the virtual
+camera so OBS can apply the MoQ encoder settings. Turn off Enhanced Broadcasting
+in Settings → Stream before using Go Live. OBS can otherwise reuse its RTMP
+setup and log the full relay URL.
+
+For services configured through obs-websocket or service.json, the plugin moves
+a URL `?jwt=` into an empty `bearer_token` field before connecting. OBS saves
+the normalized settings. The same encrypted relay requirement now applies to
+URL tokens. Pasting an empty `?jwt=` in the dock clears the previous token.
+
+The dock's Advanced dialog and its saved TLS, protocol, reconnect,
+and QUIC overrides are no longer read. Configure those options through
+obs-websocket's stream-service settings or by editing the profile's service.json.
+The dock's encoder latency selector was removed as well. The MoQ service applies its normal
+low-latency encoder settings.
+
 ## 0.6 -> 0.22
 
 ### OBS Studio 33.0 or newer is required ([#120](https://github.com/moq-dev/obs/pull/120))
@@ -64,4 +89,7 @@ A **Protocol version** pinned in the Advanced settings to `moq-transport-14` thr
 ### Key logging is opt-in ([#5907](https://github.com/moq-dev/moq/pull/5907))
 
 `SSLKEYLOGFILE` alone no longer writes TLS session secrets.
-To capture them, also check **Advanced** and turn on its **TLS key log**, in the MoQ service settings or the dock's advanced dialog, or turn on **TLS key log** in the MoQ Source's properties. Without `SSLKEYLOGFILE` set, going live fails or the source does not connect.
+For publishing, set `advanced: true` and `quic_keylog: true` in the profile's
+`service.json` settings or through obs-websocket. For playback, turn on **TLS
+key log** in the MoQ Source's properties. Without `SSLKEYLOGFILE` set, going
+live fails or the source does not connect.

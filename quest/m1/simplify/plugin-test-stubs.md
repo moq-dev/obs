@@ -21,5 +21,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Replace OBS source FFmpeg video decoding with moq-video](/quest/m1/obs-moq-video/source.md) - removes FFmpeg stubs in `moq-source-test.cpp`
-- [Replace MoQDock's parallel streaming engine with OBS's native streaming service](/quest/m1/simplify/thin-moq-dock.md) - removes dock-only test binaries
 - [Replace 21-knob MoQSettings DSL and MoQAdvancedDialog with 3 direct service properties](/quest/m1/simplify/slim-moq-settings.md) - removes `moq-settings-test.cpp`

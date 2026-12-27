@@ -43,7 +43,7 @@ run_test() {
     TSAN_OPTIONS="halt_on_error=1 suppressions=$PWD/test/tsan.supp" "$out/$name-test"
 }
 
-standalone=(moq-quality-defaults moq-dock-stop moq-error moq-encoder-latency moq-encoder-rate moq-dial moq-spark moq-token-refusal)
+standalone=(moq-encoder-latency moq-encoder-rate moq-dial moq-token-refusal)
 linked=(moq-audio-encoder moq-output moq-settings moq-source obs-moq)
 
 # Only moq.sh's pinned fast path returns the store prefix. Check compiler
@@ -81,4 +81,13 @@ while true; do
     wait_job
     if [[ $finished == moq.o ]]; then ready=true; fi
 done
+# The OBS shell provides real libobs settings and the Qt offscreen platform.
+if [[ ${2:-} == dock && $status == 0 ]]; then
+    moc="$(pkg-config --variable=libexecdir Qt6Core)/moc"
+    "$moc" src/moq-dock.h -o "$out/moc-dock.cpp"
+    "$moc" test/moq-dock-window.h -o "$out/moc-window.cpp"
+    # shellcheck disable=SC2046,SC2086
+    QT_QPA_PLATFORM=offscreen run_test moq-dock src/moq-{dock,service,settings}.cpp "$out/moc-dock.cpp" "$out/moc-window.cpp" \
+        "$obj" $moq_libs $(pkg-config --cflags --libs Qt6Widgets) $(pkg-config --libs libobs)
+fi
 exit "$status"

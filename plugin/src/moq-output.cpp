@@ -4,7 +4,6 @@
 #include "moq-output.h"
 #include "moq-dial.h"
 #include "moq-encoder-rate.h"
-#include "moq-error.h"
 #include "moq-implementation.h"
 #include "moq-settings.h"
 #include "moq-url.h"
@@ -43,27 +42,6 @@ std::string DialSchemeLabel(const std::string &url)
 	if (scheme == "unix")
 		return "unix";
 	return scheme;
-}
-
-// The failure code the dock classifies a moq::Error by, beside its text.
-MoQError::Code FailureCode(const moq::Error &error)
-{
-	const auto &variant = error.get_variant();
-	if (std::holds_alternative<moq::Error::kUnauthorized>(variant) ||
-	    std::holds_alternative<moq::Error::kExpired>(variant))
-		return MoQError::Code::Unauthorized;
-	if (std::holds_alternative<moq::Error::kForbidden>(variant))
-		return MoQError::Code::Forbidden;
-	if (std::holds_alternative<moq::Error::kConnect>(variant))
-		return MoQError::Code::Connect;
-	if (const auto *protocol = std::get_if<moq::Error::kProtocol>(&variant)) {
-		if (protocol->details.kind == moq::ProtocolKind::kTooManyRequests)
-			return MoQError::Code::TooManyRequests;
-		if (protocol->details.kind == moq::ProtocolKind::kUnauthorized ||
-		    protocol->details.kind == moq::ProtocolKind::kExpired)
-			return MoQError::Code::Unauthorized;
-	}
-	return MoQError::Code::Other;
 }
 
 // The failure a connection phase carries, or null when it carries none.
@@ -151,8 +129,8 @@ std::string CapEncoders(obs_output_t *output)
 			LOG_WARNING("Video encoder %s: replacing %s to hold its %lld kbps cap", id, replaced.c_str(),
 				    cap);
 		for (const std::string &option : result.overridden)
-			LOG_WARNING("Video encoder %s: %s %s can override the %lld kbps cap. Use the MoQ "
-				    "dock's Quality or Performance profile, which hold it without it.",
+			LOG_WARNING("Video encoder %s: %s %s can override the %lld kbps cap. Choose an "
+				    "encoder rate-control mode that enforces the cap.",
 				    id, EncoderOptionsKey(id), option.c_str(), cap);
 		if (result.changed)
 			obs_encoder_update(encoder, patch);
@@ -220,6 +198,11 @@ bool MoQOutput::Start()
 		LOG_ERROR("%s", reason.c_str());
 		std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
 		obs_output_set_last_error(output, reason.c_str());
+		// Delayed outputs call Start after capture is already active. A false
+		// return from that callback does not reach OBS's start-failure path, so
+		// explicitly stop the active output and let the dock observe the error.
+		if (code == OBS_OUTPUT_SUCCESS && obs_output_active(output))
+			code = OBS_OUTPUT_ERROR;
 		if (code != OBS_OUTPUT_SUCCESS)
 			obs_output_signal_stop(output, code);
 		return false;
@@ -414,10 +397,8 @@ void MoQOutput::OnState(const std::shared_ptr<Attempt> &current, moq::expected<m
 		// `connects` only grows, so a session that reached the server stays past kPending.
 		link = live ? Link::kLive : state.connects > 0 ? Link::kLost : Link::kPending;
 		if (const auto *failure = PhaseFailure(state.phase)) {
-			last_failure_code = FailureCode(*failure);
 			last_failure_reason = failure->to_string();
 		} else if (live) {
-			last_failure_code = MoQError::None;
 			last_failure_reason.clear();
 		}
 	}
@@ -453,7 +434,6 @@ void MoQOutput::Fail(const std::shared_ptr<Attempt> &current, const moq::Error &
 		recv_bandwidth.reset();
 		session.reset();
 		link = Link::kPending;
-		last_failure_code = FailureCode(error);
 		last_failure_reason = reason;
 	}
 	connect_time_ms = 0;
@@ -496,9 +476,8 @@ void MoQOutput::Reset(bool preserve_encode_error)
 		link = Link::kPending;
 		url.clear();
 		identity.clear();
-		last_failure_code = MoQError::None;
 		last_failure_reason.clear();
-		token_refusal.Clear();
+		presentation.Clear();
 	}
 	connect_time_ms = 0;
 
@@ -651,20 +630,18 @@ bool MoQOutput::IsLiveSession()
 	return link != Link::kPending && session != nullptr;
 }
 
-void MoQOutput::CopyLastFailure(int *code, std::string *reason)
+void MoQOutput::CopyLastFailure(std::string *reason)
 {
 
 	std::lock_guard<std::mutex> lock(mutex);
-	if (code)
-		*code = last_failure_code;
 	if (reason)
 		*reason = last_failure_reason;
 }
 
-std::string MoQOutput::TokenRefusal()
+MoQTokenPresentation::Status MoQOutput::PollToken()
 {
 	std::lock_guard<std::mutex> lock(mutex);
-	return token_refusal.Reason();
+	return presentation.Poll();
 }
 
 bool MoQOutput::PresentToken(const std::string &token)
@@ -680,15 +657,15 @@ bool MoQOutput::PresentToken(const std::string &token)
 	uint64_t ticket;
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		ticket = token_refusal.Present();
+		ticket = presentation.Present();
 	}
-	auto refused = [this, ticket](const std::string &reason) {
-		bool current;
-		{
-			std::lock_guard<std::mutex> lock(mutex);
-			current = token_refusal.Refuse(ticket, reason);
-		}
-		if (current)
+	auto answer = [this, ticket](MoQTokenPresentation::Status status) {
+		std::lock_guard<std::mutex> lock(mutex);
+		return presentation.Answer(ticket, std::move(status));
+	};
+	using State = MoQTokenPresentation::State;
+	auto refused = [answer](const std::string &reason) {
+		if (answer({State::Refused, reason}))
 			LOG_WARNING("MoQ relay refused the new publish token: %s", reason.c_str());
 	};
 	if (auto set = tokens->set({token}); !set) {
@@ -697,14 +674,14 @@ bool MoQOutput::PresentToken(const std::string &token)
 		return true;
 	}
 
-	// Replacing `presenting` drops the wait on a token this one replaced.
+	// Replacing presenting drops the wait on a token this one replaced.
 	attempt->presenting = tokens->answered().then(
-		worker.Executor(), Current(attempt, [refused](const std::shared_ptr<Attempt> &current, auto result) {
-			if (!result) {
+		worker.Executor(), Current(attempt, [answer, refused](const auto &current, auto result) {
+			if (!result)
 				refused(result.error().to_string());
-				return;
-			}
-			LOG_INFO("MoQ relay accepted the new publish token: %s", MoQRedactUrl(current->url).c_str());
+			else if (answer({State::Accepted, {}}))
+				LOG_INFO("MoQ relay accepted the new publish token: %s",
+					 MoQRedactUrl(current->url).c_str());
 		}));
 	return true;
 }

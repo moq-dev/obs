@@ -210,8 +210,6 @@ void register_moq_audio_encoder()
 	info.id = "moq_opus";
 	info.type = OBS_ENCODER_AUDIO;
 	info.codec = "opus";
-	// Internal until Use MoQ encoders can pick it together with the video adapter.
-	info.caps = OBS_ENCODER_CAP_INTERNAL;
 	info.get_name = [](void *) -> const char * {
 		return "MoQ Opus";
 	};

@@ -58,21 +58,78 @@ inline std::string MoQFormDecode(std::string_view input)
 	return result;
 }
 
-inline std::optional<std::string> MoQQueryValue(std::string_view target, std::string_view key)
+// Return the original query pair, so removing a credential never re-encodes
+// other query parameters or changes their order.
+inline std::optional<std::string_view> MoQQueryPair(std::string_view target, std::string_view key)
 {
-	auto start = target.find('?');
+	const auto start = target.find('?');
 	if (start == target.npos)
 		return {};
 	auto query = target.substr(start + 1);
 	while (!query.empty()) {
-		auto end = query.find('&');
-		auto pair = query.substr(0, end);
-		auto eq = pair.find('=');
-		if (MoQFormDecode(pair.substr(0, eq)) == key)
-			return eq == pair.npos ? std::string{} : MoQFormDecode(pair.substr(eq + 1));
+		const auto end = query.find('&');
+		const auto pair = query.substr(0, end);
+		if (MoQFormDecode(pair.substr(0, pair.find('='))) == key)
+			return pair;
 		if (end == query.npos)
 			break;
 		query.remove_prefix(end + 1);
 	}
 	return {};
+}
+
+inline std::optional<std::string> MoQQueryValue(std::string_view target, std::string_view key)
+{
+	const auto pair = MoQQueryPair(target, key);
+	if (!pair)
+		return {};
+	const auto eq = pair->find('=');
+	return eq == pair->npos ? std::string{} : MoQFormDecode(pair->substr(eq + 1));
+}
+
+// Remove the URL credential before the first dial. Otherwise the pinned
+// client's reconnects keep using it even after a live token renewal.
+inline bool MoQPeelJwt(std::string &url, std::string &token)
+{
+	const auto base = std::string_view(url).substr(0, url.find('#'));
+	const bool unixSocket = base.size() >= 5 && (base[0] == 'u' || base[0] == 'U') &&
+				(base[1] == 'n' || base[1] == 'N') && (base[2] == 'i' || base[2] == 'I') &&
+				(base[3] == 'x' || base[3] == 'X') && base[4] == ':';
+	// unix: uses the first form-encoded path as the HTTP request target.
+	const auto path = unixSocket ? MoQQueryPair(base, "path") : std::nullopt;
+	std::string target = unixSocket ? MoQQueryValue(base, "path").value_or("") : std::string(base);
+	const auto jwt = MoQQueryPair(target, "jwt");
+	if (!jwt)
+		return true;
+	const auto credential = MoQQueryValue(target, "jwt").value();
+	const size_t start = jwt->data() - target.data();
+	const size_t end = start + jwt->size();
+	// A pair is always preceded by '?' or '&'. Keep '?' if more pairs follow.
+	const bool keepQuestion = target[start - 1] == '?' && end < target.size();
+	target.erase(keepQuestion ? start : start - 1, jwt->size() + 1);
+	if (MoQQueryPair(target, "jwt") || credential.find('\0') != credential.npos)
+		return false;
+
+	if (path) {
+		// Only the changed request target needs encoding, leaving other
+		// socket parameters and the outer fragment exactly as supplied.
+		static constexpr char hex[] = "0123456789ABCDEF";
+		std::string encoded;
+		for (unsigned char c : target) {
+			if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+			    c == '_' || c == '.' || c == '~') {
+				encoded += static_cast<char>(c);
+			} else {
+				encoded += '%';
+				encoded += hex[c >> 4];
+				encoded += hex[c & 15];
+			}
+		}
+		const size_t offset = path->find('=') + 1;
+		url.replace(path->data() - url.data() + offset, path->size() - offset, encoded);
+	} else {
+		url.replace(0, base.size(), target);
+	}
+	token = credential;
+	return true;
 }

@@ -89,10 +89,12 @@ If either is missing, see [the plugin does not appear](../docs/troubleshooting.m
 
 ## Publish
 
+**Go Live** saves MoQ as the current profile's streaming service and starts OBS's normal stream. To keep an existing service and stream key, create a new profile under **Profile → New** first. If a streaming account is connected, use a separate profile or disconnect the account in **Settings → Stream**. Choose encoders in **Settings → Output**.
+
 1. In the **MoQ** dock, set **Relay URL** to `https://cdn.moq.dev/anon`, a public test relay, and **Broadcast name** to something unique ending in `.hang`, such as `obs-CHANGE-ME.hang`. Anyone who knows the name can watch.
 2. Leave **Publish token** empty for this relay. Other relays may need one. Pasting a URL that contains `?jwt=` moves its token into this field.
-3. Click **Go Live** and wait for `● Connected`.
-4. [Check playback](../README.md#check-playback) from the viewer's side.
+3. Click **Go Live**. If OBS asks to replace the profile's streaming service, confirm only if you want to overwrite it. Wait for `● Connected`.
+4. [Check playback](../README.md#check-playback) from the viewer's side. End the stream with **Stop** in the dock or **Stop Streaming** in OBS.
 
 [Broadcast names](../README.md#broadcast-names) explains how the URL and name combine. If the status shows an error, look it up in [Troubleshooting](../docs/troubleshooting.md#the-connection-fails-or-keeps-reconnecting).
 
@@ -112,7 +114,7 @@ Scripts can drive the plugin over OBS's built-in obs-websocket 5 server. Web pag
 
 Always send all three service settings, with `""` for an empty one. OBS keeps the old value of any setting you leave out, so a token for one relay could go to another.
 
-Use an encrypted `server` URL, such as `https://`, whenever you set a token. Check it in your script: do not count on OBS to refuse a cleartext one.
+Use an encrypted `server` URL, such as `https://`, whenever you set a token. The MoQ output rejects a bearer token on a cleartext relay URL.
 
 ## Building from source
 

@@ -58,6 +58,7 @@ bool g_capture_ok = true;
 bool g_missing_codec = false;
 int g_initialize = 0;
 std::atomic<int> g_output_refs{0};
+std::atomic<bool> g_output_active{false};
 // Signals that reached OBS after the output was destroyed, which is a use after free.
 std::atomic<int> g_signals_after_destroy{0};
 std::atomic<bool> g_destroyed{false};
@@ -138,6 +139,11 @@ obs_service_t *obs_output_get_service(const obs_output_t *)
 bool obs_output_can_begin_data_capture(const obs_output_t *, uint32_t)
 {
 	return true;
+}
+
+bool obs_output_active(const obs_output_t *)
+{
+	return g_output_active;
 }
 
 bool obs_output_initialize_encoders(obs_output_t *, uint32_t)
@@ -400,6 +406,7 @@ void reset(std::string url)
 	g_begin_capture = 0;
 	g_capture_ok = true;
 	g_initialize = 0;
+	g_output_active = false;
 	g_missing_codec = false;
 	g_settings_ok = true;
 	g_settings_error.clear();
@@ -1413,6 +1420,21 @@ int main()
 		if (high && low) {
 			CHECK(high->second == low->second - 1);
 			auto broadcast = relayBroadcast(relay);
+			auto initial = relayCatalog(broadcast, [&](const moq::Catalog &catalog) {
+				return catalog.video.find(high->first) != catalog.video.end() &&
+				       catalog.video.find(low->first) != catalog.video.end();
+			});
+			CHECK(initial.has_value());
+			if (initial) {
+				auto high_entry = initial->video.find(high->first);
+				auto low_entry = initial->video.find(low->first);
+				CHECK(high_entry != initial->video.end() && high_entry->second.bitrate.has_value());
+				CHECK(low_entry != initial->video.end() && low_entry->second.bitrate.has_value());
+				if (high_entry != initial->video.end() && low_entry != initial->video.end()) {
+					CHECK(high_entry->second.bitrate.value_or(0) == 8'000'000);
+					CHECK(low_entry->second.bitrate.value_or(0) == 2'000'000);
+				}
+			}
 
 			MoQOutputStatsTest::Retarget(o, VIDEO_ENCODER, moq::RateTarget::kDisabled{});
 			auto disabled = relayCatalog(broadcast, [&](const moq::Catalog &catalog) {
@@ -1661,9 +1683,8 @@ int main()
 		CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
 		CHECK(signalAt(0).begin_capture_at == 1);
 		CHECK(signalAt(0).last_error.find("url") != std::string::npos);
-		int code = 0;
 		std::string reason;
-		o.CopyLastFailure(&code, &reason);
+		o.CopyLastFailure(&reason);
 		CHECK(!reason.empty());
 		CHECK(!o.IsLiveSession());
 		// The failure retired the attempt, so nothing it queued can report again.
@@ -1703,9 +1724,8 @@ int main()
 		// Still reconnecting rather than failed, so this is the reconnect path.
 		CHECK(o.IsLiveSession());
 		CHECK(signalCount() == 0);
-		int code = 0;
 		std::string reason;
-		o.CopyLastFailure(&code, &reason);
+		o.CopyLastFailure(&reason);
 		CHECK(!reason.empty());
 		CHECK(reason != "offline");
 		o.Stop();
@@ -1729,9 +1749,8 @@ int main()
 		CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
 		CHECK(signalAt(0).begin_capture_at == 1);
 		CHECK(!signalAt(0).last_error.empty());
-		int code = 0;
 		std::string reason;
-		o.CopyLastFailure(&code, &reason);
+		o.CopyLastFailure(&reason);
 		CHECK(reason == signalAt(0).last_error);
 		CHECK(!o.IsLiveSession());
 		// The failure retired the attempt, so nothing it queued can report again.
@@ -1816,11 +1835,13 @@ int main()
 		CHECK(o.PresentToken("fresher"));
 		// The default protocol carries no in-band AUTH, so the relay's refusal is
 		// kept for the dock while the stream stays up.
-		CHECK(WaitFor([&] { return !o.TokenRefusal().empty(); }));
+		CHECK(WaitFor([&] { return o.PollToken().state == MoQTokenPresentation::State::Refused; }));
+		CHECK(!o.PollToken().reason.empty());
 		CHECK(o.IsLiveSession());
 		CHECK(signalCount() == 0);
 		o.Stop();
 		CHECK(!o.PresentToken("late"));
+		CHECK(o.PollToken().state == MoQTokenPresentation::State::Idle);
 	}
 	printf("present a token mid-stream: ok\n");
 
@@ -1859,6 +1880,19 @@ int main()
 	}
 	CHECK(signalCount() == 0);
 	printf("failed capture rolls back and destroy never signals: ok\n");
+
+	{
+		// A delayed output invokes the callback after it is already active. The
+		// callback must signal an error instead of leaving that output active.
+		reset("https://relay");
+		g_capture_ok = false;
+		g_output_active = true;
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(!o.Start());
+		CHECK(signalCount() == 1);
+		CHECK(signalAt(0).code == OBS_OUTPUT_ERROR);
+	}
+	printf("delayed-start rejection stops the active output: ok\n");
 
 	{
 		TestRelay relay(false);

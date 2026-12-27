@@ -3,6 +3,7 @@
 #include "moq-encoder-latency.h"
 #include "moq-settings.h"
 #include "moq-guard.h"
+#include "moq-url.h"
 
 #ifdef MOQ_FRONTEND_API
 #include <obs-frontend-api.h>
@@ -14,18 +15,34 @@
 const char *audio_codecs[] = {"aac", "opus", nullptr};
 const char *video_codecs[] = {"h264", "hevc", "av1", nullptr};
 
-MoQService::MoQService(obs_data_t *settings, obs_service_t *) : server(), path(), token()
+MoQService::MoQService(obs_data_t *settings, obs_service_t *)
 {
+	// libobs creates services without calling get_defaults.
+	Defaults(settings);
 	Update(settings);
 }
 
 void MoQService::Update(obs_data_t *settings)
 {
-	// Show the effective idle timeout mode in the properties page.
+	// OAuthStreamKey can edit the shared settings before Auth::Save.
+	// Keep the original path (including an empty one) and refuse the start.
+	if (startup != Startup::Idle && path != MoQString(settings, "key")) {
+		startup = Startup::Refused;
+		obs_data_set_string(settings, "key", path.c_str());
+		LOG_WARNING("Disconnect the streaming account before going live with MoQ");
+		return;
+	}
 	MoQSettings::Migrate(settings);
 	server = MoQString(settings, "server");
 	path = MoQString(settings, "key");
 	token = MoQString(settings, "bearer_token");
+	invalid_url_credentials = token.empty() && !MoQPeelJwt(server, token);
+	if (invalid_url_credentials) {
+		LOG_WARNING("Relay URL contains an invalid or duplicate jwt parameter");
+	} else if (server != MoQString(settings, "server")) {
+		obs_data_set_string(settings, "server", server.c_str());
+		obs_data_set_string(settings, "bearer_token", token.c_str());
+	}
 }
 
 obs_properties_t *MoQService::Properties()
@@ -96,7 +113,7 @@ const char *MoQService::GetConnectInfo(enum obs_service_connect_info type)
 
 bool MoQService::CanTryToConnect()
 {
-	return !server.empty();
+	return startup != Startup::Refused && !invalid_url_credentials && !server.empty();
 }
 
 void register_moq_service()
@@ -105,7 +122,7 @@ void register_moq_service()
 
 	info.id = "moq_service";
 	info.get_name = [](void *) -> const char * {
-		return "MoQ (Debug)";
+		return "MoQ";
 	};
 	info.create = [](obs_data_t *settings, obs_service_t *service) -> void * {
 		return settings && service ? MoQGuard([&] { return new MoQService(settings, service); }) : nullptr;

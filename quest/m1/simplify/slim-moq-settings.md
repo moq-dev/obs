@@ -19,15 +19,12 @@ Steps:
   - Drop `MoQSettings::Migrate` / `AddProperties` / `Defaults`.
 - In `plugin/src/moq-output.cpp`:
   - Read `insecure_tls`, `keylog`, and non-empty `protocol_version` directly from `service_settings` onto `moq::ClientConfig` (`config.tls.insecure`, `config.quic.keylog`, `config.versions`); rely on `moq::Client::init(config)` to surface any invalid version string.
-- In `plugin/src/moq-dock.cpp` / `.h`:
-  - Remove `advancedButton`, `advanced` `OBSDataAutoRelease`, `OpenAdvanced()`, `MoQHintLabel` dependency, and `advanced` JSON load/save (keeps `MoQHintLabel` out of `moq-advanced-dialog.h`; if `MoQDock` still exists before `thin-moq-dock.md` lands, inline plain `QLabel`s or a tiny local helper).
 - Update `plugin/test/moq-output-test.cpp` (drop the `MoQSettings::Configure` stub; test `insecure_tls`, `keylog`, invalid `protocol_version`, and verify legacy `advanced=false, tls_disable_verify=true` leaves `config.tls.insecure` false) and document the breaking settings removal and key rename in `plugin/MIGRATE.md`.
 - File a follow-up issue on `moq-dev/moq` in PR `## Follow-ups` so `doc/bin/obs.md` updates once this merges (replacing closed [moq-dev/moq#13831](https://github.com/moq-dev/moq/issues/13831)).
 - Validate with `just ci` and `just plugin test` (TSan).
 
-Public API: breaking removal of 18 advanced `moq_service` / `dock.json` settings keys and the dock's Advanced dialog (documented in `plugin/MIGRATE.md`). Wire: none.
+Public API: breaking removal of legacy advanced `moq_service` settings keys (documented in `plugin/MIGRATE.md`). Wire: none.
 
 ## Related
 
-- [Replace MoQDock's parallel streaming engine with OBS's native streaming service](/quest/m1/simplify/thin-moq-dock.md) - removes remaining dock UI around `advancedButton`
 - [Deduplicate libobs unit-test stubs into one shared header](/quest/m1/simplify/plugin-test-stubs.md) - touches test stubs

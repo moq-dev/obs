@@ -10,7 +10,7 @@ Migrated from `moq-dev/moq` (`quest/m3/obs-moq-video/adapter.md`).
 
 Decided 2026-12-12 (maintainer, /quest-run): apply the pre-start advisor's revision: build a synchronous adapter twinning `moq_opus` over `moq::VideoEncoder`, pin the output/rate/keyframe/header contracts, and cut GPU texture input, device loss, and runtime resize into a separate follow-up quest.
 
-Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ drop `OBS_ENCODER_CAP_INTERNAL` on `moq_h264`/`moq_hevc` (matching `moq_opus` in [Replace MoQDock's parallel streaming engine with OBS's native streaming service](/quest/m1/simplify/thin-moq-dock.md)) so users select MoQ encoders directly in OBS **Settings → Output** instead of adding a third mode to `MoQDock` (rejected: keeping `OBS_ENCODER_CAP_INTERNAL` behind a dock toggle).
+Decided 2026-12-24 (maintainer, `/quest-plan`): ✅ drop `OBS_ENCODER_CAP_INTERNAL` on `moq_h264`/`moq_hevc` (matching `moq_opus` in [the thin dock](https://github.com/moq-dev/obs/pull/131)) so users select MoQ encoders directly in OBS **Settings → Output** instead of adding a third mode to `MoQDock` (rejected: keeping `OBS_ENCODER_CAP_INTERNAL` behind a dock toggle).
 
 1. **Upstream status & pin bump (verified 2026-12-12 against pinned `moq-dev/moq` `31f8d02d` / `moq-ffi-default 0.22.3` and `main`).**
    - `moq::VideoEncoder` (`rs/moq-ffi/src/video.rs`) is already exposed with `open(VideoEncoderInput, VideoEncoderOutput)`, `encode(VideoFrame)`, `receive()`, `cut()`, `set_bitrate(uint64_t)`, and `flush()`.
@@ -57,5 +57,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Strip OBS vendor-encoder rate-control and latency reverse-engineering](/quest/m1/obs-moq-video/strip-obs-encoder-tuning.md) - removes OBS vendor-encoder tuning once `moq_h264`/`moq_hevc` ship
-- [Replace MoQDock's parallel streaming engine with OBS's native streaming service](/quest/m1/simplify/thin-moq-dock.md) - drops the dock's Encoding tab and unhides `moq_opus` in Settings → Output
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - replaces the `flake.nix` `moq` + `moq-ffi` pin once `cpp-v*` archives publish

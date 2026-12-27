@@ -39,17 +39,19 @@ If it is not listed there, open **Help → Log Files → View Current Log** and 
 
 ## The connection fails or keeps reconnecting
 
-| Dock status | Meaning and fix |
+| Dock message | Meaning and fix |
 | --- | --- |
-| `Relay URL is required` | Enter the relay URL, such as `https://cdn.moq.dev/anon`. |
-| `Could not reach the relay` | Wrong host or port, DNS failure, or a relay that is down. For an `http://` URL, the relay's certificate fingerprint could not be fetched. |
-| `Timed out reaching the relay` | A firewall is dropping traffic, or the port is wrong. See [UDP is blocked](#udp-is-blocked). |
-| `Could not trust the relay certificate` | See [Self-signed certificates](#self-signed-certificates). |
-| `Connect failed · the relay did not accept the session` | The server answered but did not start a MoQ session. Check that the URL is a MoQ relay, and set **Protocol version** back to automatic if you changed it. |
-| `Relay request limit reached` | Publish fewer tracks, or ask the relay's operator to raise the limit. |
-| `Unauthorized` or `Forbidden` | See [The relay refuses the token](#the-relay-refuses-the-token). |
+| `A valid relay URL is required` | Include the scheme, for example `https://cdn.moq.dev/anon`. |
+| `Disconnect streaming account` | The profile has a connected account (`Auth/Type` is set). Create a new profile under **Profile → New** or disconnect the account in **Settings → Stream**. |
+| `Disable Enhanced Broadcasting` | Turn off **Enhanced Broadcasting** (`Stream1/EnableMultitrackVideo`) in **Settings → Stream** and apply the change, or use a separate profile. OBS can otherwise log the full relay URL during RTMP setup. |
+| `Replace streaming service` | **Go Live** saves MoQ over the current service. Choose **No** and create a new profile to keep the old service and key. |
+| `Another streaming service is active` | Stop the current stream in OBS before using the MoQ dock. |
+| `OBS did not activate the MoQ output` | Check the relay URL, service, and encoders under **Settings → Output**. Open **Help → Log Files → View Current Log** for the OBS error. |
+| `Reconnecting…` | The relay connection dropped. Check the network and the error shown alongside the status. |
 
-If the first connection fails, the stream stops: fix the cause and go live again. After a drop, the plugin keeps retrying until you stop it.
+The dock displays the error from OBS or the relay directly. For a timeout, check the host, port, DNS and [UDP access](#udp-is-blocked). For a certificate error, see [Self-signed certificates](#self-signed-certificates). For an authorization error, see [The relay refuses the token](#the-relay-refuses-the-token).
+
+If the first connection fails, fix the cause and go live again. After a drop, the plugin retries until you stop it by default. To change advanced connection settings, use the [MoQ service settings](../plugin/MIGRATE.md#thin-moq-dock).
 
 ### UDP is blocked
 
@@ -63,23 +65,24 @@ The dock's `Dial` line shows only the URL's scheme, not the transport in use. To
 | `using WebSocket fallback`, `transport=websocket` | UDP is blocked or slow to answer |
 | `QUIC reachable again; leaving the WebSocket fallback` | Recovered |
 
-Allow outbound UDP to the relay's port to restore QUIC. If neither transport connects, check that **WebSocket fallback** is still on in the advanced settings and that the relay accepts WebSocket.
+Allow outbound UDP to the relay's port to restore QUIC. If neither transport connects, check that the relay accepts WebSocket. The MoQ service enables fallback by default. If `advanced` is `true`, check that `websocket_enabled` is `true` in the profile's `service.json` or through obs-websocket.
 
 ### Self-signed certificates
 
 - **Local relay:** use `http://localhost:4443`. The `http://` scheme fetches the generated certificate's fingerprint and trusts it. `https://` to the same relay fails.
-- **Another relay with its own certificate:** in the advanced settings, set **Certificate fingerprint** or **Root certificate**.
-- **Skip certificate verification** accepts any certificate. Use it only for development.
+- **Another relay with its own certificate:** in the MoQ service settings, set `advanced` to `true` and supply a certificate fingerprint (`tls_fingerprint`) or a root certificate (`tls_root`).
+- Setting both `advanced` and `tls_disable_verify` to `true` accepts any certificate. Use it only for development.
 
 ### TLS key log is on
 
-With **TLS key log** on, connecting fails unless OBS was started with `SSLKEYLOGFILE` set to a file path. Turn the option off, or set the variable and restart OBS.
+With **TLS key log** on (`advanced: true` and `quic_keylog: true` on the service, or **TLS key log** in source properties), connecting fails unless OBS was started with `SSLKEYLOGFILE` set to a file path. Turn the option off, or set the variable and restart OBS.
 
 ## The relay refuses the token
 
 | Message | Fix |
 | --- | --- |
-| `Unauthorized` | The token is missing, wrong, or expired. Get a new one. The dock shows expired tokens this way too; detailed logs say `authorization token expired`. |
+| `Unauthorized` or `authorization token expired` | The token is missing, wrong, or expired. Get a new one. |
+| `Connected · new token not in use` | Check the reason in the dock's stats. Enter a valid replacement in **Publish token** and press Enter to renew it while live. |
 | `Forbidden` | The token is valid but does not cover this path. Compare the [full broadcast path](../README.md#broadcast-names) with what the token allows, including permission to publish or watch. |
 | `Publish token requires an encrypted relay URL` or `Bearer token requires a secure relay URL` | Over `http://`, `ws://`, or `tcp://`, others could read the token. Use `https://`. For a local relay, allow anonymous access and leave the token empty. |
 | `Remove the URL's jwt parameter before setting a bearer token` | Give the token once: in the token field or as `?jwt=` in the URL, not both. |

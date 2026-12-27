@@ -35,7 +35,7 @@ compile:
 ci preset="":
     cmake --fresh --preset "$(sh/preset.sh '{{ preset }}')" -UMOQ_LOCAL -UMOQ_FFI_DIR -DCMAKE_BUILD_TYPE=Release
     cmake --build --preset "$(sh/preset.sh '{{ preset }}')"
-    sh/unit.sh
+    sh/unit.sh plain dock
 
 # Unit-test the plugin sources against stubbed libobs and ffmpeg and the real
 # moq-ffi, under ThreadSanitizer.

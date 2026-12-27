@@ -7,7 +7,8 @@ Facts to get right:
 - A relay URL and a broadcast name join into one path: `https://relay/anon` + `me.hang` is the same broadcast as `https://relay/anon/me.hang` with no name. Publisher and viewer must match exactly. End names in `.hang`; nothing adds it.
 - `https://cdn.moq.dev/anon` is a public test relay. Pick a unique name and send nothing private.
 - OBS reporting "live" does not prove that viewers receive media. Always run a playback check.
-- Give a token once, in the token field or as `?jwt=`, and only with an encrypted relay URL. Never send one over `http://`, `ws://`, or `tcp://`, and do not count on OBS to refuse.
+- **MoQ → Go Live** saves the current profile's streaming service and starts OBS streaming. Use a new profile to keep another service or stream key. A connected streaming account (`Auth/Type` set) or Enhanced Broadcasting (`Stream1/EnableMultitrackVideo` enabled) blocks Go Live.
+- Give a token once, in the token field or as `?jwt=`, and only with an encrypted relay URL. Never send one over `http://`, `ws://`, or `tcp://`. The dock and MoQ output reject cleartext publish tokens. For a MoQ source, use the explicit bearer field so the plugin can enforce that check.
 - This repository has not published a plugin build. Build it from source, as the plugin README describes.
 
 ## Components

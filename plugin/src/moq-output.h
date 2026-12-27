@@ -68,9 +68,10 @@ public:
 	// The route's identity for this Start(), kept through session reconnects; empty when stopped.
 	std::string GetIdentity();
 
-	// Most recent connect/reconnect failure for this Start(), or empty when none.
-	// Thread-safe; the dock polls this while connecting, while reconnecting, and on stop.
-	void CopyLastFailure(int *code, std::string *reason);
+	// Most recent connect/reconnect failure for this Start(), verbatim from moq::Error,
+	// or empty when none. Thread-safe; the dock polls this while connecting, while
+	// reconnecting, and on stop.
+	void CopyLastFailure(std::string *reason);
 
 	// The bitrate the video encoders follow the bandwidth grant at, summed over
 	// every encoder that follows, beside the configured rate that caps it. A rung
@@ -84,11 +85,9 @@ public:
 
 	// Replace the session's tokens with a fresh publish token, presented without
 	// reconnecting and on every reconnect; the one it replaces is withdrawn once the
-	// relay answers. False when there is no session yet. The answer is logged, and a
-	// refusal is kept for TokenRefusal(); a session without in-band AUTH refuses it.
+	// relay answers. False when there is no session yet.
 	bool PresentToken(const std::string &token);
-	// Why the relay refused the token PresentToken() last presented, or empty.
-	std::string TokenRefusal();
+	MoQTokenPresentation::Status PollToken();
 
 private:
 	friend struct MoQOutputStatsTest;
@@ -219,9 +218,8 @@ private:
 	float SampleLoss(const moq::ConnectionStats &stats);
 	std::string url;
 	std::string identity;
-	int last_failure_code = 0;
 	std::string last_failure_reason;
-	MoQTokenRefusal token_refusal;
+	MoQTokenPresentation presentation;
 
 	// Written on the worker, read by GetConnectTime().
 	std::atomic<int> connect_time_ms{0};

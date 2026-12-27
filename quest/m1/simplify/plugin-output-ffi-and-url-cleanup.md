@@ -9,7 +9,7 @@ Non-goals: introducing a shared C++ session-runner abstraction across `MoQOutput
 ## Plan
 
 Decided 2026-12-26 (W8-P6 audit, post-prune):
-- Remove `MoQOutput::recv_bandwidth` and `GetIdentity()` outright once `thin-moq-dock` lands: holding `session->recv_bandwidth()` on a publish-only output actively holds receive-estimate probe demand on the MoQ connection (`rs/moq-ffi/src/session.rs`) and polls `receive->rate()` every second for `estimated_recv_rate_*` fields whose only consumer (`recvSpark`) is deleted by `thin-moq-dock`.
+- Remove `MoQOutput::recv_bandwidth` and `GetIdentity()` outright: holding `session->recv_bandwidth()` on a publish-only output actively holds receive-estimate probe demand on the MoQ connection (`rs/moq-ffi/src/session.rs`) and polls `receive->rate()` every second for `estimated_recv_rate_*` fields that the thin dock no longer displays.
 - Cache `connects` from `MoQOutput::OnState()` instead of calling `current->state()` again inside `TryGetConnectionStats()` via `GetReconnectCount()` (while continuing to read `raw.version` from `current->stats()` alongside RTT and byte counters so stats remain from one coherent snapshot), eliminating both a redundant FFI `RustBuffer` round-trip and a mutex-release race where stats and reconnect count could come from different sessions.
 - Consolidate C++ relay URL validation and redaction into `plugin/src/moq-url.h` (folding `moq-dial.h` if still present) instead of maintaining separate copies across output, source, and `MoQDock`.
 
@@ -19,7 +19,7 @@ Steps:
    - Add `MoQDialScheme(std::string_view url)`, `MoQIsCleartextScheme(std::string_view scheme)`, and `MoQValidateRelayUrl(std::string_view url, std::string_view token)` (returning an empty string when valid, or an actionable error message) to `plugin/src/moq-url.h`:
      - Enforce one normalized scheme allowlist (`http`, `https`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, `unix`).
      - When `token` is non-empty, refuse missing/malformed schemes, cleartext schemes (`http`, `ws`, `tcp`), and any `?jwt=` query parameter (including `unix://`'s `path` query target decoded via `MoQQueryValue`).
-   - Replace the duplicated scheme/token checks in `MoQOutput::Start()` and `moq_source_dial()`, replace `MoQOutput`'s local `DialSchemeLabel`, and replace `MoQDock`'s `QUrl` cleartext check (plus any `RedactRelay`/`RedactBroadcast` helpers introduced when `thin-moq-dock` lands, adding `MoQRedactBroadcast` in `moq-url.h` only if `thin-moq-dock` introduces a caller) with `moq-url.h`.
+   - Replace the duplicated scheme/token checks in `MoQOutput::Start()` and `moq_source_dial()`, replace `MoQOutput`'s local `DialSchemeLabel`, and replace `MoQDock`'s `QUrl` cleartext check (plus the dock's relay and broadcast redaction helpers) with `moq-url.h`.
    - Delete `plugin/src/moq-dial.h` and `plugin/test/moq-dial-test.cpp` if not already removed by [Delete dead ingest sink wrappers, unimplemented required flag, and hand-rolled TestEncoder](/quest/m1/simplify/dead-code-and-test-encoder.md).
 
 2. **Drop dead and redundant `MoQOutput` FFI calls (`plugin/src/moq-output.h`, `plugin/src/moq-output.cpp`).**
@@ -32,10 +32,6 @@ Steps:
    - Run `just ci`, `just plugin test` (TSan), and `nix develop .#obs --command just plugin ci`.
 
 Public API: none (internal plugin C++ helpers and `MoQOutput` methods). Wire: publish-only `MoQOutput` sessions stop holding `session->recv_bandwidth()` probe demand.
-
-## Required
-
-- [Replace MoQDock's parallel streaming engine with OBS's native streaming service](/quest/m1/simplify/thin-moq-dock.md) - removes `recvSpark` and `GetIdentity()` callers and rewrites `plugin/src/moq-dock.cpp`
 
 ## Related
 
