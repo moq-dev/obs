@@ -2,9 +2,9 @@
 #include <obs.hpp>
 
 #include "moq-output.h"
+
 #include "moq-guard.h"
 #include "moq-implementation.h"
-#include "moq-settings.h"
 #include "moq-url.h"
 #include "logger.h"
 
@@ -189,27 +189,25 @@ bool MoQOutput::Start()
 		return reject("Failed to create broadcast: " + next_route.error().to_string());
 	auto next_broadcast = (*next_route)->broadcast();
 
-	// Advanced settings live on the service alongside the URL and path. With the group
-	// switched off the client keeps the library defaults.
 	config.publish = next_origin;
 	config.implementation = MoQImplementation();
 	OBSDataAutoRelease service_settings = obs_service_get_settings(service);
-	std::string invalid = MoQSettings::Configure(service_settings, config);
-	std::shared_ptr<moq::Client> client;
-	if (invalid.empty()) {
-		if (auto init = moq::Client::init(config))
-			client = *init;
-		else
-			invalid = init.error().to_string();
-	}
+	config.tls.insecure = obs_data_get_bool(service_settings, "insecure_tls");
+	// It stays set when the relay URL changes, and nothing in OBS shows it.
+	if (config.tls.insecure)
+		LOG_WARNING("insecure_tls is on: accepting any relay certificate");
+	config.quic.keylog = obs_data_get_bool(service_settings, "keylog");
+	if (const std::string version = MoQString(service_settings, "protocol_version"); !version.empty())
+		config.versions = {version};
+	auto client = moq::Client::init(config);
 	if (!client)
-		return reject("Invalid advanced MoQ settings: " + invalid, OBS_OUTPUT_CONNECT_FAILED);
+		return reject("Invalid MoQ service settings: " + client.error().to_string(), OBS_OUTPUT_CONNECT_FAILED);
 
 	if (!obs_output_initialize_encoders(output, 0))
 		return reject("Failed to initialize encoders");
 
 	auto next = std::make_shared<Attempt>();
-	next->client = client;
+	next->client = *client;
 	next->url = server;
 
 	LOG_INFO("Connecting to MoQ server: %s", MoQRedactUrl(server).c_str());

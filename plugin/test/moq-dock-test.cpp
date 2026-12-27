@@ -294,6 +294,16 @@ int main(int argc, char **argv)
 		config_remove_value(profile, "SimpleOutput", "StreamEncoder");
 	}
 	filename = dir.filePath("dock.json").toStdString();
+	obs_properties_t *props = MoQService::Properties();
+	for (auto name : {"insecure_tls", "keylog"})
+		assert(obs_property_get_type(obs_properties_get(props, name)) == OBS_PROPERTY_BOOL);
+	// Automatic, then every version the library offers.
+	obs_property_t *versions = obs_properties_get(props, "protocol_version");
+	assert(obs_property_list_item_count(versions) == moq::versions().size() + 1);
+	assert(std::string(obs_property_list_item_string(versions, 0)).empty());
+	assert(obs_property_list_item_string(versions, 1) == moq::versions().front());
+	obs_properties_destroy(props);
+
 	OBSDataAutoRelease initial = obs_data_create();
 	obs_data_set_string(initial, "server", "rtmp://other");
 	current = OBSServiceAutoRelease(obs_service_create("rtmp_common", "test", initial, nullptr));
@@ -444,7 +454,8 @@ int main(int argc, char **argv)
 	recording.active = true;
 	button->click();
 	assert(stream.active && stream.service == current.Get() && button->text() == "Stop");
-	assert(obs_data_get_bool(current.Get()->settings, "websocket_enabled"));
+	assert(obs_data_has_default_value(current.Get()->settings, "insecure_tls"));
+	assert(!obs_data_get_bool(current.Get()->settings, "insecure_tls"));
 	recording.active = false;
 	frontendActive = true;
 	Event(OBS_FRONTEND_EVENT_STREAMING_STARTED);

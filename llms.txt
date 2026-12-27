@@ -44,7 +44,7 @@ moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts 
 
 - Stream service: `SetStreamServiceSettings` with `streamServiceType: "moq_service"` and `streamServiceSettings` keys `server` (relay URL), `key` (broadcast name), `bearer_token`. Then `StartStream`. Always send all three, with `""` for an empty one: OBS keeps the old value of any key left out, which could send one relay's token to another.
 - Source: `CreateInput` with `inputKind: "moq_source"` and `inputSettings` keys `url`, `broadcast`, `bearer_token` (optional), `quic_keylog`.
-- Advanced service keys apply only when `advanced` is `true`. Keys: `version`, `bind`, `connect_timeout_ms`, `failover_delay_ms`, `tls_disable_verify`, `tls_fingerprint`, `tls_root`, `tls_host_name`, `backoff_initial_ms`, `backoff_max_ms`, `backoff_timeout_ms`, `quic_congestion_control`, `quic_max_streams`, `quic_idle_timeout`, `quic_idle_timeout_ms`, `quic_keep_alive_ms`, `quic_gso`, `quic_mtu_discovery`, `quic_qlog`, `quic_keylog`, `websocket_enabled`, `websocket_delay_ms`. Their meanings and defaults are in [moq-settings.cpp](plugin/src/moq-settings.cpp).
+- Optional debug keys on the stream service, with no UI: `insecure_tls` (bool, accepts any certificate, development only), `keylog` (bool, needs `SSLKEYLOGFILE` set when OBS starts), `protocol_version` (string, `""` offers every version). They stay set until you change them, even if `server` changes. No other connection setting exists.
 - Codecs: H.264, HEVC, AV1; AAC, Opus. The output needs both video and audio.
 
 ## `@moq/obs` API

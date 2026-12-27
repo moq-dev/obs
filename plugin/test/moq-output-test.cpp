@@ -32,7 +32,6 @@
 #include <obs-module.h>
 
 #include "moq-output.h"
-#include "moq-settings.h"
 #include "obs-stub.h"
 #include "moq-test-relay.h"
 #include "moq-url.h"
@@ -77,11 +76,9 @@ uint32_t g_encoder_caps = OBS_ENCODER_CAP_DYN_BITRATE;
 using Update = std::tuple<obs_encoder_t *, std::string, long long>;
 std::mutex g_updates_mutex;
 std::vector<Update> g_updates;
-std::atomic<bool> g_settings_ok{true};
 // How many times Start() or a retune rewrote an encoder's settings.
 std::atomic<int> g_update_calls{0};
-// A reason Configure reports itself, for a setting the config cannot express.
-std::string g_settings_error;
+obs_data::Values g_service_settings;
 // Lets a test run something inside obs_output_signal_stop, standing in for a
 // frontend that stops the output straight from the signal handler.
 std::function<void()> g_on_signal;
@@ -180,7 +177,9 @@ const char *obs_service_get_connect_info(const obs_service_t *, uint32_t type)
 
 obs_data_t *obs_service_get_settings(const obs_service_t *)
 {
-	return obs_data_create();
+	auto *settings = obs_data_create();
+	settings->values = g_service_settings;
+	return settings;
 }
 
 obs_encoder_t *obs_output_get_video_encoder2(const obs_output_t *, size_t idx)
@@ -307,20 +306,6 @@ void obs_encoder_release(obs_encoder_t *) {}
 
 } // extern "C"
 
-// Stands in for the advanced settings: reconnect fast, so a dropped session is
-// back within a test's patience. An unparseable bind address is what moq-ffi refuses
-// when it builds the client.
-namespace MoQSettings {
-std::string Configure(obs_data_t *, moq::ClientConfig &config)
-{
-	if (!g_settings_ok)
-		config.bind = "not an address";
-	config.backoff.initial = std::chrono::milliseconds(10);
-	config.backoff.max = std::chrono::milliseconds(50);
-	return g_settings_error;
-}
-} // namespace MoQSettings
-
 // -------------------------------------------------------------------- tests
 
 namespace {
@@ -371,8 +356,7 @@ void reset(std::string url)
 	g_initialize = 0;
 	g_output_active = false;
 	g_missing_codec = false;
-	g_settings_ok = true;
-	g_settings_error.clear();
+	g_service_settings.clear();
 	g_rate_control = "CBR";
 	g_video_kbps = 8000;
 	g_low_kbps = 2000;
@@ -598,6 +582,8 @@ std::vector<Update> updates()
 
 int main()
 {
+	// Before any thread starts: the key log test needs the variable missing.
+	unsetenv("SSLKEYLOGFILE");
 	register_moq_output();
 	CHECK(g_info.get_congestion && g_info.get_dropped_frames);
 	CHECK(g_info.get_congestion(nullptr) == 0 && g_info.get_dropped_frames(nullptr) == 0);
@@ -1530,10 +1516,13 @@ int main()
 	}
 	printf("stop drains the session: ok\n");
 
-	// Invalid advanced settings refuse the start before any capture begins.
-	{
+	// Settings moq-ffi refuses fail the start before any capture begins.
+	for (bool keylog : {false, true}) {
 		reset(BAD_URL);
-		g_settings_ok = false;
+		if (keylog)
+			g_service_settings["keylog"] = true;
+		else
+			g_service_settings["protocol_version"] = "moq-bogus-99";
 		g_rate_control = "CRF";
 		MoQOutput o(nullptr, OUTPUT);
 		CHECK(!o.Start());
@@ -1541,20 +1530,58 @@ int main()
 		CHECK(g_initialize == 0 && g_update_calls == 0);
 		CHECK(signalCount() == 1);
 		CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
-		CHECK(signalAt(0).last_error.find("bind") != std::string::npos);
+		CHECK(signalAt(0).last_error.find(keylog ? "SSLKEYLOGFILE" : "moq-bogus-99") != std::string::npos);
 	}
+	printf("invalid service settings: ok\n");
+
+	// Over https:// nothing vouches for the relay's generated certificate, so only
+	// insecure_tls connects.
 	{
-		reset(BAD_URL);
-		g_settings_error = "unknown congestion control: fast";
+		TestRelay relay;
+		reset(relay.Url("https"));
+		g_service_settings["insecure_tls"] = true;
 		MoQOutput o(nullptr, OUTPUT);
-		CHECK(!o.Start());
-		CHECK(g_begin_capture == 0);
-		CHECK(g_initialize == 0 && g_update_calls == 0);
-		CHECK(signalCount() == 1);
-		CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
-		CHECK(signalAt(0).last_error.find("congestion") != std::string::npos);
+		CHECK(o.Start());
+		CHECK(WaitFor([&] { return o.IsLiveSession(); }));
+		CHECK(signalCount() == 0);
+		o.Stop();
 	}
-	printf("invalid advanced settings: ok\n");
+	// The retired keys do nothing, whatever their old "advanced" gate says: a profile that
+	// had them switched off must not lose verification or fail its start on upgrade.
+	for (bool advanced : {false, true}) {
+		TestRelay relay;
+		reset(relay.Url("https"));
+		g_service_settings = {{"advanced", advanced}, {"tls_disable_verify", true}, {"quic_keylog", true}};
+		g_service_settings["version"] = "moq-bogus-99";
+		MoQOutput o(nullptr, OUTPUT);
+		CHECK(o.Start());
+		CHECK(WaitFor([] { return signalCount() == 1; }));
+		CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
+		CHECK(relay.Accepted() == 0);
+	}
+	printf("insecure_tls alone skips verification: ok\n");
+
+	// protocol_version offers only the named version.
+	{
+		const auto versions = moq::versions();
+		CHECK(versions.size() > 1);
+		for (const auto &version : {versions.front(), versions.back()}) {
+			TestRelay relay(true, {versions.back()});
+			reset(relay.Url());
+			g_service_settings["protocol_version"] = version;
+			MoQOutput o(nullptr, OUTPUT);
+			CHECK(o.Start());
+			if (version == versions.back()) {
+				CHECK(WaitFor([&] { return o.IsLiveSession(); }));
+				CHECK(signalCount() == 0);
+				o.Stop();
+			} else {
+				CHECK(WaitFor([] { return signalCount() == 1; }));
+				CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
+			}
+		}
+	}
+	printf("protocol_version pins the handshake: ok\n");
 
 	// Invalid URLs fail before capture, with moq-ffi's reason attached.
 	{

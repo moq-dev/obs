@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "moq-service.h"
-#include "moq-settings.h"
+
 #include "moq-guard.h"
 #include "moq-url.h"
+
+#include <moq/moq.hpp>
 
 #ifdef MOQ_FRONTEND_API
 #include <obs-frontend-api.h>
 #include <util/config-file.h>
 #endif
 #include <cstring>
+#include <string>
 
 const char *audio_codecs[] = {"aac", "opus", nullptr};
 const char *video_codecs[] = {"h264", "hevc", "av1", nullptr};
@@ -30,7 +33,6 @@ void MoQService::Update(obs_data_t *settings)
 		LOG_WARNING("Disconnect the streaming account before going live with MoQ");
 		return;
 	}
-	MoQSettings::Migrate(settings);
 	server = MoQString(settings, "server");
 	path = MoQString(settings, "key");
 	token = MoQString(settings, "bearer_token");
@@ -50,14 +52,33 @@ obs_properties_t *MoQService::Properties()
 	obs_properties_add_text(ppts, "server", "URL", OBS_TEXT_DEFAULT);
 	obs_properties_add_text(ppts, "key", "Path (optional)", OBS_TEXT_DEFAULT);
 
-	MoQSettings::AddProperties(ppts);
+	// OBS's Stream page hides these, so set them through obs-websocket or service.json.
+	// The keys are new because older releases ignored tls_disable_verify, quic_keylog, and
+	// version unless "advanced" was on: reading those could turn off verification on upgrade.
+	obs_property_t *insecure = obs_properties_add_bool(ppts, "insecure_tls", "Skip certificate verification");
+	obs_property_set_long_description(insecure, "Development only: accepts any certificate.");
+	obs_property_t *keylog = obs_properties_add_bool(ppts, "keylog", "TLS key log");
+	obs_property_set_long_description(
+		keylog, "Write TLS session secrets to the file the SSLKEYLOGFILE environment variable names, to "
+			"decrypt a packet capture. Anyone holding that file can read the stream. Going live fails "
+			"if SSLKEYLOGFILE is unset.");
+	// Editable, so a draft that is never offered by default can still be typed in.
+	obs_property_t *version = obs_properties_add_list(ppts, "protocol_version", "Protocol version",
+							  OBS_COMBO_TYPE_EDITABLE, OBS_COMBO_FORMAT_STRING);
+	obs_property_set_long_description(version,
+					  "Pin the handshake to one version instead of offering every supported one.");
+	obs_property_list_add_string(version, "Automatic (offer all)", "");
+	for (const std::string &name : moq::versions())
+		obs_property_list_add_string(version, name.c_str(), name.c_str());
 
 	return ppts;
 }
 
 void MoQService::Defaults(obs_data_t *settings)
 {
-	MoQSettings::Defaults(settings);
+	obs_data_set_default_bool(settings, "insecure_tls", false);
+	obs_data_set_default_bool(settings, "keylog", false);
+	obs_data_set_default_string(settings, "protocol_version", "");
 }
 
 // The stream encoder the profile configures. OBS never says which encoder the settings it

@@ -51,7 +51,7 @@ If it is not listed there, open **Help → Log Files → View Current Log** and 
 
 The dock displays the error from OBS or the relay directly. For a timeout, check the host, port, DNS and [UDP access](#udp-is-blocked). For a certificate error, see [Self-signed certificates](#self-signed-certificates). For an authorization error, see [The relay refuses the token](#the-relay-refuses-the-token).
 
-If the first connection fails, fix the cause and go live again. After a drop, the plugin retries until you stop it by default. To change advanced connection settings, use the [MoQ service settings](../plugin/MIGRATE.md#thin-moq-dock).
+If the first connection fails, fix the cause and go live again. After a drop, the plugin retries until you stop it by default.
 
 ### UDP is blocked
 
@@ -65,17 +65,17 @@ The dock's `Dial` line shows only the URL's scheme, not the transport in use. To
 | `using WebSocket fallback`, `transport=websocket` | UDP is blocked or slow to answer |
 | `QUIC reachable again; leaving the WebSocket fallback` | Recovered |
 
-Allow outbound UDP to the relay's port to restore QUIC. If neither transport connects, check that the relay accepts WebSocket. The MoQ service enables fallback by default. If `advanced` is `true`, check that `websocket_enabled` is `true` in the profile's `service.json` or through obs-websocket.
+Allow outbound UDP to the relay's port to restore QUIC. If neither transport connects, check that the relay accepts WebSocket.
 
 ### Self-signed certificates
 
 - **Local relay:** use `http://localhost:4443`. The `http://` scheme fetches the generated certificate's fingerprint and trusts it. `https://` to the same relay fails.
-- **Another relay with its own certificate:** in the MoQ service settings, set `advanced` to `true` and supply a certificate fingerprint (`tls_fingerprint`) or a root certificate (`tls_root`).
-- Setting both `advanced` and `tls_disable_verify` to `true` accepts any certificate. Use it only for development.
+- **Another relay with its own certificate:** give the relay a certificate from a public CA, or add its CA to the trusted certificates of the computer running OBS.
+- **Development only:** setting `insecure_tls` to `true` on the MoQ service accepts any certificate, so anyone on the network path can read the stream and its token. OBS shows no control for it: use obs-websocket's `SetStreamServiceSettings`, or edit the profile's `service.json` while OBS is closed. It stays on when you change the relay URL, so set it back to `false` afterwards.
 
 ### TLS key log is on
 
-With **TLS key log** on (`advanced: true` and `quic_keylog: true` on the service, or **TLS key log** in source properties), connecting fails unless OBS was started with `SSLKEYLOGFILE` set to a file path. Turn the option off, or set the variable and restart OBS.
+With **TLS key log** on (`keylog: true` on the MoQ service, or **TLS key log** in source properties), connecting fails unless OBS was started with `SSLKEYLOGFILE` set to a file path. Turn the option off, or set the variable and restart OBS.
 
 ## The relay refuses the token
 

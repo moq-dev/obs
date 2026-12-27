@@ -37,7 +37,7 @@ run_test() {
 }
 
 standalone=(moq-unit)
-linked=(moq-audio-encoder moq-output moq-settings moq-source moq-ffi-bytes obs-moq)
+linked=(moq-audio-encoder moq-output moq-source moq-ffi-bytes obs-moq)
 if [[ $(uname -s) == Darwin ]]; then
     start_job moq-video-mac run_test moq-video-mac -fobjc-arc src/moq-video-mac.mm \
         -framework CoreVideo -framework CoreImage -framework CoreFoundation -framework CoreGraphics -framework Metal -framework Foundation
@@ -84,7 +84,7 @@ if [[ ${2:-} == dock && $status == 0 ]]; then
     "$moc" src/moq-dock.h -o "$out/moc-dock.cpp"
     "$moc" test/moq-dock-window.h -o "$out/moc-window.cpp"
     # shellcheck disable=SC2046,SC2086
-    QT_QPA_PLATFORM=offscreen run_test moq-dock -DMOQ_FRONTEND_API src/moq-{dock,service,settings}.cpp "$out/moc-dock.cpp" "$out/moc-window.cpp" \
+    QT_QPA_PLATFORM=offscreen run_test moq-dock -DMOQ_FRONTEND_API src/moq-{dock,service}.cpp "$out/moc-dock.cpp" "$out/moc-window.cpp" \
         "$obj" $moq_libs $(pkg-config --cflags --libs Qt6Widgets) $(pkg-config --libs libobs)
 fi
 exit "$status"

@@ -2,6 +2,26 @@
 
 How to update your OBS setup for each breaking change, newest first.
 
+## Advanced service settings are gone
+
+The MoQ service keeps three connection settings, under new names, and ignores
+every other one that `advanced` used to turn on:
+
+| Old key, with `advanced: true` | New key |
+| --- | --- |
+| `tls_disable_verify` | `insecure_tls` |
+| `quic_keylog` | `keylog` |
+| `version` | `protocol_version` |
+
+Old values are not carried over: set the new key if you still need it. OBS shows
+no control for these, so use obs-websocket's `SetStreamServiceSettings` or edit the
+profile's `service.json` while OBS is closed. A MoQ Source still uses `quic_keylog`.
+
+The bind address, timeout, reconnect, congestion control, QUIC, qlog, and WebSocket
+settings now always use the library's defaults. `tls_fingerprint`, `tls_root`, and
+`tls_host_name` are gone too: use `http://` for a local relay with a generated
+certificate, and a certificate the computer trusts for any other. A stream that
+relied on one of them fails to connect rather than skipping verification.
 ## Stock OBS encoders keep their rate control
 
 Going live now keeps the rate control you selected in **Settings → Output**.
@@ -40,8 +60,7 @@ the normalized settings. The same encrypted relay requirement now applies to
 URL tokens. Pasting an empty `?jwt=` in the dock clears the previous token.
 
 The dock's Advanced dialog and its saved TLS, protocol, reconnect,
-and QUIC overrides are no longer read. Configure those options through
-obs-websocket's stream-service settings or by editing the profile's service.json.
+and QUIC overrides are no longer read.
 The dock's encoder latency selector was removed as well. The MoQ service applies its normal
 low-latency encoder settings.
 
@@ -61,11 +80,11 @@ The default **URL** is now empty. If your source relied on the old default, ente
 
 ### Going live fails at once when the relay is unreachable ([#8478](https://github.com/moq-dev/moq/pull/8478))
 
-When the first connection reaches no server, Start Streaming fails right away with a connect failure instead of retrying for up to **Give up after (ms)**, which now applies only to reconnecting after a drop. Start again once the relay is reachable.
+When the first connection reaches no server, Start Streaming fails right away with a connect failure instead of retrying. Start again once the relay is reachable.
 
 ### Reconnecting after a drop never gives up by default ([#8265](https://github.com/moq-dev/moq/pull/8265))
 
-**Give up after (ms)** defaults to 0, retrying forever, instead of 10000, and the output retries forever with **Advanced** off too. A dropped stream stays live in OBS, reconnecting, until you stop it. To fail the stream after 10 s as before, check **Advanced** and set **Give up after (ms)** to 10000.
+A dropped stream stays live in OBS, reconnecting, until you stop it, instead of failing after 10 s.
 
 ### The MoQ service tunes the stream encoder for low latency ([#8775](https://github.com/moq-dev/moq/pull/8775))
 
@@ -81,26 +100,14 @@ The audio-only output never worked: it failed to start without a video encoder.
 
 A broadcast name with a leading, trailing, or doubled `/` fails to publish or play instead of being collapsed. Use the canonical name, such as `room/cam`.
 
-### Congestion control choices are BBR and CUBIC ([#8850](https://github.com/moq-dev/moq/pull/8850), [#8944](https://github.com/moq-dev/moq/pull/8944))
-
-The advanced **Congestion control** setting (`quic_congestion_control`) stores `bbr` or `cubic` instead of `delay` or `loss`. A service or scene collection saved with `delay` or `loss` refuses to go live with "congestion control 'delay' is not supported: pick BBR or CUBIC for Congestion control in the output's Advanced settings". Pick **BBR** (the old Delay-based), **CUBIC** (the old Loss-based), or **Automatic**, which is BBR.
-
-### The idle timeout is per transport unless set to Custom ([#10367](https://github.com/moq-dev/moq/pull/10367), [#10130](https://github.com/moq-dev/moq/pull/10130))
-
-The advanced **Idle timeout** is a menu: **Per transport**, the default, keeps 10 s over QUIC and 30 s over the WebSocket fallback, and **Custom** applies **Custom idle timeout (ms)** (stored as `quic_idle_timeout_ms`) to both. A value of 0 disables the local idle timeout. The relay can still enforce its own limit. A saved `quic_idle_timeout_ms` of 10000, the old default, becomes **Per transport**. Any other saved value, including 0, becomes **Custom** with that value.
-
-### The keep-alive interval is the PING interval, and 0 is automatic ([#7449](https://github.com/moq-dev/moq/pull/7449), [#9876](https://github.com/moq-dev/moq/pull/9876))
-
-The advanced **Keep-alive interval (ms)** is **PING interval (ms)**, still stored as `quic_keep_alive_ms`, so a saved value carries over. The new default is 0, which derives the interval from the effective idle timeout. QUIC also derives the cadence when the configured interval is at least as long as the effective idle timeout. Over the WebSocket fallback, select **Custom** for **Idle timeout** and set both **Custom idle timeout (ms)** and **PING interval (ms)** to 0. The connection then sends no pings if the relay also has no idle timeout and leaves `quic.ping_interval` unset.
-
 ### moq-transport drafts 14 to 17, 19, and 21 are gone ([#6753](https://github.com/moq-dev/moq/pull/6753), [#6754](https://github.com/moq-dev/moq/pull/6754))
 
-A **Protocol version** pinned in the Advanced settings to `moq-transport-14` through `moq-transport-17`, `moq-transport-19`, or `moq-transport-21` no longer connects. Pick a listed version, or **Automatic (offer all)**.
+A relay that speaks only `moq-transport-14` through `moq-transport-17`, `moq-transport-19`, or `moq-transport-21` can no longer be reached. Update the relay.
 
 ### Key logging is opt-in ([#5907](https://github.com/moq-dev/moq/pull/5907))
 
 `SSLKEYLOGFILE` alone no longer writes TLS session secrets.
-For publishing, set `advanced: true` and `quic_keylog: true` in the profile's
+For publishing, set `keylog: true` in the profile's
 `service.json` settings or through obs-websocket. For playback, turn on **TLS
 key log** in the MoQ Source's properties. Without `SSLKEYLOGFILE` set, going
 live fails or the source does not connect.
