@@ -276,6 +276,23 @@ impl RunningTarget {
 		}
 	}
 
+	async fn finish(mut self, unpublished: bool, mut shutdown: watch::Receiver<bool>) {
+		// Only a clean unpublish has a tail worth flushing. Never wait for queue space
+		// on a disconnected publisher or let a stalled drain delay server shutdown.
+		if !unpublished || *shutdown.borrow() {
+			return self.stop().await;
+		}
+		// Wake dialing and backing-off workers. Connected workers drain through the last frame.
+		let _ = self.shutdown_tx.send(Some(true));
+		tokio::select! {
+			_ = shutdown.changed() => self.stop().await,
+			_ = async {
+				let _ = self.tx.send(SinkInput::Shutdown { unpublished: true }).await;
+				let _ = (&mut self.handle).await;
+			} => {}
+		}
+	}
+
 	async fn stop(mut self) {
 		// Retiring a publisher must also interrupt a stalled write or a full queue.
 		// Joining drops the transport before its slot can be dialed again.
@@ -334,7 +351,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 		Err(err) => {
 			tracing::warn!(%peer, %app, %err, "routing error; rejecting publish");
 			rt.metrics.streams_rejected_total.fetch_add(1, Ordering::Relaxed);
-			let _ = publish.reject("routing error").await;
+			crate::reject(publish.reject("routing error")).await;
 			return;
 		}
 	};
@@ -343,7 +360,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 		let reason = decision.reason.as_deref().unwrap_or("publish denied");
 		tracing::info!(%peer, %app, %reason, "publish rejected by router");
 		rt.metrics.streams_rejected_total.fetch_add(1, Ordering::Relaxed);
-		let _ = publish.reject(reason).await;
+		crate::reject(publish.reject(reason)).await;
 		return;
 	}
 
@@ -376,7 +393,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	let Some((token, predecessor)) = predecessor else {
 		tracing::warn!(%peer, %app, "max_streams capacity reached; rejecting publish");
 		rt.metrics.streams_rejected_total.fetch_add(1, Ordering::Relaxed);
-		let _ = publish.reject("server at capacity").await;
+		crate::reject(publish.reject("server at capacity")).await;
 		return;
 	};
 	// Keep the registration visible to admin commands, without holding the registry
@@ -420,7 +437,6 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	let mut running: HashMap<String, RunningTarget> = HashMap::new();
 	let mut dormant: HashMap<String, DormantTarget> = HashMap::new();
 	let mut auto_promoted = false;
-	let mut unhealthy_since: Option<Instant> = None;
 	let mut cmd_closed = false;
 	let mut video_seen = false;
 
@@ -440,7 +456,8 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	)
 	.await;
 
-	let mut failover_deadline: Option<tokio::time::Instant> = None;
+	let mut failover_deadline = None;
+	update_failover_timer(&running, &dormant, auto_promoted, &rt.failover, &mut failover_deadline).await;
 	let mut unpublished = false;
 	let mut terminated = false;
 	let ended_reason;
@@ -457,48 +474,21 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 				cutover.retire(&statuses).await;
 			}
 			cmd = cmd_rx.recv(), if !cmd_closed => {
-				match cmd {
+				let reset_failover = match cmd {
 					Some(StreamCommand::UpdateTargets(next_targets)) => {
 						tracing::info!(%stream_id, count = next_targets.len(), "updating stream targets live");
 						configured_targets = next_targets;
-						auto_promoted = false;
-						*failover_active.write().await = false;
-						unhealthy_since = None;
-						failover_deadline = None;
-						reconcile_targets(
-							&stream_id,
-							&configured_targets,
-							&break_glass,
-							auto_promoted,
-							true,
-							&mut running,
-							&mut cutover,
-							&mut dormant,
-							&statuses,
-							&headers,
-							&health_tx,
-							&rt,
-						)
-						.await;
+						true
 					}
 					Some(StreamCommand::ApplyBreakGlass(next_bg)) => {
 						tracing::warn!(%stream_id, ?next_bg, "applying global break-glass to live stream");
+						let restored = configured_targets.iter().any(|target| {
+							target.role == TargetRole::Active
+								&& break_glass.effective_role(target).is_none()
+								&& next_bg.effective_role(target).is_some()
+						});
 						break_glass = next_bg;
-						reconcile_targets(
-							&stream_id,
-							&configured_targets,
-							&break_glass,
-							auto_promoted,
-							true,
-							&mut running,
-							&mut cutover,
-							&mut dormant,
-							&statuses,
-							&headers,
-							&health_tx,
-							&rt,
-						)
-						.await;
+						restored
 					}
 					Some(StreamCommand::Terminate { abort }) => {
 						tracing::info!(%stream_id, abort, "stream terminated");
@@ -506,8 +496,33 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 						ended_reason = "terminated".into();
 						break;
 					}
-					None => cmd_closed = true,
+					None => {
+						cmd_closed = true;
+						continue;
+					}
+				};
+				if reset_failover {
+					auto_promoted = false;
+					*failover_active.write().await = false;
+					failover_deadline = None;
 				}
+				reconcile_targets(
+					&stream_id,
+					&configured_targets,
+					&break_glass,
+					auto_promoted,
+					true,
+					&mut running,
+					&mut cutover,
+					&mut dormant,
+					&statuses,
+					&headers,
+					&health_tx,
+					&rt,
+				)
+				.await;
+				// An empty set or a retained worker in backoff may send no further health events.
+				update_failover_timer(&running, &dormant, auto_promoted, &rt.failover, &mut failover_deadline).await;
 			}
 			Some((status, event)) = health_rx.recv() => {
 				// Queued events from a previous generation can carry the same ID.
@@ -540,15 +555,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 						detail: update.detail.clone(),
 					});
 				}
-				update_failover_timer(
-					&running,
-					&dormant,
-					auto_promoted,
-					&rt.failover,
-					&mut unhealthy_since,
-					&mut failover_deadline,
-				)
-				.await;
+				update_failover_timer(&running, &dormant, auto_promoted, &rt.failover, &mut failover_deadline).await;
 			}
 			_ = deadline(failover_deadline) => {
 				failover_deadline = None;
@@ -628,28 +635,8 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 
 	// Drain every target concurrently so one slow sink never idles its siblings.
 	let mut drains = tokio::task::JoinSet::new();
-	for mut target in running.into_values().chain(cutover.draining) {
-		let mut shutdown = shutdown_rx.clone();
-		drains.spawn(async move {
-			if terminated {
-				// A replaced publisher must release its key even if a write is stalled.
-				target.stop().await;
-				return;
-			}
-			// Dialing and backing-off workers cannot drain a full queue. Connected
-			// workers still consume the queued shutdown after the last media.
-			let _ = target.shutdown_tx.send(Some(unpublished));
-			let _ = target.tx.send(SinkInput::Shutdown { unpublished }).await;
-			if unpublished && matches!(target.status.spec.destination, Destination::Moq { .. }) {
-				// Only MoQ lingers after unpublish. Let RTMP flush its tail.
-				tokio::select! {
-					_ = shutdown.changed() => target.stop().await,
-					_ = &mut target.handle => {}
-				}
-			} else {
-				let _ = (&mut target.handle).await;
-			}
-		});
+	for target in running.into_values().chain(cutover.draining) {
+		drains.spawn(target.finish(unpublished && !terminated, shutdown_rx.clone()));
 	}
 	drains.join_all().await;
 	let _ = done_tx.send(());
@@ -657,9 +644,6 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 }
 
 async fn all_running_unhealthy(running: &HashMap<String, RunningTarget>) -> bool {
-	if running.is_empty() {
-		return true;
-	}
 	for target in running.values() {
 		if *target.status.state.read().await == TargetState::Connected {
 			return false;
@@ -673,22 +657,12 @@ async fn update_failover_timer(
 	dormant: &HashMap<String, DormantTarget>,
 	auto_promoted: bool,
 	failover: &FailoverConfig,
-	unhealthy_since: &mut Option<Instant>,
-	failover_deadline: &mut Option<tokio::time::Instant>,
+	deadline: &mut Option<tokio::time::Instant>,
 ) {
-	if auto_promoted || dormant.is_empty() {
-		*unhealthy_since = None;
-		*failover_deadline = None;
-		return;
-	}
-	if all_running_unhealthy(running).await {
-		if unhealthy_since.is_none() {
-			*unhealthy_since = Some(Instant::now());
-			*failover_deadline = Some(tokio::time::Instant::now() + failover.failover_after());
-		}
+	if !auto_promoted && !dormant.is_empty() && all_running_unhealthy(running).await {
+		deadline.get_or_insert_with(|| tokio::time::Instant::now() + failover.failover_after());
 	} else {
-		*unhealthy_since = None;
-		*failover_deadline = None;
+		*deadline = None;
 	}
 }
 
@@ -830,3 +804,6 @@ async fn reconcile_targets(
 	all_statuses.extend(disabled_views);
 	*statuses.write().await = all_statuses;
 }
+
+#[cfg(test)]
+mod test;

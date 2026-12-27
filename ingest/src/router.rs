@@ -116,15 +116,13 @@ impl EventQueue {
 					if let Some(token) = &config.bearer_token {
 						request = request.bearer_auth(token);
 					}
-					if let Err(err) = request
-						.json(&event)
-						.send()
-						.await
-						.and_then(reqwest::Response::error_for_status)
-					{
-						metrics.webhook_errors_total.fetch_add(1, Ordering::Relaxed);
-						tracing::warn!(err = %err.without_url(), event = %event.event, "event webhook delivery failed");
-					}
+					let error = match request.json(&event).send().await {
+						Ok(response) if response.status().is_success() => continue,
+						Ok(response) => response.status().to_string(),
+						Err(err) => err.without_url().to_string(),
+					};
+					metrics.webhook_errors_total.fetch_add(1, Ordering::Relaxed);
+					tracing::warn!(err = %error, event = %event.event, "event webhook delivery failed");
 				}
 			});
 		}
@@ -255,6 +253,7 @@ impl Router {
 			builder = builder.bearer_auth(token);
 		}
 		let resp = builder.send().await?;
+		// A denial is a routing decision. Only webhook failures may fall back to static routes.
 		if resp.status() == reqwest::StatusCode::FORBIDDEN || resp.status() == reqwest::StatusCode::UNAUTHORIZED {
 			return Ok(RouteDecision {
 				allow: false,
@@ -263,9 +262,8 @@ impl Router {
 				targets: Vec::new(),
 			});
 		}
-		let resp = resp.error_for_status()?;
-		let decision: RouteDecision = resp.json().await?;
-		Ok(decision)
+		anyhow::ensure!(resp.status().is_success(), "routing webhook returned {}", resp.status());
+		Ok(resp.json().await?)
 	}
 
 	fn match_static(&self, app: &str, stream_key: &str) -> anyhow::Result<RouteDecision> {

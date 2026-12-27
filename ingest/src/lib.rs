@@ -9,6 +9,7 @@ pub mod stream;
 pub mod target;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use moq_rtmp::{Request, Server, Tls};
@@ -21,6 +22,7 @@ use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::router::Router;
 use crate::stream::{Runtime, StreamRegistry, handle_publish};
+use crate::target::TargetRole;
 
 /// A running `moq-ingest` server instance with its bound addresses and control handles.
 pub struct RunningServer {
@@ -49,12 +51,26 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 			"no static routes or routing webhook configured; all incoming publishes will be rejected with \"no matching route\""
 		);
 	}
+	if config.failover.reconnect_max_ms <= config.failover.failover_after_ms
+		&& config
+			.routes
+			.iter()
+			.flat_map(|route| &route.targets)
+			.any(|target| target.role == TargetRole::Standby)
+	{
+		tracing::warn!(
+			reconnect_max_ms = config.failover.reconnect_max_ms,
+			failover_after_ms = config.failover.failover_after_ms,
+			"short-lived connections may prevent standby promotion, set reconnect_max_ms above failover_after_ms"
+		);
+	}
 
 	// Keep RTMPS and HTTPS on the default trust roots even with a self-signed MoQ relay.
 	let tls = moq_tokio::connect::Config::default().tls;
 	let rtmp_tls = Arc::new(tls.build().context("failed to build outbound TLS config")?);
 	let http = reqwest::Client::builder()
 		.use_preconfigured_tls((*rtmp_tls).clone())
+		.redirect(reqwest::redirect::Policy::none())
 		.build()
 		.context("failed to build webhook HTTP client")?;
 	let mut moq_connect = moq_tokio::connect::Config::default();
@@ -156,9 +172,7 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 							sessions.spawn(handle_publish(publish, rt));
 						}
 						Request::Play(play) => {
-							sessions.spawn(async move {
-								let _ = play.reject("moq-ingest accepts publishes only").await;
-							});
+							sessions.spawn(reject(play.reject("moq-ingest accepts publishes only")));
 						}
 						_ => {}
 					}
@@ -201,4 +215,9 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 		shutdown_tx,
 		join,
 	})
+}
+
+// Bound unauthenticated writes by the same five-second budget as session drain.
+async fn reject(write: impl Future<Output = moq_rtmp::Result<()>>) {
+	let _ = tokio::time::timeout(Duration::from_secs(5), write).await;
 }

@@ -69,3 +69,39 @@ fn enhanced_rtmp_headers_and_keyframes_use_upstream_parser() {
 	assert!(!hevc_inter.is_video_keyframe());
 	assert_eq!(cache.snapshot(), vec![hevc_seq, opus_seq]);
 }
+
+#[tokio::test]
+async fn failures_are_visible_before_close_and_shutdown_interrupts_close() {
+	for (error, expected) in [
+		(anyhow::anyhow!("lost connection"), TargetState::Reconnecting),
+		(
+			moq_tokio::Error::from(moq_tokio::ConnectError::Forbidden).into(),
+			TargetState::Failed,
+		),
+	] {
+		let (shutdown, shutdown_rx) = watch::channel(None);
+		let (_tx, rx) = mpsc::channel(1);
+		let (events, mut updates) = mpsc::unbounded_channel();
+		let spec = serde_json::from_str(r#"{"id":"out","kind":"rtmp","url":"rtmp://localhost/live/key"}"#).unwrap();
+		let mut worker = Worker {
+			stream_id: "cam".into(),
+			status: TargetStatus::new(spec, TargetState::Connected),
+			headers: Arc::default(),
+			rx,
+			shutdown_rx,
+			events,
+			failover: FailoverConfig::default(),
+			metrics: Arc::default(),
+		};
+		let mut backoff = Backoff::new(worker.failover.reconnect_min(), worker.failover.reconnect_max());
+		let close = async {
+			let (_, Event::Health(update)) = updates.try_recv().unwrap() else {
+				panic!("expected health notification before close");
+			};
+			assert_eq!(update.state, expected);
+			shutdown.send(Some(false)).unwrap();
+			std::future::pending().await
+		};
+		assert!(!worker.retry(error, "rtmp://localhost/live", close, &mut backoff).await);
+	}
+}

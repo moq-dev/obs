@@ -136,6 +136,8 @@ Flags override the config file. [`config.example.toml`](config.example.toml) lis
 | `--healthcheck` | | Request `/healthz` from the server at the configured admin address, then exit 0 if it answers `200` within 2 s |
 | | `RUST_LOG` | Log filter (default `info`) |
 
+Startup and `--check-config` require a nonblank, unique `id` for every target within each static route. Set positive queue capacity, timeouts and reconnect delays, with `reconnect_min_ms <= reconnect_max_ms`. For standby routes, keep `reconnect_max_ms` above `failover_after_ms` so repeated short connections can leave enough time for promotion. A connection that lasts the full failover window resets the backoff.
+
 ## Routing Webhook Contract
 
 Set `[webhook].route_url` to authenticate stream keys and pick per-broadcaster destinations dynamically.
@@ -175,7 +177,9 @@ Set `[webhook].route_url` to authenticate stream keys and pick per-broadcaster d
 }
 ```
 
-Return `{"allow": false, "reason": "invalid key"}` (or HTTP `401`/`403`) to reject the publish.
+Return `{"allow": false, "reason": "invalid key"}` or HTTP `401` or `403` to reject the publish. These denials take precedence over static routes even with `fallback_to_static = true`.
+
+Other non-2xx responses, including redirects, count as webhook failures and can trigger static fallback. Configure final URLs for both routing and event webhooks. The server never follows redirects.
 
 Each target takes these fields, here and in `PUT /v1/streams/{id}/targets`:
 

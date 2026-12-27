@@ -1,5 +1,6 @@
 //! Configuration file schema and defaults for `moq-ingest`.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,11 +31,28 @@ pub struct Config {
 }
 
 impl Config {
-	/// Check the admin token and static route templates without opening sockets.
+	/// Check settings and static route templates without opening sockets.
 	pub fn validate(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
 			self.rtmp.max_streams <= tokio::sync::Semaphore::MAX_PERMITS,
 			"max_streams exceeds queue limit"
+		);
+		anyhow::ensure!(
+			self.failover.target_queue_capacity > 0,
+			"failover.target_queue_capacity must be greater than zero"
+		);
+		for (name, value) in [
+			("failover.reconnect_min_ms", self.failover.reconnect_min_ms),
+			("failover.dial_timeout_ms", self.failover.dial_timeout_ms),
+			("failover.write_timeout_ms", self.failover.write_timeout_ms),
+			("failover.cutover_timeout_ms", self.failover.cutover_timeout_ms),
+			("webhook.timeout_ms", self.webhook.timeout_ms),
+		] {
+			anyhow::ensure!(value > 0, "{name} must be greater than zero");
+		}
+		anyhow::ensure!(
+			self.failover.reconnect_min_ms <= self.failover.reconnect_max_ms,
+			"failover.reconnect_min_ms must not exceed failover.reconnect_max_ms"
 		);
 		if self.admin.token.as_deref().is_some_and(|token| token.trim().is_empty()) {
 			anyhow::bail!("admin.token must not be empty or whitespace-only");
@@ -45,7 +63,16 @@ impl Config {
 				"routes[{index}].stream_key must not be empty"
 			);
 			anyhow::ensure!(!route.targets.is_empty(), "routes[{index}].targets must not be empty");
+			let mut target_ids = HashSet::with_capacity(route.targets.len());
 			for (target_index, target) in route.targets.iter().enumerate() {
+				anyhow::ensure!(
+					!target.id.trim().is_empty(),
+					"routes[{index}].targets[{target_index}].id must not be empty"
+				);
+				anyhow::ensure!(
+					target_ids.insert(&target.id),
+					"routes[{index}].targets[{target_index}].id must be unique within its route"
+				);
 				target
 					.validate()
 					.with_context(|| format!("invalid routes[{index}].targets[{target_index}]"))?;
@@ -208,8 +235,8 @@ pub struct WebhookConfig {
 	/// HTTP request timeout for webhook calls.
 	#[serde(default = "default_webhook_timeout_ms")]
 	pub timeout_ms: u64,
-	/// If `true`, fall back to `[[routes]]` when `route_url` is unreachable. Default `false`
-	/// (fail closed).
+	/// Use `[[routes]]` on routing webhook failure (default `false`).
+	/// Explicit denials (`allow: false`, HTTP 401 or 403) always reject the publish.
 	#[serde(default)]
 	pub fallback_to_static: bool,
 }

@@ -64,3 +64,6 @@ moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts 
 - Admin routes: `GET /healthz`, `GET /metrics`, `GET /v1/streams`, `PUT /v1/streams/{id}/targets`, `DELETE /v1/streams/{id}`, and `GET`, `POST`, `DELETE /v1/break-glass`. All but `/healthz` need `Authorization: Bearer <token>` when a token is set.
 - In `[[routes.targets]]`, only `kind = "moq"` accepts `broadcast` and only `kind = "rtmp"` accepts `stream_key`. Omit misplaced fields even when empty. The incoming `[[routes]]` still requires `stream_key`.
 - Target `state`: `standby`, `connecting`, `connected`, `reconnecting`, `disabled`, `failed`.
+- `--check-config` requires nonblank, unique target IDs within each static route. In `[failover]`, use positive `target_queue_capacity`, `dial_timeout_ms`, `write_timeout_ms`, `cutover_timeout_ms` and `0 < reconnect_min_ms <= reconnect_max_ms`. Keep `reconnect_max_ms` above `failover_after_ms` for flapping targets.
+- Configure final URLs for `webhook.route_url` and `webhook.event_url` and a positive `webhook.timeout_ms`. Neither webhook follows redirects.
+- Routing HTTP 401/403 rejects the publish as `unauthorized`. Neither that denial nor `"allow": false` permits static fallback. Other non-2xx responses, including redirects, use `[[routes]]` only if `webhook.fallback_to_static = true`.

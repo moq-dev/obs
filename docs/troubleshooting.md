@@ -155,6 +155,8 @@ Check the config first. This starts no listeners:
 moq-ingest --config config.toml --check-config
 ```
 
+Each static route needs nonblank, unique target IDs. Use a positive `target_queue_capacity`, positive dial, write, cutover and webhook timeouts, and `0 < reconnect_min_ms <= reconnect_max_ms`. Zero is valid for `failover_after_ms` to request immediate promotion.
+
 ### The configuration is rejected
 
 Use the zero-based indices in `invalid routes[i].targets[j]` to find the affected `[[routes.targets]]` entry. Remove the misplaced field even if its value is empty.
@@ -171,9 +173,9 @@ The reason goes to the encoder and to the `moq-ingest` log:
 | Reason | Fix |
 | --- | --- |
 | `no matching route` | No `[[routes]]` entry matches the app and stream key. For `rtmp://host/live`, the app is `live`. |
-| `unauthorized` | The routing webhook answered 401 or 403. Check `[webhook].bearer_token` and the stream key. |
+| `unauthorized` | The routing webhook answered 401 or 403. Check `[webhook].bearer_token` and the stream key. Static fallback never overrides a denial. |
 | `publish denied`, or your own text | The routing webhook answered `"allow": false`. |
-| `routing service unavailable` | The webhook failed or timed out (`timeout_ms`, 3 s by default). Set `fallback_to_static = true` to use `[[routes]]` instead. |
+| `routing service unavailable` | The routing webhook failed, timed out (`timeout_ms`, 3 s by default), or returned a non-2xx status other than 401 or 403. Use the final URL because redirects are never followed. Set `fallback_to_static = true` to use `[[routes]]` on these failures. |
 | `server at capacity` | `max_streams` was reached. Raise it or add another server. |
 | `routing error` | The routing result was unusable. The log has the cause. |
 | `moq-ingest accepts publishes only` | A player connected. Watch from the MoQ relay instead. |
@@ -186,7 +188,9 @@ The reason goes to the encoder and to the `moq-ingest` log:
 
 `failover_after_ms` (3 s by default) starts only once every active target is known to be unhealthy. A target that closes its connection is noticed at once. One that goes silent, such as a dead network path, is noticed only when the connection's idle timeout ends: 10 s for QUIC, 30 s for WebSocket. Expect about 13 s and 33 s before the standby is promoted, plus the wait for the next keyframe.
 
-If you already know the primary is down, do not wait: use [break-glass](../ingest/README.md#break-glass--admin-api).
+If the primary connects and drops repeatedly, keep `reconnect_max_ms` above `failover_after_ms` so the retry delay can grow past the promotion window. A connection that lasts the full window resets the delay.
+
+If you already know the primary is down, use [break-glass](../ingest/README.md#break-glass--admin-api).
 
 ### Check that break-glass worked
 
@@ -196,7 +200,7 @@ After `POST /v1/break-glass`:
 2. In `GET /v1/streams`, targets in the disabled group become `disabled` and the promoted ones `connected`, with `messages_forwarded` rising. During the switch both can be connected.
 3. Watch the backup at its provider.
 
-`failover_active` stays `false`: it reports automatic failover only. If nothing was promoted, compare `promoted_groups` with each target's `group`. Clear the override with `DELETE /v1/break-glass`, because it also applies to new streams.
+`failover_active` reports automatic promotion only. Disabling all active targets starts the automatic failover timer for eligible standbys. Clearing the override with `DELETE /v1/break-glass` resets automatic promotion when it restores an active target, and the standby steps back down after cutover.
 
 ## Capture detailed logs
 

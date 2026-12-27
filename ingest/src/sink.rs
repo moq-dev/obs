@@ -228,9 +228,8 @@ impl Worker {
 					result.context("target dial timed out").and_then(|out| out)
 				}
 			};
-			let err = match dial {
+			let (err, output) = match dial {
 				Ok(mut output) => {
-					backoff.reset();
 					// Drop only the backlog from before connection. Once Connected is visible,
 					// the very next keyframe must be eligible for priming.
 					if needs_prime {
@@ -243,30 +242,61 @@ impl Worker {
 					}
 					self.health(TargetState::Connected, None).await;
 					tracing::info!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, needs_prime, "target connected");
-					let result = self.pump(&mut output, needs_prime).await;
-					output.close(matches!(result, Ok(true)), limit).await;
-					match result {
-						Ok(_) => return,
+					let connected = tokio::time::Instant::now();
+					let err = match self.pump(&mut output, needs_prime).await {
+						Ok(unpublished) => {
+							output.close(unpublished, limit).await;
+							return;
+						}
 						Err(err) => err,
+					};
+					// A target that repeatedly accepts and drops must back off long enough for failover.
+					if connected.elapsed() >= self.failover.failover_after() {
+						backoff.reset();
 					}
+					(err, Some(output))
 				}
-				Err(err) => err,
+				Err(err) => (err, None),
 			};
-			if is_permanent(&err) {
-				tracing::warn!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, "target authorization failed");
-				self.rx.close();
-				self.health(TargetState::Failed, Some(err.to_string())).await;
+			let close = async move {
+				if let Some(output) = output {
+					output.close(false, limit).await;
+				}
+			};
+			if !self.retry(err, &endpoint, close, &mut backoff).await {
 				return;
 			}
+			needs_prime = true;
+		}
+	}
+
+	// Report the failure before a potentially slow close so standby promotion can start immediately.
+	async fn retry(
+		&mut self,
+		err: anyhow::Error,
+		endpoint: &str,
+		close: impl Future<Output = ()>,
+		backoff: &mut Backoff,
+	) -> bool {
+		let permanent = is_permanent(&err);
+		if permanent {
+			tracing::warn!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, "target authorization failed");
+			self.rx.close();
+			self.health(TargetState::Failed, Some(err.to_string())).await;
+		} else {
 			tracing::warn!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, %err, "target failed; reconnecting");
 			self.status.reconnects.fetch_add(1, Ordering::Relaxed);
 			self.metrics.target_reconnects_total.fetch_add(1, Ordering::Relaxed);
 			self.health(TargetState::Reconnecting, Some(err.to_string())).await;
-			needs_prime = true;
-			tokio::select! {
-				_ = tokio::time::sleep(backoff.next_delay()) => {}
-				_ = self.shutdown_rx.wait_for(Option::is_some) => return,
-			}
+		}
+		tokio::select! {
+			_ = self.shutdown_rx.wait_for(Option::is_some) => false,
+			_ = async {
+				close.await;
+				if !permanent {
+					tokio::time::sleep(backoff.next_delay()).await;
+				}
+			} => !permanent,
 		}
 	}
 

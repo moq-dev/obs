@@ -46,6 +46,51 @@ fn accepts_broadcast_in_relay_url() {
 }
 
 #[test]
+fn validate_queue_capacity_and_timings() {
+	for key in [
+		"failover.target_queue_capacity",
+		"failover.reconnect_min_ms",
+		"failover.reconnect_max_ms",
+		"failover.dial_timeout_ms",
+		"failover.write_timeout_ms",
+		"failover.cutover_timeout_ms",
+		"webhook.timeout_ms",
+	] {
+		let config: Config = toml::from_str(&format!("{key} = 0")).unwrap();
+		let error = config.validate().unwrap_err();
+		assert!(error.to_string().contains(key), "{error}");
+	}
+
+	let mut config = Config::default();
+	config.failover.failover_after_ms = 0; // Immediate failover is supported.
+	config.failover.reconnect_max_ms = config.failover.reconnect_min_ms;
+	config.validate().unwrap();
+	config.failover.reconnect_max_ms -= 1;
+	assert!(config.validate().unwrap_err().to_string().contains("reconnect_max_ms"));
+}
+
+#[test]
+fn static_target_ids_are_nonempty_and_unique_per_route() {
+	let mut config: Config =
+		toml::from_str("[[routes]]\nstream_key = 'a'\ntargets = [{id='relay', kind='moq', url='https://relay/live'}]")
+			.unwrap();
+	let mut second = config.routes[0].clone();
+	second.stream_key = "b".into();
+	config.routes.push(second);
+	config.validate().unwrap();
+
+	for id in ["", "  ", "relay"] {
+		let mut standby = config.routes[0].targets[0].clone();
+		standby.role = super::TargetRole::Standby;
+		standby.id = id.into();
+		config.routes[0].targets.push(standby);
+		let error = config.validate().unwrap_err();
+		assert!(error.to_string().contains("routes[0].targets[1].id"), "{error}");
+		config.routes[0].targets.pop();
+	}
+}
+
+#[test]
 fn rejects_empty_fields_for_the_other_protocol() {
 	for (target, expected) in [
 		(

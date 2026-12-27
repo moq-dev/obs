@@ -1093,32 +1093,209 @@ async fn duplicate_id_takes_the_only_slot_and_receives_break_glass() {
 	webhook.abort();
 }
 
+fn with_standby(primary: SocketAddr, backup: SocketAddr) -> Vec<TargetSpec> {
+	// Match rtmp_stream's URL representation exactly, so the update retains the original worker.
+	let mut old = replacement(primary, "live?token=old");
+	old.id = "old".into();
+	old.destination = Destination::Rtmp {
+		url: format!("rtmp://{primary}/app/live?token=old").parse().unwrap(),
+		stream_key: None,
+	};
+	let mut standby = replacement(backup, "backup");
+	standby.role = TargetRole::Standby;
+	standby.group = "backup".into();
+	vec![old, standby]
+}
+
+#[tokio::test]
+async fn disabling_the_only_active_group_promotes_standby_until_restored() {
+	use moq_ingest::router::BreakGlassState;
+	use moq_ingest::target::TargetState::{Connected, Disabled, Standby};
+
+	let (primary, mut media) = spawn_rtmp_receiver().await;
+	let (backup, mut backup_media) = spawn_rtmp_receiver().await;
+	let failover = FailoverConfig::default();
+	let window = failover.failover_after();
+	let (ingest, mut enc, id) = rtmp_stream(primary, failover).await;
+	wait_targets(&ingest, |ts| ts[0].state == Connected).await;
+	assert!(ingest.registry.update_targets(&id, with_standby(primary, backup)).await);
+	wait_targets(&ingest, |ts| ts.iter().any(|t| t.state == Standby)).await;
+
+	let mut policy = BreakGlassState::default();
+	policy.disabled_groups.insert("rtmp".into());
+	assert_eq!(ingest.registry.apply_break_glass(policy.clone()).await, 1);
+	wait_targets(&ingest, |ts| ts.iter().any(|t| t.state == Disabled)).await;
+	tokio::time::pause();
+	tokio::time::advance(window).await;
+	tokio::time::resume();
+	wait_targets(&ingest, |ts| ts.iter().any(|t| t.id == "new" && t.state == Connected)).await;
+	assert!(ingest.registry.list().await[0].failover_active);
+
+	// A change to an unrelated group must leave the promoted worker forwarding.
+	policy.disabled_groups.insert("unrelated".into());
+	assert_eq!(ingest.registry.apply_break_glass(policy).await, 1);
+	let audio = Message::new(MessageKind::Audio, Bytes::from_static(&[0xaf, 1, 1]), 10);
+	send(&mut enc, &audio).await;
+	assert_eq!(timeout(IO_WAIT, backup_media.recv()).await.unwrap().unwrap().1, audio);
+	assert!(ingest.registry.list().await[0].failover_active);
+	assert_eq!(
+		ingest
+			.metrics
+			.failovers_total
+			.load(std::sync::atomic::Ordering::Relaxed),
+		1
+	);
+
+	assert_eq!(ingest.registry.apply_break_glass(BreakGlassState::default()).await, 1);
+	wait_targets(&ingest, |ts| ts.iter().any(|t| t.id == "old" && t.state == Connected)).await;
+	assert!(!ingest.registry.list().await[0].failover_active);
+	send(&mut enc, &audio).await;
+	assert_eq!(timeout(IO_WAIT, media.recv()).await.unwrap().unwrap().1, audio);
+	wait_targets(&ingest, |ts| {
+		ts.len() == 2 && ts.iter().any(|t| t.id == "new" && t.state == Standby)
+	})
+	.await;
+	enc.finish().await.unwrap();
+	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn repeated_short_connections_eventually_promote_standby() {
+	use moq_ingest::target::TargetState::{Connected, Reconnecting, Standby};
+
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let addr = server.local_addr().unwrap();
+	let (backup, _rx) = spawn_rtmp_receiver().await;
+	let failover = FailoverConfig::default();
+	let window = failover.failover_after();
+	let min = failover.reconnect_min();
+	let (ingest, _enc, id) = rtmp_stream(addr, failover).await;
+
+	// With default backoff the first three delays (0.5, 1, 2 s) including
+	// jitter fit inside the 3 s window. Even the shortest fourth delay exceeds it.
+	for attempt in 0..4 {
+		let Request::Publish(publish) = timeout(IO_WAIT, server.accept()).await.unwrap() else {
+			panic!()
+		};
+		let live = publish.open().await.unwrap();
+		wait_targets(&ingest, |ts| ts.iter().any(|t| t.id == "old" && t.state == Connected)).await;
+		if attempt == 0 {
+			assert!(ingest.registry.update_targets(&id, with_standby(addr, backup)).await);
+			wait_targets(&ingest, |ts| ts.iter().any(|t| t.state == Standby)).await;
+		}
+		assert!(!ingest.registry.list().await[0].failover_active);
+		drop(live);
+		wait_targets(&ingest, |ts| {
+			ts.iter().any(|t| t.id == "old" && t.state == Reconnecting)
+		})
+		.await;
+
+		let delay = min * (1 << attempt);
+		tokio::time::pause();
+		tokio::time::advance(window.min(delay + delay / 7 + Duration::from_millis(1))).await;
+		tokio::time::resume();
+	}
+	wait_targets(&ingest, |ts| ts.iter().any(|t| t.id == "new" && t.state == Connected)).await;
+	// Without escalation, the worker would already be dialing the unacknowledged fifth publish.
+	let view = ingest.registry.list().await.pop().unwrap();
+	assert!(view.failover_active);
+	assert!(
+		view.targets
+			.iter()
+			.any(|t| t.id == "old" && t.state == Reconnecting && t.reconnects == 4)
+	);
+	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_new_stream_with_no_enabled_primary_arms_failover() {
+	use moq_ingest::router::BreakGlassState;
+	use moq_ingest::target::TargetState::{Connected, Disabled};
+
+	let (addr, _rx) = spawn_rtmp_receiver().await;
+	let config: Config = toml::from_str(&format!(
+		r#"
+		[rtmp]
+		bind = "127.0.0.1:0"
+		[admin]
+		bind = "127.0.0.1:0"
+		[failover]
+		failover_after_ms = 0
+		[[routes]]
+		stream_key = "*"
+		targets = [
+			{{id="main", group="main", kind="rtmp", url="rtmp://{addr}/app/main"}},
+			{{id="backup", role="standby", kind="rtmp", url="rtmp://{addr}/app/backup"}},
+		]
+	"#
+	))
+	.unwrap();
+	let ingest = moq_ingest::start(config).await.unwrap();
+	let mut policy = BreakGlassState::default();
+	policy.disabled_groups.insert("main".into());
+	ingest.router.set_break_glass(policy).await;
+	let _enc = publish(ingest.rtmp_addr, "live", "cam").await.unwrap();
+	wait_targets(&ingest, |ts| {
+		ts.iter().any(|t| t.id == "main" && t.state == Disabled)
+			&& ts.iter().any(|t| t.id == "backup" && t.state == Connected)
+	})
+	.await;
+	assert!(ingest.registry.list().await[0].failover_active);
+	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn adding_standby_while_primary_is_in_backoff_arms_failover() {
+	use moq_ingest::target::TargetState::{Connected, Reconnecting, Standby};
+
+	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let addr = server.local_addr().unwrap();
+	let (backup, _rx) = spawn_rtmp_receiver().await;
+	let mut failover = FailoverConfig::default();
+	failover.reconnect_min_ms = failover.reconnect_max_ms;
+	let window = failover.failover_after();
+	let (ingest, _enc, id) = rtmp_stream(addr, failover).await;
+	let Request::Publish(publish) = timeout(IO_WAIT, server.accept()).await.unwrap() else {
+		panic!()
+	};
+	publish.reject("busy").await.unwrap();
+	wait_targets(&ingest, |ts| ts[0].state == Reconnecting).await;
+	assert!(ingest.registry.update_targets(&id, with_standby(addr, backup)).await);
+	wait_targets(&ingest, |ts| ts.iter().any(|t| t.state == Standby)).await;
+	tokio::time::pause();
+	tokio::time::advance(window).await;
+	tokio::time::resume();
+	wait_targets(&ingest, |ts| ts.iter().any(|t| t.id == "new" && t.state == Connected)).await;
+	let view = ingest.registry.list().await.pop().unwrap();
+	assert!(view.failover_active);
+	assert!(
+		view.targets
+			.iter()
+			.any(|t| t.id == "old" && t.state == Reconnecting && t.reconnects == 1)
+	);
+	ingest.shutdown().await;
+}
+
 #[tokio::test]
 async fn explicit_publish_denial_stops_retries_and_promotes_standby() {
 	use moq_ingest::target::TargetState;
 	let mut server = Server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 	let addr = server.local_addr().unwrap();
-	let failover = FailoverConfig {
-		failover_after_ms: 0,
-		..Default::default()
-	};
+	let failover = FailoverConfig::default();
+	let window = failover.failover_after();
 	let (ingest, _enc, id) = rtmp_stream(addr, failover).await;
 	let Request::Publish(primary) = timeout(IO_WAIT, server.accept()).await.unwrap() else {
 		panic!()
 	};
 	let (backup, _) = spawn_rtmp_receiver().await;
-	let mut standby = replacement(backup, "backup");
-	standby.role = TargetRole::Standby;
-	let mut old = replacement(addr, "live?token=old");
-	old.id = "old".into();
-	old.destination = Destination::Rtmp {
-		url: format!("rtmp://{addr}/app/live?token=old").parse().unwrap(),
-		stream_key: None,
-	};
-	let targets = vec![old, standby];
+	let targets = with_standby(addr, backup);
 	assert!(ingest.registry.update_targets(&id, targets.clone()).await);
 	wait_targets(&ingest, |ts| ts.iter().any(|t| t.state == TargetState::Standby)).await;
 	primary.reject("unauthorized").await.unwrap();
+	wait_targets(&ingest, |ts| ts.iter().any(|t| t.state == TargetState::Failed)).await;
+	tokio::time::pause();
+	tokio::time::advance(window).await;
+	tokio::time::resume();
 	wait_targets(&ingest, |ts| {
 		ts.iter()
 			.any(|t| t.id == "old" && t.state == TargetState::Failed && t.reconnects == 0)
@@ -1241,4 +1418,94 @@ url="{url}"
 		}
 	}
 	std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn webhook_redirects_neither_authorize_nor_forward_requests() {
+	use axum::http::header::LOCATION;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	for status in [StatusCode::TEMPORARY_REDIRECT, StatusCode::PERMANENT_REDIRECT] {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let hits = Arc::new(AtomicUsize::new(0));
+		let redirected = hits.clone();
+		// A valid allow body catches clients that disable redirects but still parse 3xx.
+		let app = AxumRouter::new()
+			.route(
+				"/",
+				post(move || async move { (status, [(LOCATION, "/other")], Json(serde_json::json!({"allow":true}))) }),
+			)
+			.route(
+				"/other",
+				post(move || async move {
+					redirected.fetch_add(1, Ordering::Relaxed);
+					Json(serde_json::json!({"allow":true}))
+				}),
+			);
+		let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+		let mut config = Config::default();
+		config.rtmp.bind = "127.0.0.1:0".parse().unwrap();
+		config.admin.bind = config.rtmp.bind;
+		config.webhook.route_url = Some(format!("http://{addr}/").parse().unwrap());
+		config.webhook.event_url = config.webhook.route_url.clone();
+		config.webhook.bearer_token = Some("test".into());
+		let ingest = moq_ingest::start(config).await.unwrap();
+		let metrics = ingest.metrics.clone();
+		let decision = ingest.router.resolve("live", "key", None, addr).await.unwrap();
+		assert!(!decision.allow);
+		assert_eq!(decision.reason.as_deref(), Some("routing service unavailable"));
+		ingest.router.clear_break_glass().await;
+		ingest.shutdown().await;
+		assert_eq!(metrics.webhook_errors_total.load(Ordering::Relaxed), 1);
+		assert_eq!(hits.load(Ordering::Relaxed), 0);
+		server.abort();
+	}
+}
+
+#[tokio::test]
+async fn webhook_denials_override_static_fallback_but_failures_use_it() {
+	for (status, fallback) in [
+		(StatusCode::UNAUTHORIZED, false),
+		(StatusCode::FORBIDDEN, false),
+		(StatusCode::TEMPORARY_REDIRECT, true),
+		(StatusCode::NOT_FOUND, true),
+		(StatusCode::INTERNAL_SERVER_ERROR, true),
+	] {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		// A non-2xx body must never authorize the publish.
+		let app = AxumRouter::new().route(
+			"/",
+			post(move || async move { (status, Json(serde_json::json!({"allow":true}))) }),
+		);
+		let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+		let mut config: Config = toml::from_str(
+			"[[routes]]\nstream_key = '*'\ntargets = [{id='relay', kind='moq', url='https://relay/live'}]",
+		)
+		.unwrap();
+		config.rtmp.bind = "127.0.0.1:0".parse().unwrap();
+		config.admin.bind = config.rtmp.bind;
+		config.webhook.route_url = Some(format!("http://{addr}/").parse().unwrap());
+		config.webhook.fallback_to_static = true;
+		let ingest = moq_ingest::start(config).await.unwrap();
+		let decision = ingest.router.resolve("live", "key", None, addr).await.unwrap();
+		assert_eq!(decision.allow, fallback, "HTTP {status}");
+		if fallback {
+			assert_eq!(decision.targets[0].id, "relay");
+		} else {
+			assert_eq!(decision.reason.as_deref(), Some("unauthorized"));
+			assert!(decision.targets.is_empty());
+			let err = publish(ingest.rtmp_addr, "live", "key")
+				.await
+				.err()
+				.expect("publish denied");
+			assert!(
+				err.to_string().ends_with("NetStream.Publish.Denied: unauthorized"),
+				"{err}"
+			);
+		}
+		ingest.shutdown().await;
+		server.abort();
+	}
 }

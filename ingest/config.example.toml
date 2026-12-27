@@ -47,7 +47,8 @@ tls_disable_verify = false
 # timeout_ms = 3000
 # fallback_to_static = false
 
-# Static routing rules (used when [webhook].route_url is unset, or when fallback_to_static = true).
+# Static routes apply without a routing webhook or on webhook failure with fallback_to_static = true.
+# An explicit denial (allow = false, HTTP 401 or 403) always rejects the publish.
 # A static route serves one channel: match a single incoming key and publish a fixed MoQ broadcast.
 # Use [webhook].route_url to give many broadcasters their own broadcasts.
 # Targets interpolate {app} and {stream_key}; use {stream_key} only in RTMP(S) provider URLs, never in
