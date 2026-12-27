@@ -18,7 +18,7 @@
     },
     "js": {
       "name": "@moq/obs",
-      "version": "0.22.0",
+      "version": "0.23.0",
       "dependencies": {
         "@moq/clock": "^0.22.1",
         "@moq/signals": "^0.22.1",
