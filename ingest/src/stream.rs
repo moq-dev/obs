@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::config::FailoverConfig;
 use crate::metrics::Metrics;
 use crate::router::{BreakGlassState, Router, WebhookEvent, unix_now};
-use crate::sink::{Dialer, Event, Events, SinkInput, TargetStatus, Worker};
+use crate::sink::{Dialer, Event, SinkInput, TargetStatus, Worker};
 use crate::target::{Destination, TargetRole, TargetSpec, TargetState};
 
 /// Commands sent from the Admin API to a live [`StreamSession`].
@@ -794,7 +794,7 @@ async fn reconcile_targets(
 			headers: headers.clone(),
 			rx,
 			shutdown_rx,
-			events: Events::Supervisor(health_tx.clone()),
+			events: health_tx.clone(),
 			failover: rt.failover.clone(),
 			metrics: rt.metrics.clone(),
 		};

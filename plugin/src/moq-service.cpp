@@ -11,7 +11,6 @@
 #endif
 #include <cstring>
 
-// TODO: Define supported codecs.
 const char *audio_codecs[] = {"aac", "opus", nullptr};
 const char *video_codecs[] = {"h264", "hevc", "av1", nullptr};
 
@@ -49,8 +48,6 @@ obs_properties_t *MoQService::Properties()
 {
 	obs_properties_t *ppts = obs_properties_create();
 
-	// Adds properties to be modified by the UI.
-	// obs_property_t *obs_properties_add_text(obs_properties_t *props, const char *name, const char *desc, enum obs_text_type type)
 	obs_properties_add_text(ppts, "server", "URL", OBS_TEXT_DEFAULT);
 	obs_properties_add_text(ppts, "key", "Path (optional)", OBS_TEXT_DEFAULT);
 

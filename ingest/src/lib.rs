@@ -5,8 +5,6 @@ pub mod config;
 pub mod metrics;
 pub mod router;
 mod sink;
-pub mod sink_moq;
-pub mod sink_rtmp;
 pub mod stream;
 pub mod target;
 

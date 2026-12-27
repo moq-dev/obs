@@ -349,7 +349,6 @@ pub(crate) fn expand_static_target(tmpl: &StaticTarget, app: &str, stream_key: &
 		id: tmpl.id.clone(),
 		group: tmpl.group.clone(),
 		role: tmpl.role,
-		required: tmpl.required,
 		destination,
 	})
 }
@@ -371,7 +370,6 @@ mod tests {
 			id: "moq-1".into(),
 			group: "moq".into(),
 			role: TargetRole::Active,
-			required: false,
 			destination: Destination::Moq {
 				url: Url::parse("https://relay.example.com/live").unwrap(),
 				broadcast: "cam0".into(),
@@ -381,7 +379,6 @@ mod tests {
 			id: "rtmp-backup".into(),
 			group: "rtmp".into(),
 			role: TargetRole::Standby,
-			required: false,
 			destination: Destination::Rtmp {
 				url: Url::parse("rtmps://backup.example.com/app/key").unwrap(),
 				stream_key: None,

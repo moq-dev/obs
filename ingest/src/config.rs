@@ -255,8 +255,6 @@ pub struct StaticTarget {
 	pub group: String,
 	#[serde(default)]
 	pub role: TargetRole,
-	#[serde(default)]
-	pub required: bool,
 	/// `"moq"` or `"rtmp"`.
 	pub kind: String,
 	/// Target URL template (supports `{app}` and `{stream_key}`).

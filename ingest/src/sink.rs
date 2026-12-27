@@ -68,18 +68,13 @@ pub(crate) enum Event {
 	Primed,
 }
 
-pub(crate) enum Events {
-	External(mpsc::UnboundedSender<HealthUpdate>),
-	Supervisor(mpsc::UnboundedSender<(Arc<TargetStatus>, Event)>),
-}
-
 pub(crate) struct Worker {
 	pub stream_id: String,
 	pub status: Arc<TargetStatus>,
 	pub headers: Arc<RwLock<HeaderCache>>,
 	pub rx: mpsc::Receiver<SinkInput>,
 	pub shutdown_rx: watch::Receiver<Option<bool>>,
-	pub events: Events,
+	pub events: mpsc::UnboundedSender<(Arc<TargetStatus>, Event)>,
 	pub failover: FailoverConfig,
 	pub metrics: Arc<Metrics>,
 }
@@ -207,14 +202,7 @@ impl Worker {
 			state,
 			detail,
 		};
-		match &self.events {
-			Events::External(tx) => {
-				let _ = tx.send(update);
-			}
-			Events::Supervisor(tx) => {
-				let _ = tx.send((self.status.clone(), Event::Health(update)));
-			}
-		}
+		let _ = self.events.send((self.status.clone(), Event::Health(update)));
 	}
 
 	pub async fn run(mut self, dialer: Dialer, mut needs_prime: bool) {
@@ -323,9 +311,7 @@ impl Worker {
 			output.send(&msg, limit).await?;
 			if needs_prime {
 				needs_prime = false;
-				if let Events::Supervisor(tx) = &self.events {
-					let _ = tx.send((self.status.clone(), Event::Primed));
-				}
+				let _ = self.events.send((self.status.clone(), Event::Primed));
 			}
 
 			let (messages, bytes) = match output {

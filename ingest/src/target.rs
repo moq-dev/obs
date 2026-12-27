@@ -186,10 +186,6 @@ pub struct TargetSpec {
 	/// Active immediately or standby until failover / break-glass.
 	#[serde(default)]
 	pub role: TargetRole,
-	/// If `true`, failure to connect/accept at stream start fails the whole publish.
-	/// Default `false` so every leg is isolated and never takes down the encoder.
-	#[serde(default)]
-	pub required: bool,
 	/// Destination protocol and endpoint.
 	#[serde(flatten)]
 	pub destination: Destination,

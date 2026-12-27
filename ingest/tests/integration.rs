@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::process::Command;
 use std::sync::Arc;
@@ -8,13 +7,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router as AxumRouter};
 use bytes::Bytes;
-use kodecs_rtmp::amf0::Amf0Value;
-use kodecs_rtmp::handshake::{Handshake, HandshakeInProgress, HandshakeStep, PeerType};
-use kodecs_rtmp::sessions::client::{ClientSessionAny, Publishing};
-use kodecs_rtmp::sessions::{ClientSession, ClientSessionConfig, ClientSessionEvent, ClientSessionResult, PublishMode};
-use kodecs_rtmp::time::RtmpTimestamp;
-use moq_rtmp::{Message, MessageKind, Request, Server};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use moq_rtmp::{Client, Connect, Forward, Message, MessageKind, Request, Server};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::timeout;
@@ -53,161 +46,29 @@ fn aac_seq_header() -> Bytes {
 	Bytes::from_static(&[0xaf, 0x00, 0x12, 0x10])
 }
 
+// AMF0: "@setDataFrame", "onMetaData", { width: 1920.0 }.
 fn on_metadata_bytes() -> Bytes {
-	let data = kodecs_rtmp::amf0::serialize(&vec![
-		Amf0Value::Utf8String("@setDataFrame".into()),
-		Amf0Value::Utf8String("onMetaData".into()),
-		Amf0Value::Object([("width".into(), Amf0Value::Number(1920.0))].into()),
-	])
-	.unwrap();
-	Bytes::from(data)
+	Bytes::from_static(
+		b"\x02\0\x0d@setDataFrame\x02\0\x0aonMetaData\
+		  \x03\0\x05width\x00\x40\x9e\0\0\0\0\0\0\
+		  \0\0\x09",
+	)
 }
 
+// AMF0: "onCaptionInfo", { type: "708" }.
 fn on_caption_bytes() -> Bytes {
-	let data = kodecs_rtmp::amf0::serialize(&vec![
-		Amf0Value::Utf8String("onCaptionInfo".into()),
-		Amf0Value::Object([("type".into(), Amf0Value::Utf8String("708".into()))].into()),
-	])
-	.unwrap();
-	Bytes::from(data)
+	Bytes::from_static(b"\x02\0\x0donCaptionInfo\x03\0\x04type\x02\0\x03708\0\0\x09")
 }
 
-/// Interactive test RTMP encoder connected to `addr` so tests can push frames while
-/// triggering mid-stream failover or break-glass.
-struct TestEncoder {
-	stream: TcpStream,
-	session: ClientSession<Publishing>,
-	start: tokio::time::Instant,
+async fn publish(addr: SocketAddr, app: &str, stream_key: &str) -> anyhow::Result<Forward> {
+	let url = Url::parse(&format!("rtmp://{addr}/{app}"))?;
+	let client = Client::connect(Connect::new(url)).await?;
+	Ok(client.forward(stream_key).await?)
 }
 
-impl TestEncoder {
-	async fn connect_and_publish(addr: SocketAddr, app: &str, stream_key: &str) -> anyhow::Result<Self> {
-		let mut stream = TcpStream::connect(addr).await?;
-		let (handshake, outbound) = Handshake::new(PeerType::Client).generate_outbound_p0_and_p1();
-		let mut handshake = HandshakeInProgress::WaitingForP0(handshake);
-		stream.write_all(&outbound).await?;
-
-		let mut buf = [0u8; 4096];
-		let remaining = loop {
-			let n = stream.read(&mut buf).await?;
-			anyhow::ensure!(n > 0, "server closed during handshake");
-			match handshake
-				.process_bytes(&buf[..n])
-				.map_err(|e| anyhow::anyhow!("{e:?}"))?
-			{
-				HandshakeStep::InProgress {
-					handshake: next,
-					response_bytes,
-				} => {
-					handshake = next;
-					if !response_bytes.is_empty() {
-						stream.write_all(&response_bytes).await?;
-					}
-				}
-				HandshakeStep::Completed {
-					response_bytes,
-					remaining_bytes,
-				} => {
-					if !response_bytes.is_empty() {
-						stream.write_all(&response_bytes).await?;
-					}
-					break remaining_bytes;
-				}
-			}
-		};
-
-		let start = tokio::time::Instant::now();
-		let mut session = ClientSession::new(ClientSessionConfig::new());
-		let request = session
-			.request_connection(app.to_string(), start.elapsed())
-			.map_err(|e| anyhow::anyhow!("{e:?}"))?;
-		let mut session: ClientSessionAny = session.into();
-		let mut work = VecDeque::from([request]);
-		if !remaining.is_empty() {
-			let (next, results) = session
-				.handle_input(&remaining, start.elapsed())
-				.map_err(|e| anyhow::anyhow!("{e:?}"))?;
-			session = next;
-			work.extend(results);
-		}
-
-		let mut connected = false;
-		loop {
-			while let Some(res) = work.pop_front() {
-				match res {
-					ClientSessionResult::OutboundResponse(pkt) => {
-						stream.write_all(&pkt.bytes).await?;
-					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::ConnectionRequestAccepted { .. }) => {
-						if !connected {
-							connected = true;
-							let request = match &mut session {
-								ClientSessionAny::Connected(session) => session.request_publishing(
-									stream_key.to_string(),
-									PublishMode::Live,
-									start.elapsed(),
-								),
-								_ => anyhow::bail!("connection accepted while the client session was not connected"),
-							}
-							.map_err(|e| anyhow::anyhow!("{e:?}"))?;
-							work.push_back(request);
-						}
-					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestAccepted) => {
-						let session = match session {
-							ClientSessionAny::Publishing(session) => session,
-							_ => anyhow::bail!("publish accepted while the client session was not publishing"),
-						};
-						return Ok(Self { stream, session, start });
-					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestRejected {
-						code,
-						description,
-					}) => {
-						anyhow::bail!("publish rejected: {code}: {description}");
-					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code, error })
-						if error || code.contains("Denied") || code.contains("Failed") =>
-					{
-						anyhow::bail!("publish denied: {code}");
-					}
-					_ => {}
-				}
-			}
-			let n = stream.read(&mut buf).await?;
-			anyhow::ensure!(n > 0, "server closed before publish accepted");
-			let (next, results) = session
-				.handle_input(&buf[..n], start.elapsed())
-				.map_err(|e| anyhow::anyhow!("{e:?}"))?;
-			session = next;
-			work.extend(results);
-		}
-	}
-
-	async fn send(&mut self, msg: &Message) -> anyhow::Result<()> {
-		let ts = RtmpTimestamp::new(msg.timestamp);
-		let res = match msg.kind {
-			MessageKind::Audio => self.session.publish_audio_data(msg.data.clone(), ts, false),
-			MessageKind::Video => self.session.publish_video_data(msg.data.clone(), ts, false),
-			MessageKind::Data => self.session.publish_data(msg.data.clone(), ts),
-			_ => unreachable!(),
-		}
-		.map_err(|e| anyhow::anyhow!("{e:?}"))?;
-		if let ClientSessionResult::OutboundResponse(pkt) = res {
-			self.stream.write_all(&pkt.bytes).await?;
-		}
-		Ok(())
-	}
-
-	async fn unpublish(mut self) -> anyhow::Result<()> {
-		let (_session, response) = self
-			.session
-			.stop_publishing(self.start.elapsed())
-			.map_err(|e| anyhow::anyhow!("{e:?}"))?;
-		self.stream.write_all(&response.bytes).await?;
-		self.stream.shutdown().await?;
-		Ok(())
-	}
+async fn send(encoder: &mut Forward, msg: &Message) {
+	encoder.send(msg).await.unwrap();
+	encoder.flush().await.unwrap();
 }
 
 /// Spawn a local RTMP receiver that records every incoming message and stream key.
@@ -355,7 +216,6 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 				id: "moq-primary".into(),
 				group: "moq".into(),
 				role: TargetRole::Active,
-				required: false,
 				kind: "moq".into(),
 				url: moq_url.to_string(),
 				broadcast: Some("{app}/{stream_key}".into()),
@@ -365,7 +225,6 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 				id: "rtmp-backup".into(),
 				group: "rtmp".into(),
 				role: TargetRole::Active,
-				required: false,
 				kind: "rtmp".into(),
 				url: format!("rtmp://{rtmp_dst_addr}/app/{{stream_key}}?priority=1"),
 				broadcast: None,
@@ -375,9 +234,7 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 	}];
 
 	let ingest = moq_ingest::start(cfg).await.unwrap();
-	let mut enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "chan42")
-		.await
-		.unwrap();
+	let mut enc = publish(ingest.rtmp_addr, "live", "chan42").await.unwrap();
 
 	let mut announced = moq_consumer.announced();
 
@@ -391,7 +248,7 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 		Message::new(MessageKind::Audio, Bytes::from_static(&[0xaf, 1, 0xde, 0xad]), 42),
 	];
 	for msg in &initial {
-		enc.send(msg).await.unwrap();
+		send(&mut enc, msg).await;
 	}
 
 	// Verify MoQ relay received the broadcast announcement converted locally from RTMP -> MoQ.
@@ -424,14 +281,14 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 	// Kill the MoQ server mid-stream: encoder and RTMP leg MUST survive uninterrupted!
 	let _ = moq_handle.send(true);
 	let extra = Message::new(MessageKind::Video, avc_keyframe(2), 66);
-	enc.send(&extra).await.unwrap();
+	send(&mut enc, &extra).await;
 	let (_, msg) = tokio::time::timeout(Duration::from_secs(5), rtmp_rx.recv())
 		.await
 		.expect("RTMP leg should survive MoQ outage")
 		.unwrap();
 	assert_eq!(msg, extra);
 
-	enc.unpublish().await.unwrap();
+	enc.finish().await.unwrap();
 	ingest.shutdown().await;
 }
 
@@ -451,7 +308,6 @@ async fn first_keyframe_at_timestamp_zero_reaches_moq() {
 			id: "moq".into(),
 			group: "moq".into(),
 			role: TargetRole::Active,
-			required: false,
 			kind: "moq".into(),
 			url: url.to_string(),
 			broadcast: Some("zero.hang".into()),
@@ -459,19 +315,17 @@ async fn first_keyframe_at_timestamp_zero_reaches_moq() {
 		}],
 	}];
 	let ingest = moq_ingest::start(cfg).await.unwrap();
-	let mut enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "zero")
-		.await
-		.unwrap();
+	let mut enc = publish(ingest.rtmp_addr, "live", "zero").await.unwrap();
 	for msg in [
 		Message::new(MessageKind::Video, avc_seq_header(), 0),
 		Message::new(MessageKind::Video, avc_keyframe(1), 0),
 	] {
-		enc.send(&msg).await.unwrap();
+		send(&mut enc, &msg).await;
 	}
 
 	let (_track, mut video) = media(&consumer, "zero.hang", false).await;
 	assert_frame(&mut video, 0, &avc_keyframe(1)[5..]).await;
-	enc.unpublish().await.unwrap();
+	enc.finish().await.unwrap();
 	ingest.shutdown().await;
 }
 
@@ -508,7 +362,6 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 				id: "moq-primary".into(),
 				group: "moq".into(),
 				role: TargetRole::Active,
-				required: false,
 				kind: "moq".into(),
 				url: format!("https://127.0.0.1:{dead_port}"),
 				broadcast: Some("live/{stream_key}".into()),
@@ -518,7 +371,6 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 				id: "rtmp-standby".into(),
 				group: "rtmp".into(),
 				role: TargetRole::Standby,
-				required: false,
 				kind: "rtmp".into(),
 				url: format!("rtmp://{rtmp_dst_addr}/app/{{stream_key}}"),
 				broadcast: None,
@@ -528,20 +380,12 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 	}];
 
 	let ingest = moq_ingest::start(cfg).await.unwrap();
-	let mut enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "auto1")
-		.await
-		.unwrap();
+	let mut enc = publish(ingest.rtmp_addr, "live", "auto1").await.unwrap();
 
 	// Send initial headers once at stream start (before standby is active!).
-	enc.send(&Message::new(MessageKind::Data, on_metadata_bytes(), 0))
-		.await
-		.unwrap();
-	enc.send(&Message::new(MessageKind::Video, avc_seq_header(), 0))
-		.await
-		.unwrap();
-	enc.send(&Message::new(MessageKind::Audio, aac_seq_header(), 0))
-		.await
-		.unwrap();
+	send(&mut enc, &Message::new(MessageKind::Data, on_metadata_bytes(), 0)).await;
+	send(&mut enc, &Message::new(MessageKind::Video, avc_seq_header(), 0)).await;
+	send(&mut enc, &Message::new(MessageKind::Audio, aac_seq_header(), 0)).await;
 
 	// Keep streaming inter frames and keyframes; standby should auto-promote after ~200-450ms
 	// and receive cached metadata + video seq + audio seq + keyframe cleanly!
@@ -549,13 +393,9 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 	let mut received = Vec::new();
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
 	while tokio::time::Instant::now() < deadline && received.len() < 4 {
-		enc.send(&Message::new(MessageKind::Video, avc_interframe(1), ts))
-			.await
-			.unwrap();
+		send(&mut enc, &Message::new(MessageKind::Video, avc_interframe(1), ts)).await;
 		ts += 33;
-		enc.send(&Message::new(MessageKind::Video, avc_keyframe(9), ts))
-			.await
-			.unwrap();
+		send(&mut enc, &Message::new(MessageKind::Video, avc_keyframe(9), ts)).await;
 		ts += 33;
 		tokio::time::sleep(Duration::from_millis(80)).await;
 		while let Ok((_, msg)) = rtmp_rx.try_recv() {
@@ -577,7 +417,7 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 		"cached headers align to hot-attach keyframe timestamp"
 	);
 
-	enc.unpublish().await.unwrap();
+	enc.finish().await.unwrap();
 	ingest.shutdown().await;
 }
 
@@ -614,7 +454,6 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 							id: "moq".into(),
 							group: "moq".into(),
 							role: TargetRole::Active,
-							required: false,
 							destination: Destination::Moq {
 								url: moq_url,
 								broadcast: "live/broadcaster-1".into(),
@@ -624,7 +463,6 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 							id: "rtmp".into(),
 							group: "rtmp".into(),
 							role: TargetRole::Standby,
-							required: false,
 							destination: Destination::Rtmp {
 								url: Url::parse(&format!("rtmp://{rtmp_dst_addr}/app/secret_backup_key")).unwrap(),
 								stream_key: None,
@@ -657,25 +495,13 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 	let ingest = moq_ingest::start(cfg).await.unwrap();
 
 	// Unauthorized stream key is rejected by webhook.
-	assert!(
-		TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "bad_key")
-			.await
-			.is_err()
-	);
+	assert!(publish(ingest.rtmp_addr, "live", "bad_key").await.is_err());
 
 	// Authorized stream key connects and streams to MoQ while RTMP stays dormant.
-	let mut enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "good_key")
-		.await
-		.unwrap();
-	enc.send(&Message::new(MessageKind::Data, on_metadata_bytes(), 0))
-		.await
-		.unwrap();
-	enc.send(&Message::new(MessageKind::Video, avc_seq_header(), 0))
-		.await
-		.unwrap();
-	enc.send(&Message::new(MessageKind::Video, avc_keyframe(1), 33))
-		.await
-		.unwrap();
+	let mut enc = publish(ingest.rtmp_addr, "live", "good_key").await.unwrap();
+	send(&mut enc, &Message::new(MessageKind::Data, on_metadata_bytes(), 0)).await;
+	send(&mut enc, &Message::new(MessageKind::Video, avc_seq_header(), 0)).await;
+	send(&mut enc, &Message::new(MessageKind::Video, avc_keyframe(1), 33)).await;
 
 	let http = reqwest::Client::new();
 	// Wait until moq-ingest has ingested the initial headers & keyframe before break-glass.
@@ -725,13 +551,9 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 
 	use moq_ingest::target::TargetState::Connected;
 	wait_targets(&ingest, |ts| ts.iter().any(|t| t.id == "rtmp" && t.state == Connected)).await;
-	enc.send(&Message::new(MessageKind::Video, avc_interframe(6), 66))
-		.await
-		.unwrap();
+	send(&mut enc, &Message::new(MessageKind::Video, avc_interframe(6), 66)).await;
 	assert_frame(&mut video, 66, &avc_interframe(6)[5..]).await;
-	enc.send(&Message::new(MessageKind::Video, avc_keyframe(7), 99))
-		.await
-		.unwrap();
+	send(&mut enc, &Message::new(MessageKind::Video, avc_keyframe(7), 99)).await;
 	for expected in [on_metadata_bytes(), avc_seq_header(), avc_keyframe(7)] {
 		let (key, msg) = timeout(IO_WAIT, rtmp_rx.recv()).await.unwrap().unwrap();
 		assert_eq!(key, "secret_backup_key");
@@ -753,7 +575,7 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 	assert!(response.status().is_success());
 	wait_targets(&ingest, |ts| ts.iter().any(|t| t.kind == "moq" && t.state == Connected)).await;
 	let delta = Message::new(MessageKind::Video, avc_interframe(8), 132);
-	enc.send(&delta).await.unwrap();
+	send(&mut enc, &delta).await;
 	loop {
 		let (_, msg) = timeout(IO_WAIT, rtmp_rx.recv()).await.unwrap().unwrap();
 		if msg.timestamp > 99 {
@@ -761,9 +583,7 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 			break;
 		}
 	}
-	enc.send(&Message::new(MessageKind::Video, avc_keyframe(9), 165))
-		.await
-		.unwrap();
+	send(&mut enc, &Message::new(MessageKind::Video, avc_keyframe(9), 165)).await;
 	let (_restored_track, mut restored) = media(&moq_consumer, "live/restored", false).await;
 	assert_frame(&mut restored, 165, &avc_keyframe(9)[5..]).await;
 	wait_targets(&ingest, |ts| ts.len() == 1 && ts[0].kind == "moq").await;
@@ -781,12 +601,12 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 	assert!(prom.contains("moq_ingest_streams_accepted_total 1"));
 	assert!(prom.contains("moq_ingest_break_glass_updates_total 1"));
 
-	enc.unpublish().await.unwrap();
+	enc.finish().await.unwrap();
 	webhook_task.abort();
 	ingest.shutdown().await;
 }
 
-async fn rtmp_stream(addr: SocketAddr, failover: FailoverConfig) -> (moq_ingest::RunningServer, TestEncoder, String) {
+async fn rtmp_stream(addr: SocketAddr, failover: FailoverConfig) -> (moq_ingest::RunningServer, Forward, String) {
 	let mut cfg = Config {
 		failover,
 		..Default::default()
@@ -800,7 +620,6 @@ async fn rtmp_stream(addr: SocketAddr, failover: FailoverConfig) -> (moq_ingest:
 			id: "old".into(),
 			group: "rtmp".into(),
 			role: TargetRole::Active,
-			required: false,
 			kind: "rtmp".into(),
 			url: format!("rtmp://{addr}/app/live?token=old"),
 			broadcast: None,
@@ -808,9 +627,7 @@ async fn rtmp_stream(addr: SocketAddr, failover: FailoverConfig) -> (moq_ingest:
 		}],
 	}];
 	let ingest = moq_ingest::start(cfg).await.unwrap();
-	let enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "cam")
-		.await
-		.unwrap();
+	let enc = publish(ingest.rtmp_addr, "live", "cam").await.unwrap();
 	let id = ingest.registry.list().await.pop().unwrap().id;
 	(ingest, enc, id)
 }
@@ -820,7 +637,6 @@ fn replacement(addr: SocketAddr, key: &str) -> TargetSpec {
 		id: "new".into(),
 		group: "rtmp".into(),
 		role: TargetRole::Active,
-		required: false,
 		destination: Destination::Rtmp {
 			url: Url::parse(&format!("rtmp://{addr}/app")).unwrap(),
 			stream_key: Some(key.into()),
@@ -840,7 +656,7 @@ async fn rotating_credentials_stops_the_old_publisher_before_republishing() {
 		assert_eq!(first.stream_key(), "live?token=old");
 		let mut old = first.open().await.unwrap();
 		let header = Message::new(MessageKind::Audio, aac_seq_header(), 0);
-		enc.send(&header).await.unwrap();
+		send(&mut enc, &header).await;
 		assert_eq!(old.next().await.unwrap(), Some(header));
 		assert!(
 			ingest
@@ -863,7 +679,7 @@ async fn rotating_credentials_stops_the_old_publisher_before_republishing() {
 		})
 		.await;
 		let audio = Message::new(MessageKind::Audio, Bytes::from_static(&[0xaf, 1, 0x42]), 41);
-		enc.send(&audio).await.unwrap();
+		send(&mut enc, &audio).await;
 		assert_eq!(
 			new.next().await.unwrap(),
 			Some(Message::new(MessageKind::Audio, aac_seq_header(), 41))
@@ -872,7 +688,7 @@ async fn rotating_credentials_stops_the_old_publisher_before_republishing() {
 	})
 	.await
 	.unwrap();
-	enc.unpublish().await.unwrap();
+	enc.finish().await.unwrap();
 	ingest.shutdown().await;
 }
 
@@ -897,10 +713,10 @@ async fn stalled_replacement_keeps_old_media_until_cutover_timeout() {
 	})
 	.await;
 	let header = Message::new(MessageKind::Video, avc_seq_header(), 0);
-	enc.send(&header).await.unwrap();
+	send(&mut enc, &header).await;
 	assert_eq!(timeout(IO_WAIT, old.next()).await.unwrap().unwrap(), Some(header));
 	let key = Message::new(MessageKind::Video, avc_keyframe(4), 100);
-	enc.send(&key).await.unwrap();
+	send(&mut enc, &key).await;
 	assert_eq!(timeout(IO_WAIT, old.next()).await.unwrap().unwrap(), Some(key));
 	for expected in [avc_seq_header(), avc_keyframe(4)] {
 		let (_, msg) = timeout(IO_WAIT, ready_rx.recv()).await.unwrap().unwrap();
@@ -908,7 +724,7 @@ async fn stalled_replacement_keeps_old_media_until_cutover_timeout() {
 	}
 	// One primed replacement cannot retire the old publisher while the other is dialing.
 	let delta = Message::new(MessageKind::Video, avc_interframe(5), 133);
-	enc.send(&delta).await.unwrap();
+	send(&mut enc, &delta).await;
 	assert_eq!(timeout(IO_WAIT, old.next()).await.unwrap().unwrap(), Some(delta));
 	assert_eq!(ingest.registry.list().await[0].targets.len(), 3);
 	tokio::time::pause();
@@ -916,7 +732,7 @@ async fn stalled_replacement_keeps_old_media_until_cutover_timeout() {
 	tokio::time::resume();
 	assert!(timeout(IO_WAIT, old.next()).await.unwrap().unwrap().is_none());
 	wait_targets(&ingest, |ts| ts.len() == 2 && ts.iter().all(|t| t.id != "old")).await;
-	enc.unpublish().await.unwrap();
+	enc.finish().await.unwrap();
 	ingest.shutdown().await;
 }
 
@@ -930,12 +746,10 @@ async fn full_queue_during_dial_does_not_block_unpublish() {
 	let (ingest, mut enc, _) = rtmp_stream(stalled.local_addr().unwrap(), failover).await;
 	let _socket = timeout(IO_WAIT, stalled.accept()).await.unwrap().unwrap();
 	for ts in 0..2 {
-		enc.send(&Message::new(MessageKind::Audio, aac_seq_header(), ts))
-			.await
-			.unwrap();
+		send(&mut enc, &Message::new(MessageKind::Audio, aac_seq_header(), ts)).await;
 	}
 	wait_targets(&ingest, |ts| ts[0].messages_dropped > 0).await;
-	enc.unpublish().await.unwrap();
+	enc.finish().await.unwrap();
 	timeout(IO_WAIT, async {
 		while !ingest.registry.list().await.is_empty() {
 			tokio::task::yield_now().await;
@@ -963,7 +777,7 @@ async fn invalid_destinations_fail_without_reconnecting() {
 		assert_eq!(target.state, moq_ingest::target::TargetState::Failed);
 		assert_eq!(target.reconnects, 0, "{}", target.kind);
 	}
-	enc.unpublish().await.unwrap();
+	enc.finish().await.unwrap();
 	ingest.shutdown().await;
 }
 
@@ -990,7 +804,6 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 				id: "moq".into(),
 				group: "moq".into(),
 				role: TargetRole::Active,
-				required: false,
 				kind: "moq".into(),
 				url: moq_url.to_string(),
 				broadcast: Some("{app}/{stream_key}".into()),
@@ -1000,7 +813,6 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 				id: "rtmp".into(),
 				group: "rtmp".into(),
 				role: TargetRole::Active,
-				required: false,
 				kind: "rtmp".into(),
 				url: format!("rtmp://{rtmp_addr}/app/{{stream_key}}"),
 				broadcast: None,
@@ -1009,9 +821,7 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 		],
 	}];
 	let ingest = moq_ingest::start(cfg).await.unwrap();
-	let mut enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "cam")
-		.await
-		.unwrap();
+	let mut enc = publish(ingest.rtmp_addr, "live", "cam").await.unwrap();
 	let Request::Publish(remote) = timeout(IO_WAIT, rtmp.accept()).await.unwrap() else {
 		panic!("expected publish")
 	};
@@ -1020,14 +830,14 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 		Message::new(MessageKind::Video, avc_seq_header(), 0),
 		Message::new(MessageKind::Video, avc_keyframe(1), 33),
 	] {
-		enc.send(&msg).await.unwrap();
+		send(&mut enc, &msg).await;
 	}
 	let mut following = moq_consumer.follow("live/cam", None).unwrap();
 	let first = timeout(IO_WAIT, following.available()).await.unwrap().unwrap().unwrap();
 	let (_track, mut video) = first_group(&first, false).await;
 	assert_frame(&mut video, 33, &avc_keyframe(1)[5..]).await;
 
-	enc.unpublish().await.unwrap();
+	enc.finish().await.unwrap();
 	timeout(IO_WAIT, async {
 		while ingest.registry.active_count().await > 0 {
 			tokio::task::yield_now().await;
@@ -1040,20 +850,18 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 		.expect("the RTMP sibling should unpublish without waiting for the MoQ linger");
 
 	// The freed slot admits a republish, whose media reaches the same MoQ path.
-	let mut enc = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "cam")
-		.await
-		.unwrap();
+	let mut enc = publish(ingest.rtmp_addr, "live", "cam").await.unwrap();
 	for msg in [
 		Message::new(MessageKind::Video, avc_seq_header(), 0),
 		Message::new(MessageKind::Video, avc_keyframe(2), 66),
 	] {
-		enc.send(&msg).await.unwrap();
+		send(&mut enc, &msg).await;
 	}
 	// The new publisher takes the path over from the lingering one.
 	let next = timeout(IO_WAIT, following.available()).await.unwrap().unwrap().unwrap();
 	let (_track, mut video) = first_group(&next, false).await;
 	assert_frame(&mut video, 66, &avc_keyframe(2)[5..]).await;
-	enc.unpublish().await.unwrap();
+	enc.finish().await.unwrap();
 	ingest.shutdown().await;
 }
 
@@ -1112,15 +920,11 @@ async fn insecure_moq_still_verifies_webhook_and_rtmps_certificates() {
 		);
 	};
 	let (encoder, (), ()) = timeout(IO_WAIT, async {
-		tokio::join!(
-			TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "cam"),
-			reject(webhook),
-			reject(rtmps)
-		)
+		tokio::join!(publish(ingest.rtmp_addr, "live", "cam"), reject(webhook), reject(rtmps))
 	})
 	.await
 	.unwrap();
-	encoder.unwrap().unpublish().await.unwrap();
+	encoder.unwrap().finish().await.unwrap();
 	ingest.shutdown().await;
 }
 
@@ -1187,21 +991,15 @@ async fn queue_gap_after_queued_keyframe_waits_for_another_keyframe() {
 			.into_iter()
 			.enumerate()
 		{
-			enc.send(&Message::new(MessageKind::Video, data, ts as u32))
-				.await
-				.unwrap();
+			send(&mut enc, &Message::new(MessageKind::Video, data, ts as u32)).await;
 		}
 		wait_targets(&ingest, |ts| ts[0].messages_dropped == 1).await;
 		let mut remote = publish.open().await.unwrap();
 		for expected in [avc_seq_header(), avc_keyframe(1)] {
 			assert_eq!(remote.next().await.unwrap().unwrap().data, expected);
 		}
-		enc.send(&Message::new(MessageKind::Video, avc_interframe(3), 3))
-			.await
-			.unwrap();
-		enc.send(&Message::new(MessageKind::Video, avc_keyframe(4), 4))
-			.await
-			.unwrap();
+		send(&mut enc, &Message::new(MessageKind::Video, avc_interframe(3), 3)).await;
+		send(&mut enc, &Message::new(MessageKind::Video, avc_keyframe(4), 4)).await;
 		for data in [avc_seq_header(), avc_keyframe(4)] {
 			assert_eq!(
 				remote.next().await.unwrap(),
@@ -1238,9 +1036,7 @@ async fn duplicate_id_takes_the_only_slot_and_receives_break_glass() {
 	let webhook = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 	let ingest = moq_ingest::start(config).await.unwrap();
 	timeout(IO_WAIT, async {
-		let _old = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "a")
-			.await
-			.unwrap();
+		let _old = publish(ingest.rtmp_addr, "live", "a").await.unwrap();
 		let Request::Publish(first) = upstream.accept().await else {
 			panic!()
 		};
@@ -1249,9 +1045,12 @@ async fn duplicate_id_takes_the_only_slot_and_receives_break_glass() {
 			targets[0].state == moq_ingest::target::TargetState::Connected
 		})
 		.await;
-		let mut next = TestEncoder::connect_and_publish(ingest.rtmp_addr, "live", "b")
-			.await
-			.unwrap();
+		// Capture the replacement's local address before handing its socket to the RTMP client.
+		let socket = TcpStream::connect(ingest.rtmp_addr).await.unwrap();
+		let peer = socket.local_addr().unwrap();
+		let url = Url::parse(&format!("rtmp://{}/live", ingest.rtmp_addr)).unwrap();
+		let client = Client::with_stream(socket, &url).await.unwrap();
+		let mut next = client.forward("b").await.unwrap();
 		tokio::select! {
 			biased;
 			end = first.next() => assert!(end.unwrap().is_none()),
@@ -1263,6 +1062,7 @@ async fn duplicate_id_takes_the_only_slot_and_receives_break_glass() {
 		let mut second = second.open().await.unwrap();
 		let header = Message::new(MessageKind::Audio, aac_seq_header(), 0);
 		next.send(&header).await.unwrap();
+		next.flush().await.unwrap();
 		assert_eq!(second.next().await.unwrap(), Some(header));
 		let http = reqwest::Client::new();
 		let streams: serde_json::Value = http
@@ -1274,10 +1074,7 @@ async fn duplicate_id_takes_the_only_slot_and_receives_break_glass() {
 			.await
 			.unwrap();
 		assert_eq!(streams["streams"].as_array().unwrap().len(), 1);
-		assert_eq!(
-			streams["streams"][0]["peer"],
-			next.stream.local_addr().unwrap().to_string()
-		);
+		assert_eq!(streams["streams"][0]["peer"], peer.to_string());
 		let result: serde_json::Value = http
 			.post(format!("http://{}/v1/break-glass", ingest.admin_addr))
 			.json(&serde_json::json!({"disabled_groups":["rtmp"]}))
@@ -1382,8 +1179,8 @@ async fn shutdown_flushes_concurrent_stream_ends_and_counts_delivery_errors() {
 	let metrics = ingest.metrics.clone();
 	let registry = ingest.registry.clone();
 	let (_a, _b) = tokio::try_join!(
-		TestEncoder::connect_and_publish(ingest.rtmp_addr, "a", "key"),
-		TestEncoder::connect_and_publish(ingest.rtmp_addr, "b", "key")
+		publish(ingest.rtmp_addr, "a", "key"),
+		publish(ingest.rtmp_addr, "b", "key")
 	)
 	.unwrap();
 	timeout(IO_WAIT, ingest.shutdown()).await.unwrap();

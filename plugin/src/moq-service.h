@@ -4,7 +4,6 @@
 #include <obs-module.h>
 
 struct MoQService {
-	// TODO: Define needed params to connect to a relay
 	std::string server;
 	std::string path;
 	// The dock's publish token, which the output presents through the client's tokens.

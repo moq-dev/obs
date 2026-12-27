@@ -12,6 +12,7 @@ fn unknown_keys_are_errors_at_every_level() {
 		("[webhook]", "route-url"),
 		("[[routes]]", "streamkey"),
 		("[[routes]]\nstream_key = '*'\n[[routes.targets]]", "streamkey"),
+		("[[routes]]\nstream_key = '*'\n[[routes.targets]]", "required"),
 	] {
 		let error = toml::from_str::<Config>(&format!("{section}\n{typo} = 'typo'")).unwrap_err();
 		assert!(error.message().contains(&format!("unknown field `{typo}`")), "{error}");
