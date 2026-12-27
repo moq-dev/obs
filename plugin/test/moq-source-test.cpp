@@ -52,6 +52,13 @@ int g_failures = 0;
 
 // ------------------------------------------------------------------ libobs stubs
 
+struct obs_properties {
+	void *param;
+	void (*destroy)(void *);
+	obs_property_clicked_t reconnect;
+	void *data;
+};
+
 namespace {
 // The settings object the plugin reads through obs_data_get_string. The test
 // owns it and hands its address across as an opaque obs_data_t.
@@ -131,8 +138,10 @@ AudioOut lastAudio()
 std::atomic<uint32_t> g_obs_sample_rate{48000};
 std::atomic<int> g_refreshes{0};
 std::string g_status;
-obs_property_clicked_t g_reconnect = nullptr;
-void *g_reconnect_data = nullptr;
+void *g_source_ctx = nullptr;
+int g_weak_refs = 0, g_strong_refs = 0;
+// Only intercept the blank on the calling thread, never an unrelated worker output.
+thread_local std::function<void()> g_on_blank;
 
 // The bmalloc/bfree balance, so anything the source allocates through OBS and leaks shows up.
 std::atomic<long> g_live_allocs{0};
@@ -242,11 +251,22 @@ void obs_source_update_properties(obs_source_t *)
 	g_refreshes++;
 }
 
-obs_property_t *obs_properties_add_button2(obs_properties_t *, const char *, const char *,
+obs_properties_t *obs_properties_create_param(void *param, void (*destroy)(void *))
+{
+	return new obs_properties{param, destroy, nullptr, nullptr};
+}
+
+void obs_properties_destroy(obs_properties_t *props)
+{
+	props->destroy(props->param);
+	delete props;
+}
+
+obs_property_t *obs_properties_add_button2(obs_properties_t *props, const char *, const char *,
 					   obs_property_clicked_t clicked, void *data)
 {
-	g_reconnect = clicked;
-	g_reconnect_data = data;
+	props->reconnect = clicked;
+	props->data = data;
 	return reinterpret_cast<obs_property_t *>(0x14);
 }
 
@@ -255,9 +275,35 @@ obs_property_t *obs_properties_add_bool(obs_properties_t *, const char *, const 
 	return reinterpret_cast<obs_property_t *>(0x13);
 }
 
-obs_properties_t *obs_properties_create(void)
+obs_weak_source_t *obs_source_get_weak_source(obs_source_t *source)
 {
-	return reinterpret_cast<obs_properties_t *>(0x11);
+	++g_weak_refs;
+	return reinterpret_cast<obs_weak_source_t *>(source);
+}
+
+obs_source_t *obs_weak_source_get_source(obs_weak_source_t *weak)
+{
+	if (!g_source_ctx)
+		return nullptr;
+	++g_strong_refs;
+	return reinterpret_cast<obs_source_t *>(weak);
+}
+
+void obs_weak_source_release(obs_weak_source_t *weak)
+{
+	if (weak)
+		--g_weak_refs;
+}
+
+void obs_source_release(obs_source_t *source)
+{
+	if (source)
+		--g_strong_refs;
+}
+
+void *obs_obj_get_data(void *)
+{
+	return g_source_ctx;
 }
 
 obs_property_t *obs_properties_add_text(obs_properties_t *, const char *name, const char *label,
@@ -270,13 +316,15 @@ obs_property_t *obs_properties_add_text(obs_properties_t *, const char *name, co
 
 void obs_source_output_video(obs_source_t *, const struct obs_source_frame *frame)
 {
-	if (auto *ctx = frame ? g_reenter.exchange(nullptr) : nullptr) {
-		std::lock_guard<std::mutex> lock(ctx->mutex);
-		moq_source_disconnect_locked(ctx);
-	}
 	if (!frame) {
 		g_blank_calls++;
+		if (auto callback = std::exchange(g_on_blank, {}))
+			callback();
 		return;
+	}
+	if (auto *ctx = g_reenter.exchange(nullptr)) {
+		std::lock_guard<std::mutex> lock(ctx->mutex);
+		moq_source_disconnect_locked(ctx);
 	}
 	g_last_timestamp = frame->timestamp;
 	{
@@ -462,12 +510,14 @@ void reset(std::string url, std::string broadcast = "obs/test")
 	}
 	g_obs_sample_rate = 48000;
 	g_blank_calls = 0;
+	g_refreshes = 0;
 	g_live_allocs = 0;
 }
 
 void *createSource()
 {
-	return g_info.create(settingsData(), fakeSource());
+	g_source_ctx = g_info.create(settingsData(), fakeSource());
+	return g_source_ctx;
 }
 
 // Destroy, then check the invariants every scenario shares: the connection is gone,
@@ -482,6 +532,7 @@ void destroySource(void *source)
 	}
 	auto executor = ctx->worker.Executor();
 	g_info.destroy(source);
+	g_source_ctx = nullptr;
 
 	CHECK(connection.expired());
 	CHECK(!executor([] { std::abort(); }));
@@ -798,7 +849,9 @@ int main()
 		TestRelay relay;
 		reset("moqz://localhost");
 		auto *ctx = static_cast<moq_source *>(createSource());
-		g_info.get_properties(ctx);
+		Drain(ctx->worker);
+		CHECK(g_refreshes == 0);
+		obs_properties_destroy(g_info.get_properties(ctx));
 		CHECK(g_status.find("Unsupported") != std::string::npos && !ctx->connection);
 		g_settings.url = relay.Url();
 		g_settings.broadcast = "room//cam";
@@ -816,18 +869,18 @@ int main()
 		g_info.get_defaults(settingsData());
 		CHECK(g_settings.url.empty() && g_settings.broadcast == "obs/test");
 		auto *ctx = static_cast<moq_source *>(createSource());
-		g_info.get_properties(ctx);
+		obs_properties_destroy(g_info.get_properties(ctx));
 		CHECK(g_status == "Status: Disconnected");
 		CHECK(!ctx->connection);
 		g_settings.url = "http://localhost";
 		g_settings.token = "secret";
 		g_info.update(ctx, settingsData());
-		g_info.get_properties(ctx);
+		obs_properties_destroy(g_info.get_properties(ctx));
 		CHECK(g_status.find("secure relay URL") != std::string::npos);
 		g_settings.url = "https://localhost/?jwt=other";
 		g_info.update(ctx, settingsData());
 		Drain(ctx->worker);
-		g_info.get_properties(ctx);
+		obs_properties_destroy(g_info.get_properties(ctx));
 		CHECK(g_refreshes >= 2 && g_status.find("jwt") != std::string::npos);
 		CHECK(!ctx->connection && ctx->reconnect.due == Clock::time_point::max());
 		destroySource(ctx);
@@ -839,7 +892,7 @@ int main()
 		reset(url);
 		g_settings.token = "secret";
 		auto *ctx = static_cast<moq_source *>(createSource());
-		g_info.get_properties(ctx);
+		obs_properties_destroy(g_info.get_properties(ctx));
 		const auto reason = MoQValidateRelayUrl(url, "secret");
 		CHECK(!reason.empty() && g_status == "Status: " + reason);
 		CHECK(!ctx->connection && ctx->reconnect.due == Clock::time_point::max());
@@ -858,10 +911,13 @@ int main()
 		relay.ServeFingerprint();
 		Publisher publisher(relay, "obs/test");
 		CHECK(publisher.WriteUntil([] { return g_output_audio && g_output_frames; }));
-		g_info.get_properties(ctx);
+		auto *props = g_info.get_properties(ctx);
 		CHECK(g_status.find("Status: Playing") == 0);
-		CHECK(g_reconnect && g_reconnect_data == ctx);
-		g_reconnect(nullptr, nullptr, g_reconnect_data);
+		g_on_blank = [] {
+			CHECK(g_strong_refs == 1);
+		};
+		CHECK(!props->reconnect(props, nullptr, props->data));
+		CHECK(!g_on_blank && g_strong_refs == 0);
 		CHECK(WaitFor([&] { return relay.Accepted() == 2; }));
 		{
 			std::lock_guard lock(ctx->mutex);
@@ -869,11 +925,50 @@ int main()
 			moq_source_on_state(ctx, conn, moq::unexpected(moq::Error(moq::Error::kForbidden{})));
 			CHECK(!ctx->connection && ctx->reconnect.due == Clock::time_point::max());
 		}
-		g_info.get_properties(ctx);
+		obs_properties_destroy(g_info.get_properties(ctx));
 		CHECK(g_status == "Status: " + moq::Error(moq::Error::kForbidden{}).to_string());
 		destroySource(ctx);
+		const int blanks = g_blank_calls;
+		CHECK(!props->reconnect(props, nullptr, props->data));
+		CHECK(g_blank_calls == blanks && g_strong_refs == 0);
+		obs_properties_destroy(props);
+		CHECK(g_weak_refs == 0);
 	}
 	report("late relay, manual reconnect and terminal auth refusal");
+
+	// OBS can apply new settings synchronously while the failed connection blanks its frame.
+	// The replacement may be a live dial or a deliberate disconnect.
+	{
+		TestRelay relay;
+		reset("");
+		auto *ctx = static_cast<moq_source *>(createSource());
+		const auto error = moq::Error(moq::Error::kTransport{"offline"});
+		{
+			std::lock_guard lock(ctx->mutex);
+			g_settings.url = relay.Url();
+			g_on_blank = [&] {
+				g_info.update(ctx, settingsData());
+			};
+			moq_source_fail_locked(ctx, error);
+			auto conn = ctx->connection;
+			CHECK(conn && conn->url == g_settings.url);
+			CHECK(ctx->status == "Connecting…" && ctx->reconnect.due == Clock::time_point::max());
+			moq_source_dial(ctx);
+			CHECK(ctx->connection == conn);
+
+			g_settings.url.clear();
+			g_on_blank = [&] {
+				g_info.update(ctx, settingsData());
+			};
+			moq_source_on_catalog(ctx, conn, moq::unexpected(error));
+			CHECK(!ctx->connection && ctx->status == "Disconnected");
+			CHECK(conn->retry_catalog.due == Clock::time_point::max());
+			moq_source_dial(ctx);
+			CHECK(!ctx->connection);
+		}
+		destroySource(ctx);
+	}
+	report("settings applied during blanking supersede connection and catalog errors");
 
 	{
 		// The preceding test exercises the real late relay. Inject a transport
@@ -983,6 +1078,7 @@ int main()
 		const int blanks = g_blank_calls;
 		g_reenter = ctx;
 		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		Drain(ctx->worker);
 		CHECK(g_blank_calls > blanks);
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);

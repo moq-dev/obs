@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <obs-module.h>
+#include <obs.hpp>
 #include <util/util_uint64.h>
 #ifdef MOQ_OBS_GRAPHICS
 #include <util/platform.h>
@@ -235,6 +236,8 @@ struct moq_source {
 	bool keylog = false;
 	std::string status = "Disconnected";
 	Backoff reconnect;
+	uint64_t generation = 0;
+	bool created = false;
 	// End of the last output of each kind and when the newest one was sent.
 	uint64_t next_audio = 0, next_video = 0;
 	std::optional<Clock::time_point> last_output;
@@ -256,6 +259,11 @@ struct moq_source {
 
 	// Runs every continuation; destroy stops it before freeing the source.
 	MoQWorker worker;
+};
+
+struct MoQSourcePropertiesParam {
+	OBSWeakSource weak;
+	moq_source *ctx;
 };
 
 } // namespace
@@ -331,7 +339,9 @@ static void *moq_source_create(obs_data_t *settings, obs_source_t *source)
 	// Load settings from OBS - this will auto-connect if settings are valid
 	// (moq_source_update detects settings changed from empty and reconnects)
 	moq_source_update(ctx.get(), settings);
-
+	// Initial status is read directly when OBS first asks for properties.
+	std::lock_guard<std::mutex> lock(ctx->mutex);
+	ctx->created = true;
 	return ctx.release();
 }
 
@@ -381,6 +391,7 @@ static void moq_source_update(void *data, obs_data_t *settings)
 	ctx->broadcast = broadcast;
 	ctx->token = token;
 	ctx->keylog = keylog;
+	++ctx->generation;
 	moq_source_reconnect(ctx);
 }
 
@@ -394,7 +405,11 @@ static void moq_source_get_defaults(obs_data_t *settings)
 
 static obs_properties_t *moq_source_properties(void *data)
 {
-	obs_properties_t *props = obs_properties_create();
+	auto *ctx = static_cast<moq_source *>(data);
+	auto *param = new MoQSourcePropertiesParam{ctx ? OBSGetWeakRef(ctx->source) : OBSWeakSource{}, ctx};
+	obs_properties_t *props = obs_properties_create_param(param, [](void *data) {
+		delete static_cast<MoQSourcePropertiesParam *>(data);
+	});
 
 	auto *url = obs_properties_add_text(props, "url", "URL", OBS_TEXT_DEFAULT);
 	obs_property_set_long_description(url, "Relay URL. Leave empty to keep this source disconnected.");
@@ -409,7 +424,6 @@ static obs_properties_t *moq_source_properties(void *data)
 	auto *keylog = obs_properties_add_bool(props, "quic_keylog", "TLS key log");
 	obs_property_set_long_description(
 		keylog, "Writes TLS secrets to SSLKEYLOGFILE. Enabling this fails unless OBS has SSLKEYLOGFILE set.");
-	auto *ctx = static_cast<moq_source *>(data);
 	std::string label = "Status: ";
 	if (ctx) {
 		std::lock_guard<std::mutex> lock(ctx->mutex);
@@ -438,13 +452,20 @@ static obs_properties_t *moq_source_properties(void *data)
 	auto *button = obs_properties_add_button2(
 		props, "reconnect", "Reconnect",
 		[](obs_properties_t *, obs_property_t *, void *data) {
-			if (auto *ctx = static_cast<moq_source *>(data)) {
-				std::lock_guard<std::mutex> lock(ctx->mutex);
-				moq_source_reconnect(ctx);
-			}
-			return false;
+			return MoQGuard([&] {
+				// Properties can outlive the source. Pin it through the unlocked video output.
+				auto *param = static_cast<MoQSourcePropertiesParam *>(data);
+				if (!param->weak)
+					return false;
+				OBSSource strong = OBSGetStrongRef(param->weak);
+				if (!strong || obs_obj_get_data(strong) != param->ctx)
+					return false;
+				std::lock_guard<std::mutex> lock(param->ctx->mutex);
+				moq_source_reconnect(param->ctx);
+				return false;
+			});
 		},
-		ctx);
+		param);
 	obs_property_set_enabled(button, ctx != nullptr);
 
 	return props;
@@ -456,6 +477,8 @@ static void moq_source_status(moq_source *ctx, const std::string &status)
 	if (ctx->status == status)
 		return;
 	ctx->status = status;
+	if (!ctx->created)
+		return;
 	ctx->worker.Executor()([ctx] { obs_source_update_properties(ctx->source); });
 }
 
@@ -501,6 +524,8 @@ static void moq_source_arm(moq_source *ctx)
 					for (auto &rendition : conn->video_renditions)
 						rendition.failed = false;
 					moq_source_subscribe_video(ctx, conn, *conn->catalog_snapshot);
+					if (ctx->connection != conn)
+						return;
 				}
 				if (conn->retry_audio.take(now)) {
 					for (auto &rendition : conn->audio_renditions)
@@ -521,7 +546,10 @@ static void moq_source_fail_locked(moq_source *ctx, const moq::Error &error, boo
 			   !std::holds_alternative<moq::Error::kInvalidPrefix>(kind) &&
 			   !std::holds_alternative<moq::Error::kInvalidIdentity>(kind);
 	moq_source_disconnect_locked(ctx);
+	const auto generation = ctx->generation;
 	moq_source_blank_video(ctx);
+	if (ctx->generation != generation)
+		return;
 	moq_source_status(ctx, error.to_string() + (retry ? " (retrying…)" : ""));
 	if (retry) {
 		ctx->reconnect.schedule();
@@ -542,10 +570,12 @@ static moq::ClientConfig moq_source_client_config(const moq_source &ctx)
 // An explicit reconnect starts a new retry sequence under the source lock.
 static void moq_source_reconnect(struct moq_source *ctx)
 {
+	++ctx->generation;
 	moq_source_disconnect_locked(ctx);
 	ctx->reconnect = {};
+	const auto generation = ctx->generation;
 	moq_source_blank_video(ctx);
-	if (ctx->connection)
+	if (ctx->generation != generation)
 		return; // An update re-entered while blanking.
 	if (ctx->url.empty()) {
 		moq_source_status(ctx, "Disconnected");
@@ -556,6 +586,8 @@ static void moq_source_reconnect(struct moq_source *ctx)
 
 static void moq_source_dial(moq_source *ctx)
 {
+	if (ctx->url.empty() || ctx->connection)
+		return;
 	const std::string invalid = MoQValidateRelayUrl(ctx->url, ctx->token);
 	if (!invalid.empty()) {
 		moq_source_status(ctx, invalid);
@@ -765,6 +797,8 @@ static void moq_source_on_catalog(struct moq_source *ctx, const std::shared_ptr<
 		moq_source_clear_video_locked(ctx);
 		moq_source_clear_audio_locked(ctx);
 		moq_source_blank_video(ctx);
+		if (ctx->connection != conn)
+			return;
 		moq_source_status(ctx, "Catalog: " + error.to_string());
 		if (!moq::error_is_auth(error))
 			conn->retry_catalog.schedule();
@@ -1748,6 +1782,8 @@ static void moq_source_clear_video_locked(struct moq_source *ctx)
 // NOTE: Caller must hold ctx->mutex.
 static void moq_source_disconnect_locked(struct moq_source *ctx)
 {
+	// Every settings change and reconnect comes through here, even when already disconnected.
+	++ctx->generation;
 	ctx->reconnect.due = Clock::time_point::max();
 	ctx->worker.WakeAt({}, {});
 	moq_source_clear_video_locked(ctx);
