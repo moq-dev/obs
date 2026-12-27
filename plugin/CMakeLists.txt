@@ -535,10 +535,7 @@ if(ENABLE_QT)
     obs-moq
     PRIVATE $<$<C_COMPILER_ID:Clang,AppleClang>:-Wno-quoted-include-in-framework-header -Wno-comma>
   )
-  set_target_properties(
-    obs-moq
-    PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON
-  )
+  set_target_properties(obs-moq PROPERTIES AUTOMOC ON)
 endif()
 
 target_sources(
