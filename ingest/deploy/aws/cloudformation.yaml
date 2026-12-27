@@ -111,7 +111,7 @@ Parameters:
     Description: >
       Expose plaintext RTMP on public NLB port 1935. Set to "false" (requires CertificateArn)
       so stream keys only cross the internet inside RTMPS: the 1935 listener is removed and
-      instances accept port 1935 only from inside the VPC (the NLB's private addresses).
+      instances accept port 1935 only from the NLB security group.
 
   EnableGlobalAccelerator:
     Type: String
@@ -359,19 +359,6 @@ Resources:
       VpcId: !Ref Vpc
       SecurityGroupIngress:
         - IpProtocol: tcp
-          FromPort: 1935
-          ToPort: 1935
-          CidrIp: !If [PlaintextRtmp, 0.0.0.0/0, 10.42.0.0/16]
-          Description: !If
-            - PlaintextRtmp
-            - Incoming RTMP from NLB (client IP preserved)
-            - Incoming RTMP from NLB TLS listener (private NLB addresses only)
-        - IpProtocol: tcp
-          FromPort: 8080
-          ToPort: 8080
-          CidrIp: 10.42.0.0/16
-          Description: NLB health checks on /healthz
-        - IpProtocol: tcp
           FromPort: 8080
           ToPort: 8080
           CidrIp: !Ref AllowedAdminCidr
@@ -380,6 +367,60 @@ Resources:
         - IpProtocol: "-1"
           CidrIp: 0.0.0.0/0
           Description: Outbound QUIC/UDP (MoQ), RTMPS, and HTTPS webhooks
+
+  NlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow public NLB listeners and egress to ingest instances
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - !If
+          - HasCertificate
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            CidrIp: 0.0.0.0/0
+            Description: Public RTMPS listener
+          - !Ref AWS::NoValue
+        - !If
+          - PlaintextRtmp
+          - IpProtocol: tcp
+            FromPort: 1935
+            ToPort: 1935
+            CidrIp: 0.0.0.0/0
+            Description: Public RTMP listener
+          - !Ref AWS::NoValue
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 1935
+          ToPort: 1935
+          DestinationSecurityGroupId: !Ref IngestSecurityGroup
+          Description: Forward RTMP to ingest instances
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          DestinationSecurityGroupId: !Ref IngestSecurityGroup
+          Description: NLB health checks to ingest instances
+
+  IngestAllowNlbRtmp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref IngestSecurityGroup
+      IpProtocol: tcp
+      FromPort: 1935
+      ToPort: 1935
+      SourceSecurityGroupId: !Ref NlbSecurityGroup
+      Description: RTMP from NLB security group
+
+  IngestAllowNlbHealthCheck:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref IngestSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref NlbSecurityGroup
+      Description: NLB health checks on /healthz
 
   LogGroup:
     Type: AWS::Logs::LogGroup
@@ -444,7 +485,6 @@ Resources:
   IngestNlb:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
     Properties:
-      Name: !Sub "${AWS::StackName}-nlb"
       Type: network
       Scheme: internet-facing
       Subnets:
@@ -453,11 +493,15 @@ Resources:
       LoadBalancerAttributes:
         - Key: load_balancing.cross_zone.enabled
           Value: "true"
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-nlb"
+      SecurityGroups:
+        - !Ref NlbSecurityGroup
 
   RtmpTargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
     Properties:
-      Name: !Sub "${AWS::StackName}-rtmp-tg"
       VpcId: !Ref Vpc
       Protocol: TCP
       Port: 1935
@@ -475,10 +519,12 @@ Resources:
         # node drains by its broadcasters finishing rather than by a forced disconnect.
         - Key: deregistration_delay.connection_termination.enabled
           Value: "false"
-        # Without the plaintext listener, instances accept 1935 only from the NLB's private
-        # addresses, so the TLS listener must not forward the encoder's public IP.
+        # Preserve the encoder's address through both plaintext and TLS listeners.
         - Key: preserve_client_ip.enabled
-          Value: !If [PlaintextRtmp, "true", "false"]
+          Value: "true"
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-rtmp-tg"
 
   RtmpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener

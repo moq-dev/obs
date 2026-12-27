@@ -34,7 +34,3 @@ Steps:
    - After merge, run a `workflow_dispatch` dry-run to verify all three binary targets (including the `amazonlinux:2023` smoke check) and the multi-arch container build succeed before tagging the first `ingest-v*` release; after the first tag publish, verify `ghcr.io/moq-dev/moq-ingest` package visibility is public with an unauthenticated `docker pull`.
 
 Public API: none (adds `ingest-v*` GitHub Release tarballs and `ghcr.io/moq-dev/moq-ingest` container images). Wire: none.
-
-## Related
-
-- [Give the ingest NLB a security group](/quest/m0/aws-nlb-security-group.md) - final planned CloudFormation hardening before pausing further AWS IaC expansion
