@@ -6,7 +6,7 @@ Every `obs-moq` release attaches a Linux x86_64 tarball that loads into a stock 
 
 ## Plan
 
-Migrated from `moq-dev/moq` (`quest/m3/obs-moq-video/linux-bundle.md`).
+Migrated from `moq-dev/moq` (`quest/m3/obs-moq-video/linux-bundle.md`), flattened out of `obs-moq-video/` when custom `moq-video` OBS video encoders were dropped on 2026-12-27.
 
 - The source no longer links FFmpeg video libraries, so a Linux build has no extra runtime dependency that OBS itself does not already carry.
 - Build on `ubuntu-24.04` (glibc 2.39, the floor OBS's own Linux packages target) against the `libobs` and Qt6 headers OBS's plugin template uses. Ship `obs-moq-*-x86_64-unknown-linux-gnu.tar.gz` staged flat at archive root (`obs-moq/obs-moq.so` in OBS 33's non-legacy layout, plus `obs-moq/data/` if still present, with no versioned wrapper directory) so extracting directly into `~/.local/share/obs-studio/plugins/` (`$XDG_DATA_HOME/obs-studio/plugins/`) works on the first try.

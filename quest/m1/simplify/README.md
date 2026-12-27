@@ -6,4 +6,4 @@ Cut low-value boilerplate, duplicated upstream logic, and parallel OBS frontend 
 
 ## Plan
 
-Scoped from the 2026-12-24 LoC deletion audit. Independent sweeps run in parallel with no cross-quest blockers except where an upstream `moq-dev/moq` release or `obs-moq-video` adapter must land first.
+Scoped from the 2026-12-24 LoC deletion audit and updated 2026-12-27 after dropping custom `moq-video` OBS video encoders. Independent sweeps run in parallel with no cross-quest blockers except where an upstream `moq-dev/moq` release must land first.

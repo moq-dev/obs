@@ -30,4 +30,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Ship a prebuilt Linux obs-moq bundle](/quest/m1/obs-moq-video/linux-bundle.md) - adds the Linux tarball once FFmpeg linkage is removed
+- [Ship a prebuilt Linux obs-moq bundle](/quest/m1/plugin-linux-bundle.md) - adds the Linux tarball once FFmpeg linkage is removed

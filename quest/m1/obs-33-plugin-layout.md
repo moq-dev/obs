@@ -47,4 +47,4 @@ Public API: none (packaging and install paths only; OBS 32 is already dropped fo
 ## Related
 
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - flattens portable release archives using this layout
-- [Ship a prebuilt Linux obs-moq bundle](/quest/m1/obs-moq-video/linux-bundle.md) - ships the Linux release tarball using this layout
+- [Ship a prebuilt Linux obs-moq bundle](/quest/m1/plugin-linux-bundle.md) - ships the Linux release tarball using this layout
