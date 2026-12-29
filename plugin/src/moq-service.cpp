@@ -53,10 +53,12 @@ obs_properties_t *MoQService::Properties()
 	obs_properties_add_text(ppts, "key", "Path (optional)", OBS_TEXT_DEFAULT);
 
 	// OBS's Stream page hides these, so set them through obs-websocket or service.json.
-	// The keys are new because older releases ignored tls_disable_verify, quic_keylog, and
-	// version unless "advanced" was on: reading those could turn off verification on upgrade.
-	obs_property_t *insecure = obs_properties_add_bool(ppts, "insecure_tls", "Skip certificate verification");
-	obs_property_set_long_description(insecure, "Development only: accepts any certificate.");
+	// Keep the development-only certificate bypass scoped to one relay origin. Legacy
+	// insecure_tls is intentionally ignored so an upgrade cannot silently disable verification.
+	obs_property_t *insecure =
+		obs_properties_add_text(ppts, "insecure_tls_origin", "Skip certificate verification", OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(
+		insecure, "Development only: accepts any certificate for this TLS origin (scheme://host[:port]).");
 	obs_property_t *keylog = obs_properties_add_bool(ppts, "keylog", "TLS key log");
 	obs_property_set_long_description(
 		keylog, "Write TLS session secrets to the file the SSLKEYLOGFILE environment variable names, to "
@@ -76,7 +78,7 @@ obs_properties_t *MoQService::Properties()
 
 void MoQService::Defaults(obs_data_t *settings)
 {
-	obs_data_set_default_bool(settings, "insecure_tls", false);
+	obs_data_set_default_string(settings, "insecure_tls_origin", "");
 	obs_data_set_default_bool(settings, "keylog", false);
 	obs_data_set_default_string(settings, "protocol_version", "");
 }

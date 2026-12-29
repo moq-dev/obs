@@ -53,6 +53,9 @@ public:
 		std::string protocol;
 		// Dial URL scheme (https, wss, …). Not the negotiated carrier when https races.
 		std::string dial;
+		// Whether this live session is accepting unverified certificates or writing TLS keys.
+		bool tls_insecure = false;
+		bool keylog = false;
 	};
 	bool TryGetConnectionStats(ConnectionStats *out);
 
@@ -211,6 +214,8 @@ private:
 	float SampleLoss(const moq::ConnectionStats &stats);
 	std::string url;
 	std::string last_failure_reason;
+	bool active_tls_insecure = false;
+	bool active_keylog = false;
 	MoQTokenPresentation presentation;
 
 	// Written on the worker, read by GetConnectTime().

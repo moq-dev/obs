@@ -295,8 +295,8 @@ int main(int argc, char **argv)
 	}
 	filename = dir.filePath("dock.json").toStdString();
 	obs_properties_t *props = MoQService::Properties();
-	for (auto name : {"insecure_tls", "keylog"})
-		assert(obs_property_get_type(obs_properties_get(props, name)) == OBS_PROPERTY_BOOL);
+	assert(obs_property_get_type(obs_properties_get(props, "insecure_tls_origin")) == OBS_PROPERTY_TEXT);
+	assert(obs_property_get_type(obs_properties_get(props, "keylog")) == OBS_PROPERTY_BOOL);
 	// Automatic, then every version the library offers.
 	obs_property_t *versions = obs_properties_get(props, "protocol_version");
 	assert(obs_property_list_item_count(versions) == moq::versions().size() + 1);
@@ -454,8 +454,8 @@ int main(int argc, char **argv)
 	recording.active = true;
 	button->click();
 	assert(stream.active && stream.service == current.Get() && button->text() == "Stop");
-	assert(obs_data_has_default_value(current.Get()->settings, "insecure_tls"));
-	assert(!obs_data_get_bool(current.Get()->settings, "insecure_tls"));
+	assert(obs_data_has_default_value(current.Get()->settings, "insecure_tls_origin"));
+	assert(std::string(obs_data_get_string(current.Get()->settings, "insecure_tls_origin")).empty());
 	recording.active = false;
 	frontendActive = true;
 	Event(OBS_FRONTEND_EVENT_STREAMING_STARTED);
@@ -495,6 +495,17 @@ int main(int argc, char **argv)
 	assert(stats && stats->textFormat() == Qt::PlainText);
 	assert(stats->textInteractionFlags().testFlag(Qt::TextSelectableByMouse));
 	const QString destination = "Relay https://a/live\nBroadcast external";
+	assert(stats->text() == destination);
+	connectionStats.tls_insecure = true;
+	QMetaObject::invokeMethod(timer, "timeout");
+	assert(stats->text() == destination + "\nTLS verification disabled");
+	bool warningStyle = false;
+	for (auto *label : dock.findChildren<QLabel *>())
+		if (label->text().contains("Connected") && label->styleSheet().contains("#d08b1d"))
+			warningStyle = true;
+	assert(warningStyle);
+	connectionStats.tls_insecure = false;
+	QMetaObject::invokeMethod(timer, "timeout");
 	assert(stats->text() == destination);
 	connectionStats.rtt_valid = true;
 	connectionStats.rtt_ms = 12.3;
@@ -552,6 +563,32 @@ int main(int argc, char **argv)
 	OBSDataAutoRelease draft = obs_data_create_from_json_file(filename.c_str());
 	assert(std::string(obs_data_get_string(draft, "url")) == "https://b/live");
 	assert(std::string(obs_data_get_string(draft, "token")) == "second");
+	// Hidden connection settings follow a path-only change but are cleared when
+	// the relay origin changes.
+	obs_data_set_string(current.Get()->settings, "server", "https://b/old");
+	obs_service_update(current, current.Get()->settings);
+	auto startAndStop = [&](const char *relay, const char *origin, bool keylog, const char *version) {
+		obs_data_set_string(current.Get()->settings, "insecure_tls_origin", origin);
+		obs_data_set_bool(current.Get()->settings, "keylog", keylog);
+		obs_data_set_string(current.Get()->settings, "protocol_version", version);
+		obs_service_update(current, current.Get()->settings);
+		edit(url, relay);
+		startEvent = true;
+		button->click();
+		startEvent = false;
+		assert(stream.active && current.Get()->moq);
+		stream.active = frontendActive = false;
+		Event(OBS_FRONTEND_EVENT_STREAMING_STOPPED);
+		assert(button->isEnabled());
+	};
+	startAndStop("https://b/path", "https://b", true, "moq-test-version");
+	assert(std::string(obs_data_get_string(current.Get()->settings, "insecure_tls_origin")) == "https://b");
+	assert(obs_data_get_bool(current.Get()->settings, "keylog"));
+	assert(std::string(obs_data_get_string(current.Get()->settings, "protocol_version")) == "moq-test-version");
+	startAndStop("https://c/path", "https://b", true, "moq-test-version");
+	assert(std::string(obs_data_get_string(current.Get()->settings, "insecure_tls_origin")).empty());
+	assert(!obs_data_get_bool(current.Get()->settings, "keylog"));
+	assert(std::string(obs_data_get_string(current.Get()->settings, "protocol_version")).empty());
 	// The client dials this as user:pass@a, while QUrl reads the credentials as a path.
 	obs_data_set_string(data, "server", "https:///user:pass@a/live");
 	obs_data_set_string(data, "key", "");

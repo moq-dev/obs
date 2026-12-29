@@ -162,6 +162,15 @@ bool MoQOutput::Start()
 	const std::string invalid_url = MoQValidateRelayUrl(server, token);
 	if (!invalid_url.empty())
 		return reject(invalid_url, OBS_OUTPUT_CONNECT_FAILED);
+	OBSDataAutoRelease service_settings = obs_service_get_settings(service);
+	const std::string insecure_origin_value = MoQString(service_settings, "insecure_tls_origin");
+	const auto insecure_origin = insecure_origin_value.empty() ? std::optional<std::string>{}
+								   : MoQNormalizeTlsOrigin(insecure_origin_value);
+	if (!insecure_origin_value.empty() && !insecure_origin)
+		return reject("Invalid insecure_tls_origin: expected a TLS relay origin (scheme://host[:port])",
+			      OBS_OUTPUT_CONNECT_FAILED);
+	const auto relay_origin = MoQExtractTlsOrigin(server);
+	const bool tls_insecure = insecure_origin && relay_origin && *insecure_origin == *relay_origin;
 
 	moq::ClientConfig config;
 	if (!token.empty())
@@ -191,11 +200,14 @@ bool MoQOutput::Start()
 
 	config.publish = next_origin;
 	config.implementation = MoQImplementation();
-	OBSDataAutoRelease service_settings = obs_service_get_settings(service);
-	config.tls.insecure = obs_data_get_bool(service_settings, "insecure_tls");
-	// It stays set when the relay URL changes, and nothing in OBS shows it.
-	if (config.tls.insecure)
-		LOG_WARNING("insecure_tls is on: accepting any relay certificate");
+	config.tls.insecure = tls_insecure;
+	if (tls_insecure) {
+		LOG_WARNING("insecure_tls_origin matches %s: accepting any relay certificate", relay_origin->c_str());
+	} else if (insecure_origin) {
+		LOG_INFO(
+			"insecure_tls_origin %s does not match relay origin %s: certificate verification remains enabled",
+			insecure_origin->c_str(), relay_origin ? relay_origin->c_str() : "(not TLS)");
+	}
 	config.quic.keylog = obs_data_get_bool(service_settings, "keylog");
 	if (const std::string version = MoQString(service_settings, "protocol_version"); !version.empty())
 		config.versions = {version};
@@ -229,6 +241,8 @@ bool MoQOutput::Start()
 	{
 		std::lock_guard<std::mutex> lock(mutex);
 		url = std::move(server);
+		active_tls_insecure = config.tls.insecure;
+		active_keylog = config.quic.keylog.value_or(false);
 	}
 	{
 		std::lock_guard<std::mutex> lock(media_mutex);
@@ -387,6 +401,8 @@ void MoQOutput::Reset(bool preserve_encode_error)
 		connects = 0;
 		url.clear();
 		last_failure_reason.clear();
+		active_tls_insecure = false;
+		active_keylog = false;
 		presentation.Clear();
 	}
 	connect_time_ms = 0;
@@ -468,6 +484,8 @@ bool MoQOutput::TryGetConnectionStats(ConnectionStats *out)
 		current = session;
 		snapshot.reconnects = Reconnects();
 		snapshot.dial = MoQDialScheme(url);
+		snapshot.tls_insecure = active_tls_insecure;
+		snapshot.keylog = active_keylog;
 	}
 
 	const moq::ConnectionStats raw = current->stats();

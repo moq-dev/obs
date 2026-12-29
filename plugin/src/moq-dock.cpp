@@ -347,8 +347,20 @@ void MoQDock::StartStream()
 	const std::string previousName = current ? obs_service_get_name(current) : "";
 	OBSDataAutoRelease previous = current ? obs_service_get_settings(current) : nullptr;
 	OBSDataAutoRelease settings = obs_data_create();
+	const char *previousServer = previous ? obs_data_get_string(previous, "server") : nullptr;
+	const bool sameRelayOrigin = currentMoq && previousServer &&
+				     MoQSameRelayOrigin(relay.toStdString(), previousServer);
 	if (currentMoq)
 		obs_data_apply(settings, previous);
+	// Legacy names are never carried into a new service, even when an old profile
+	// happens to reuse the same relay origin.
+	obs_data_erase(settings, "insecure_tls");
+	obs_data_erase(settings, "quic_keylog");
+	if (!sameRelayOrigin) {
+		obs_data_set_string(settings, "insecure_tls_origin", "");
+		obs_data_set_bool(settings, "keylog", false);
+		obs_data_set_string(settings, "protocol_version", "");
+	}
 	obs_data_set_string(settings, "server", relay.toUtf8().constData());
 	obs_data_set_string(settings, "key", pathEdit->text().trimmed().toUtf8().constData());
 	obs_data_set_string(settings, "bearer_token", token.toUtf8().constData());
@@ -617,6 +629,7 @@ void MoQDock::UpdateStatus()
 			queuedToken.clear();
 	}
 	QStringList lines;
+	bool warning = false;
 	lines << QString("Relay %1").arg(RedactRelay(liveRelay));
 	QString broadcast = livePath;
 	if (broadcast.isEmpty()) {
@@ -630,6 +643,12 @@ void MoQDock::UpdateStatus()
 		lines << QString("Protocol %1").arg(QString::fromStdString(stats.protocol));
 	if (!stats.dial.empty())
 		lines << QString("Dial %1").arg(QString::fromStdString(stats.dial));
+	if (stats.tls_insecure) {
+		lines << "TLS verification disabled";
+		warning = true;
+	}
+	if (stats.keylog)
+		lines << "TLS key logging enabled";
 	if (stats.reconnects > 0)
 		lines << QString("Reconnects %1").arg(stats.reconnects);
 	if (stats.rtt_valid)
@@ -649,7 +668,6 @@ void MoQDock::UpdateStatus()
 	const auto tokenStatus = moq->PollToken();
 	using State = MoQTokenPresentation::State;
 	QString summary = "● Connected";
-	bool warning = false;
 	if (!tokenNotice.isEmpty()) {
 		lines << tokenNotice;
 		summary += " · new token not in use";

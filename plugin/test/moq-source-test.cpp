@@ -768,8 +768,7 @@ void TestSettings()
 		CHECK(g_settings.get<std::string>("url") == "old" &&
 		      g_settings.get<std::string>("broadcast") == "other");
 		g_settings.values.clear();
-		CHECK(g_settings.get<std::string>("url").empty() &&
-		      g_settings.get<std::string>("broadcast") == "obs/test");
+		CHECK(g_settings.get<std::string>("url").empty() && g_settings.get<std::string>("broadcast").empty());
 		auto *ctx = static_cast<moq_source *>(createSource());
 		obs_properties_destroy(g_info.get_properties(ctx));
 		CHECK(g_status == "Status: Disconnected");
@@ -801,6 +800,32 @@ void TestSettings()
 		destroySource(ctx);
 	}
 	report("refused relay URLs name the reason and never dial");
+
+	for (auto url :
+	     {"http://relay/live?jwt=old", "https://relay/live?jwt=one&jwt=two", "https://relay/live?jwt=%00secret"}) {
+		reset(url);
+		auto *ctx = static_cast<moq_source *>(createSource());
+		obs_properties_destroy(g_info.get_properties(ctx));
+		const auto reason = MoQValidateRelayUrl(url, "");
+		CHECK(!reason.empty() && g_status == "Status: " + reason);
+		CHECK(!ctx->connection && ctx->reconnect.due == Clock::time_point::max());
+		destroySource(ctx);
+	}
+	report("source URL jwt parameters fail closed without a bearer token");
+
+	{
+		reset("https://a/live?jwt=A");
+		auto *ctx = static_cast<moq_source *>(createSource());
+		CHECK(ctx->token.empty() && std::string(obs_data_get_string(&g_settings, "bearer_token")).empty());
+		obs_data_set_string(&g_settings, "url", "https://a/live?jwt=B");
+		g_info.update(ctx, &g_settings);
+		CHECK(ctx->token.empty() && std::string(obs_data_get_string(&g_settings, "bearer_token")).empty());
+		obs_data_set_string(&g_settings, "url", "https://b/room");
+		g_info.update(ctx, &g_settings);
+		CHECK(ctx->token.empty() && std::string(obs_data_get_string(&g_settings, "bearer_token")).empty());
+		destroySource(ctx);
+	}
+	report("source URL jwt renewal never persists a bearer token");
 
 	{
 		TestRelay relay(true, {}, false);
@@ -963,6 +988,9 @@ void TestPlayback()
 		CHECK(moq_source_client_config(*ctx).tokens.empty());
 		obs_data_set_string(&g_settings, "bearer_token", " source-token\n");
 		obs_data_set_bool(&g_settings, "quic_keylog", true);
+		g_info.update(source, &g_settings);
+		CHECK(!ctx->keylog);
+		obs_data_set_bool(&g_settings, "keylog", true);
 		g_info.update(source, &g_settings);
 		CHECK(ctx->keylog);
 		CHECK(moq_source_client_config(*ctx).tokens == std::vector<std::string>{"source-token"});

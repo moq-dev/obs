@@ -1549,23 +1549,51 @@ void TestConnection()
 	printf("invalid service settings: ok\n");
 
 	// Over https:// nothing vouches for the relay's generated certificate, so only
-	// insecure_tls connects.
+	// a matching insecure_tls_origin connects.
 	{
 		TestRelay relay;
 		reset(relay.Url("https"));
-		g_service_settings["insecure_tls"] = true;
+		g_service_settings["insecure_tls_origin"] = relay.Url("https");
 		MoQOutput o(nullptr, OUTPUT);
 		CHECK(o.Start());
 		CHECK(WaitFor([&] { return o.IsLiveSession(); }));
+		MoQOutput::ConnectionStats stats;
+		CHECK(o.TryGetConnectionStats(&stats) && stats.tls_insecure);
 		CHECK(signalCount() == 0);
 		o.Stop();
+	}
+	// A valid but different origin keeps verification enabled, and malformed input
+	// fails before any relay request.
+	{
+		TestRelay relay;
+		reset(relay.Url("https"));
+		g_service_settings["insecure_tls_origin"] = "https://other.example";
+		{
+			MoQOutput o(nullptr, OUTPUT);
+			CHECK(o.Start());
+			CHECK(WaitFor([] { return signalCount() == 1; }));
+			CHECK(signalAt(0).code == OBS_OUTPUT_DISCONNECTED ||
+			      signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
+			CHECK(relay.Accepted() == 0);
+		}
+		reset(relay.Url("https"));
+		g_service_settings["insecure_tls_origin"] = "https://relay/path";
+		{
+			MoQOutput malformed(nullptr, OUTPUT);
+			CHECK(!malformed.Start());
+			CHECK(signalCount() == 1 && signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
+			CHECK(relay.Accepted() == 0);
+		}
 	}
 	// The retired keys do nothing, whatever their old "advanced" gate says: a profile that
 	// had them switched off must not lose verification or fail its start on upgrade.
 	for (bool advanced : {false, true}) {
 		TestRelay relay;
 		reset(relay.Url("https"));
-		g_service_settings = {{"advanced", advanced}, {"tls_disable_verify", true}, {"quic_keylog", true}};
+		g_service_settings = {{"advanced", advanced},
+				      {"tls_disable_verify", true},
+				      {"insecure_tls", true},
+				      {"quic_keylog", true}};
 		g_service_settings["version"] = "moq-bogus-99";
 		MoQOutput o(nullptr, OUTPUT);
 		CHECK(o.Start());
@@ -1573,7 +1601,7 @@ void TestConnection()
 		CHECK(signalAt(0).code == OBS_OUTPUT_CONNECT_FAILED);
 		CHECK(relay.Accepted() == 0);
 	}
-	printf("insecure_tls alone skips verification: ok\n");
+	printf("origin-scoped TLS verification and legacy settings: ok\n");
 
 	// protocol_version offers only the named version.
 	{

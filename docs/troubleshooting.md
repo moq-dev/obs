@@ -72,7 +72,7 @@ Allow outbound UDP to the relay's port to restore QUIC. If neither transport con
 
 - **Local relay:** use `http://localhost:4443`. The `http://` scheme fetches the generated certificate's fingerprint and trusts it. `https://` to the same relay fails.
 - **Another relay with its own certificate:** give the relay a certificate from a public CA, or add its CA to the trusted certificates of the computer running OBS.
-- **Development only:** setting `insecure_tls` to `true` on the MoQ service accepts any certificate, so anyone on the network path can read the stream and its token. OBS shows no control for it: use obs-websocket's `SetStreamServiceSettings`, or edit the profile's `service.json` while OBS is closed. It stays on when you change the relay URL, so set it back to `false` afterwards.
+- **Development only:** set `insecure_tls_origin` to the exact TLS origin, such as `https://localhost:4443`, on the MoQ service. It accepts any certificate only for that origin, so anyone on the network path can read the stream and its token. A malformed value fails before dialing, and a different relay keeps verification enabled. The dock shows `TLS verification disabled` while active and clears the setting when you switch origins. Configure it with obs-websocket's `SetStreamServiceSettings`, or edit the profile's `service.json` while OBS is closed.
 
 ### TLS key log is on
 
@@ -86,14 +86,12 @@ With **TLS key log** on (`keylog: true` on the MoQ service, or **TLS key log** i
 | `Connected · new token not in use` | Check the reason in the dock's stats. Enter a valid replacement in **Publish token** and press Enter to renew it while live. |
 | `Forbidden` | The token is valid but does not cover this path. Compare the [full broadcast path](../README.md#broadcast-names) with what the token allows, including permission to publish or watch. |
 | `Bearer token requires a secure relay URL` | Over `http://`, `ws://`, or `tcp://`, others could read the token. Use `https://`. For a local relay, allow anonymous access and leave the token empty. |
-| `Remove the URL's jwt parameter before setting a bearer token` | Give the token in the explicit token field. `@moq/obs` rejects `?jwt=` in every relay URL, including a URL without a token field. |
+| `Remove the URL's jwt parameter before setting a bearer token` | Give the token in the explicit token field. The `@moq/obs` SDK rejects `?jwt=` in every relay URL, including a URL without a token field. |
 | `Relay URL contains an invalid or duplicate jwt parameter` | Keep at most one `?jwt=` parameter in the URL, with no embedded NUL bytes, or move it to **Publish token**. |
+| `Invalid insecure_tls_origin: expected a TLS relay origin (scheme://host[:port])` | Use only a TLS origin with no path, query, fragment, wildcard, or userinfo. `tls://` also requires an explicit port. |
 | `Stream destination changed. Restart before renewing the token.` | Stop and start the stream after changing the relay URL or broadcast name before presenting a new token. |
 
-At the raw plugin and obs-websocket level, only the dock, MoQ output, and MoQ Source with
-`bearer_token` enforce the secure-URL check. Putting `?jwt=` directly in a MoQ Source's `url` with
-an empty bearer field still bypasses that check, so scripts using raw obs-websocket must enforce
-HTTPS themselves. The dock moves a pasted `?jwt=` into **Publish token** for you.
+The dock, MoQ output, and MoQ Source enforce the secure-URL check, including an unpeeled `?jwt=` in a source URL. Prefer the token field, because URLs end up in screenshots and logs. The dock moves a pasted `?jwt=` into **Publish token** for you.
 
 The `@moq/obs` SDK validates every relay URL before sending an OBS request and rejects `?jwt=`
 unconditionally. Prefer its token field, because URLs end up in screenshots and logs.

@@ -18,7 +18,8 @@ static void TestUrl()
 	}
 	for (std::string scheme : {"http", "ws", "tcp", "TCP", "Http", " http"}) {
 		assert(MoQIsCleartextScheme(MoQDialScheme(scheme + "://relay")));
-		assert(MoQValidateRelayUrl(scheme + "://relay/?jwt=old", "").empty());
+		assert(MoQValidateRelayUrl(scheme + "://relay/?jwt=old", "") ==
+		       "Bearer token requires a secure relay URL");
 		assert(MoQValidateRelayUrl(scheme + "://relay", "secret") ==
 		       "Bearer token requires a secure relay URL");
 	}
@@ -41,6 +42,32 @@ static void TestUrl()
 	for (const char *url :
 	     {"https://relay/#?jwt=old", "https://relay/?path=%2F%3Fjwt%3Dold", "unix:///relay?jwt=old&path=%2Flive"})
 		assert(MoQValidateRelayUrl(url, "secret").empty());
+	for (const char *url :
+	     {"https://relay/?jwt=one&jwt=two", "https://relay/?jwt=%00secret", "https://relay/?j%0Awt=one",
+	      "unix:///relay?path=%2F%3Fjwt%3Done%26jwt%3Dtwo", "unix:///relay?path=%2F%3Fjwt%3D%00secret"}) {
+		assert(MoQValidateRelayUrl(url, "").find("invalid or duplicate") != std::string::npos);
+		assert(MoQValidateRelayUrl(url, "secret").find("invalid or duplicate") != std::string::npos);
+	}
+
+	assert(MoQNormalizeTlsOrigin("HTTPS://Relay:443").value_or("") == "https://relay");
+	assert(MoQNormalizeTlsOrigin("wss://[2001:DB8::1]:443").value_or("") == "wss://[2001:db8::1]");
+	assert(MoQNormalizeTlsOrigin("moqt://Relay:4443").value_or("") == "moqt://relay:4443");
+	assert(MoQNormalizeTlsOrigin("tls://Relay:443").value_or("") == "tls://relay:443");
+	for (const char *origin :
+	     {"http://relay", "https://", "https://relay/path", "https://user@relay", "https://*.example",
+	      "https://relay:0", "https://relay:65536", "tls://relay", "https://relay:bad", "https://relay?jwt=old",
+	      "https://[relay]", "https://[:::]", "https://relay\\evil"})
+		assert(!MoQNormalizeTlsOrigin(origin));
+	assert(MoQExtractTlsOrigin("https://user:pass@Relay:443/live?jwt=old").value_or("") == "https://relay");
+	assert(!MoQExtractTlsOrigin("https://evil.example\\@relay/live"));
+	assert(!MoQExtractTlsOrigin("https:prod.example/x://dev:4443/live"));
+	assert(MoQExtractTlsOrigin("http://relay/live") == std::nullopt);
+	assert(MoQExtractTlsOrigin("unix:///tmp/relay.sock?path=%2Flive") == std::nullopt);
+	assert(MoQSameRelayOrigin("https://Relay/live", "HTTPS://relay:443/other"));
+	assert(MoQSameRelayOrigin("https://[2001:DB8::1]/a", "https://[2001:db8::1]:443/b"));
+	assert(!MoQSameRelayOrigin("https://relay:4443/a", "https://relay:443/b"));
+	assert(MoQSameRelayOrigin("unix:///tmp/relay.sock?path=%2Fa", "UNIX:///tmp/relay.sock?path=%2Fb"));
+	assert(!MoQSameRelayOrigin("unix:///tmp/a", "unix:///tmp/b"));
 
 	assert(MoQRedactUrl("https://user:p@ss@relay:4443/live?jwt=old") == "https://relay:4443");
 	assert(MoQRedactUrlKeepPath("https://user:p@ss@relay:4443/live/a?jwt=old#frag") == "https://relay:4443/live/a");

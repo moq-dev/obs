@@ -8,7 +8,7 @@ Facts to get right:
 - `https://cdn.moq.dev/anon` is a public test relay. Pick a unique name and send nothing private.
 - OBS reporting "live" does not prove that viewers receive media. Always run a playback check.
 - **MoQ → Go Live** saves the current profile's streaming service and starts OBS streaming. Use a new profile to keep another service or stream key. A connected streaming account (`Auth/Type` set) or Enhanced Broadcasting (`Stream1/EnableMultitrackVideo` enabled) blocks Go Live.
-- Give a token once, in the token field or as `?jwt=`, and only with an encrypted relay URL. Never send one over `http://`, `ws://`, or `tcp://`. The dock and MoQ output reject cleartext publish tokens. For a MoQ source, use the explicit bearer field so the plugin can enforce that check.
+- Give a token once, in the token field or as `?jwt=`, and only with an encrypted relay URL. Never send one over `http://`, `ws://`, or `tcp://`. The dock and MoQ output reject cleartext publish tokens. MoQ Source also rejects cleartext, duplicate, or NUL-containing `?jwt=` values directly in `url`; use the explicit bearer field on a secure relay when possible.
 - This repository has not published a plugin build. Build it from source, as the plugin README describes.
 
 ## Components
@@ -43,9 +43,9 @@ moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts 
 
 ## Plugin over obs-websocket
 
-- Stream service: `SetStreamServiceSettings` with `streamServiceType: "moq_service"` and `streamServiceSettings` keys `server` (relay URL), `key` (broadcast name), `bearer_token`, `insecure_tls`, `insecure_tls_origin`, `keylog`, and `protocol_version`. Then `StartStream`. Always send the first three, with `""` for an empty one, and reset the four debug keys to `false`, `""`, `false`, and `""`: OBS keeps omitted values, which could send one relay's token to another or retain hidden development overrides.
-- Source: `CreateInput` with `inputKind: "moq_source"` and `inputSettings` keys `url`, `broadcast`, and explicit `bearer_token` (use `""` when absent), plus optional `quic_keylog`.
-- Optional debug keys on the stream service, with no UI: `insecure_tls` (bool, accepts any certificate, development only), `keylog` (bool, needs `SSLKEYLOGFILE` set when OBS starts), `protocol_version` (string, `""` offers every version). They stay set until you change them, even if `server` changes. No other connection setting exists.
+- Stream service: `SetStreamServiceSettings` with `streamServiceType: "moq_service"` and `streamServiceSettings` keys `server` (relay URL), `key` (broadcast name), `bearer_token`, `insecure_tls_origin`, `keylog`, and `protocol_version`. Then `StartStream`. Always send the first three, with `""` for an empty one, and reset the three debug keys to `""`, `false`, and `""` when changing origins. OBS keeps omitted values, which could send one relay's token to another or retain hidden development overrides. Legacy `insecure_tls` and `quic_keylog` are ignored.
+- Source: `CreateInput` with `inputKind: "moq_source"` and `inputSettings` keys `url`, `broadcast` (empty follows the URL path), `bearer_token` (optional), and `keylog` (optional). Legacy `quic_keylog` is ignored.
+- Optional debug keys on the stream service, with no UI: `insecure_tls_origin` (string `scheme://host[:port]`, accepts any certificate only for its matching TLS origin, development only), `keylog` (bool, needs `SSLKEYLOGFILE` set when OBS starts), and `protocol_version` (string, `""` offers every version). The dock clears all three when `server` changes origin and keeps them for path-only changes.
 - Codecs: H.264, HEVC, AV1; AAC, Opus (the plugin also registers a **MoQ Opus** encoder, `moq_opus`, 48 kHz mono/stereo with 20 ms packets). The output needs both video and audio.
 
 ## `@moq/obs` API

@@ -2,20 +2,26 @@
 
 How to update your OBS setup for each breaking change, newest first.
 
-## Advanced service settings are gone
+## Relay and source settings are scoped and renamed
 
 The MoQ service keeps three connection settings, under new names, and ignores
 every other one that `advanced` used to turn on:
 
 | Old key, with `advanced: true` | New key |
 | --- | --- |
-| `tls_disable_verify` | `insecure_tls` |
+| `insecure_tls` (boolean) | `insecure_tls_origin` (`scheme://host[:port]`) |
+| `tls_disable_verify` | ignored |
 | `quic_keylog` | `keylog` |
 | `version` | `protocol_version` |
 
-Old values are not carried over: set the new key if you still need it. OBS shows
-no control for these, so use obs-websocket's `SetStreamServiceSettings` or edit the
-profile's `service.json` while OBS is closed. A MoQ Source still uses `quic_keylog`.
+The certificate bypass is development-only and applies only when its normalized
+origin matches the current relay. A malformed origin fails before dialing, and a
+different relay keeps certificate verification enabled. The dock clears
+`insecure_tls_origin`, `keylog`, and `protocol_version` when changing relay
+origins, while a path-only change keeps them. OBS shows no control for these, so
+use obs-websocket's `SetStreamServiceSettings` or edit the profile's
+`service.json` while OBS is closed. Legacy `insecure_tls` and `quic_keylog`
+values are ignored.
 
 The bind address, timeout, reconnect, congestion control, QUIC, qlog, and WebSocket
 settings now always use the library's defaults. `tls_fingerprint`, `tls_root`, and
@@ -57,8 +63,9 @@ setup and log the full relay URL.
 
 For services configured through obs-websocket or service.json, the plugin moves
 a URL `?jwt=` into an empty `bearer_token` field before connecting. OBS saves
-the normalized settings. The same encrypted relay requirement now applies to
-URL tokens. Pasting an empty `?jwt=` in the dock clears the previous token.
+the normalized settings. The same encrypted relay requirement applies to URL
+tokens, including MoQ Source URLs. Pasting an empty `?jwt=` in the dock clears
+the previous token.
 
 The dock's Advanced dialog and encoder latency selector were removed. The MoQ
 service applies its normal low-latency encoder settings.
@@ -75,7 +82,12 @@ OBS 33 also changed the plugin layout. Remove the old `obs-moq` folder before co
 
 ### MoQ Sources start disconnected
 
-The default **URL** is now empty. If your source relied on the old default, enter `http://localhost:4443` in its properties. Saved URLs keep working and **Broadcast name** still defaults to `obs/test`. Sources retry connection failures automatically. Check **Status** for errors or click **Reconnect** to try immediately.
+The default **URL** and **Broadcast name** are now empty. If your source relied
+on the old defaults, enter the relay URL and broadcast in its properties. An
+empty broadcast follows the URL's own path. Saved URLs keep working and
+**TLS key log** is now stored as `keylog` instead of `quic_keylog`. Sources retry
+connection failures automatically. Check **Status** for errors or click
+**Reconnect** to try immediately.
 
 ### Going live fails at once when the relay is unreachable ([#8478](https://github.com/moq-dev/moq/pull/8478))
 

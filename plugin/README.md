@@ -100,7 +100,7 @@ If either is missing, see [the plugin does not appear](../docs/troubleshooting.m
 **Go Live** saves MoQ as the current profile's streaming service and starts OBS's normal stream. To keep an existing service and stream key, create a new profile under **Profile → New** first. If a streaming account is connected, use a separate profile or disconnect the account in **Settings → Stream**. Choose encoders in **Settings → Output** (the plugin also registers a **MoQ Opus** audio encoder, 48 kHz mono/stereo with 20 ms packets).
 
 1. In the **MoQ** dock, set **Relay URL** to `https://cdn.moq.dev/anon`, a public test relay, and **Broadcast name** to something unique ending in `.hang`, such as `obs-CHANGE-ME.hang`. Anyone who knows the name can watch.
-2. Leave **Publish token** empty for this relay. Other relays may need one. Pasting a URL that contains `?jwt=` moves its token into this field.
+2. Leave **Publish token** empty for this relay. Other relays may need one. Pasting a URL that contains `?jwt=` moves its token into this field. Cleartext URLs carrying a token are rejected.
 3. Click **Go Live**. If OBS asks to replace the profile's streaming service, confirm only if you want to overwrite it. Wait for `● Connected`.
 4. [Check playback](../README.md#check-playback) from the viewer's side. End the stream with **Stop** in the dock or **Stop Streaming** in OBS.
 
@@ -108,7 +108,7 @@ If either is missing, see [the plugin does not appear](../docs/troubleshooting.m
 
 ## Watch
 
-Add a **MoQ Source** to a scene, then set its **URL**, **Broadcast name**, and, if the relay needs one, its bearer token. **Status** in the source's properties reads `Playing` once media arrives.
+Add a **MoQ Source** to a scene, then set its **URL**, optional **Broadcast name**, and, if the relay needs one, its bearer token. An empty broadcast follows the URL's own path. The source rejects cleartext URLs carrying a `?jwt=` token, duplicate `jwt` parameters, and embedded NUL bytes. **Status** in the source's properties reads `Playing` once media arrives.
 
 ## Automate
 
@@ -118,11 +118,11 @@ Scripts can drive the plugin over OBS's built-in obs-websocket 5 server. Web pag
 | --- | --- | --- |
 | Set the destination | `SetStreamServiceSettings` | `streamServiceType: "moq_service"`, `streamServiceSettings`: `server` (relay URL), `key` (broadcast name), `bearer_token` |
 | Start and stop | `StartStream`, `StopStream` | none |
-| Add a source | `CreateInput` | `inputKind: "moq_source"`, `inputSettings`: `url`, `broadcast`, `bearer_token` (optional) |
+| Add a source | `CreateInput` | `inputKind: "moq_source"`, `inputSettings`: `url`, `broadcast`, `bearer_token` (optional), `keylog` (optional) |
 
 Always send all three service settings, with `""` for an empty one. OBS keeps the old value of any setting you leave out, so a token for one relay could go to another.
 
-Use an encrypted `server` URL, such as `https://`, whenever you set a token. The MoQ output rejects a bearer token on a cleartext relay URL.
+Use an encrypted `server` URL, such as `https://`, whenever you set a token. The MoQ output rejects a bearer token on a cleartext relay URL. The development-only `insecure_tls_origin` service setting accepts unverified certificates only for its matching `scheme://host[:port]` origin. `keylog` and `protocol_version` are also origin-scoped by the dock.
 
 ## Building from source
 

@@ -382,7 +382,7 @@ static void moq_source_update(void *data, obs_data_t *settings)
 	token = token_start == std::string::npos
 			? std::string()
 			: token.substr(token_start, token.find_last_not_of(" \t\r\n") - token_start + 1);
-	const bool keylog = obs_data_get_bool(settings, "quic_keylog");
+	const bool keylog = obs_data_get_bool(settings, "keylog");
 
 	std::lock_guard<std::mutex> lock(ctx->mutex);
 	if (url == ctx->url && broadcast == ctx->broadcast && token == ctx->token && keylog == ctx->keylog)
@@ -399,8 +399,8 @@ static void moq_source_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "url", "");
 	obs_data_set_default_string(settings, "bearer_token", "");
-	obs_data_set_default_string(settings, "broadcast", "obs/test");
-	obs_data_set_default_bool(settings, "quic_keylog", false);
+	obs_data_set_default_string(settings, "broadcast", "");
+	obs_data_set_default_bool(settings, "keylog", false);
 }
 
 static obs_properties_t *moq_source_properties(void *data)
@@ -421,7 +421,7 @@ static obs_properties_t *moq_source_properties(void *data)
 					  "Broadcast to follow. Empty follows the unnamed broadcast at the URL path.");
 	// Writes TLS session secrets to the file SSLKEYLOGFILE names, to decrypt a packet
 	// capture; without SSLKEYLOGFILE the dial fails.
-	auto *keylog = obs_properties_add_bool(props, "quic_keylog", "TLS key log");
+	auto *keylog = obs_properties_add_bool(props, "keylog", "TLS key log");
 	obs_property_set_long_description(
 		keylog, "Writes TLS secrets to SSLKEYLOGFILE. Enabling this fails unless OBS has SSLKEYLOGFILE set.");
 	std::string label = "Status: ";
