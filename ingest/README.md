@@ -39,23 +39,71 @@ Broadcaster (OBS / Mobile / Hardware Encoder)
 - **Failure isolation**: every destination runs on its own task with a bounded queue. If MoQ degrades or goes down, the broadcaster's RTMP connection and any RTMP leg keep streaming uninterrupted while MoQ reconnects with jittered exponential backoff.
 - **Zero-disconnect break-glass & active-standby failover**: `moq-ingest` caches each stream's latest `onMetaData` and video/audio sequence headers. Standby targets stay dormant (zero duplicate ingest cost) and can be **hot-attached mid-stream** on the next video keyframe (~1-2 s), either automatically after `failover_after_ms` or instantaneously via `POST /v1/break-glass`, without dropping a single broadcaster.
 
-## Compare both paths locally
+## Install
 
-Run `nix develop .#demo --command just demo` from the repository root. The [comparison demo](demo/) sends one stream to **two active targets** so you can watch MoQ and RTMP → HLS side by side and interrupt either leg. Start with its [dual-active config](demo/dual-active.toml) to evaluate both continuously. For **active-standby** failover, the [example below](config.example.toml) keeps RTMP idle until promotion.
+Each [`ingest-v*` release](https://github.com/moq-dev/obs/releases?q=ingest-v) publishes a container image and prebuilt binaries, so you do not need a Rust toolchain.
+
+First, create a `config.toml` from [`config.example.toml`](config.example.toml) and fill in your ingest key and MoQ relay URL. The release tarballs and container image do not include an example config, so outside a checkout download it directly:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/moq-dev/obs/main/ingest/config.example.toml -o config.toml
+```
+
+### Docker
+
+Supports `linux/amd64` and `linux/arm64`. Pin a version such as `:v0.1.0` in production:
+
+```bash
+docker pull ghcr.io/moq-dev/moq-ingest:latest
+docker run --rm \
+  -p 1935:1935 -p 127.0.0.1:8080:8080 \
+  -v "$PWD/config.toml:/etc/moq-ingest/config.toml:ro" \
+  -e MOQ_INGEST_CONFIG=/etc/moq-ingest/config.toml \
+  -e MOQ_INGEST_ADMIN_BIND=0.0.0.0:8080 \
+  ghcr.io/moq-dev/moq-ingest:latest
+```
+
+The image runs as uid 10001, which must be able to read the mounted config.
+
+### Prebuilt binary
+
+Available for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (both need glibc 2.34 or newer), and `aarch64-apple-darwin`:
+
+```bash
+VERSION=0.1.0 TARGET=x86_64-unknown-linux-gnu
+curl -fsSL "https://github.com/moq-dev/obs/releases/download/ingest-v$VERSION/moq-ingest-v$VERSION-$TARGET.tar.gz" | tar -xz moq-ingest
+./moq-ingest --config ./config.toml
+```
+
+### Nix
+
+On Linux or macOS, run `moq-ingest` directly with your `config.toml`:
+
+```bash
+nix run github:moq-dev/obs#moq-ingest -- --config ./config.toml
+```
+
+For a declarative NixOS install, add `inputs.obs.url = "github:moq-dev/obs";` to your flake and include this module where `inputs` is in scope:
+
+```nix
+({ pkgs, ... }: {
+  nixpkgs.overlays = [ inputs.obs.overlays.default ];
+  environment.systemPackages = [ pkgs.moq-ingest ];
+})
+```
 
 ## Quickstart
+
+Copy and edit the example config, validate it without starting any listeners, then start `moq-ingest` (or substitute `./moq-ingest` if you installed a release binary):
 
 ```bash
 cp ingest/config.example.toml ingest/config.toml
 # Edit ingest/config.toml with your ingest key, MoQ relay URL, and optional RTMP(S) backup
+cargo run --release -p moq-ingest -- --config ingest/config.toml --check-config
 cargo run --release -p moq-ingest -- --config ingest/config.toml
 ```
 
-Check a config without starting any listeners. It prints `configuration is valid` and exits 0, or prints the problem and exits 1:
-
-```bash
-cargo run --release -p moq-ingest -- --config ingest/config.toml --check-config
-```
+`--check-config` prints `configuration is valid` and exits 0, or prints the problem and exits 1.
 
 Stream from OBS or FFmpeg to `rtmp://127.0.0.1:1935/live/<stream-key>`, using the route's `stream_key`. The example config serves one channel; for many broadcasters, set `[webhook].route_url` so each key gets its own broadcast name:
 
@@ -65,7 +113,7 @@ ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency
   -f flv "rtmp://127.0.0.1:1935/live/$INGEST_KEY"
 ```
 
-Then confirm that media arrives, not only that the encoder connected:
+Confirm that media arrives, not only that the encoder connected:
 
 1. `curl -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:8080/v1/streams` lists the stream. Every active target should read `"state":"connected"`, with `messages_forwarded` rising.
 2. Watch the MoQ broadcast from the relay with the [`moq` CLI](https://doc.moq.dev/bin/cli), using the target's `url` and `broadcast`:
@@ -74,52 +122,9 @@ Then confirm that media arrives, not only that the encoder connected:
    moq --connect "$MOQ_URL" --broadcast live/channel.hang fetch catalog.json
    ```
 
+To compare MoQ and RTMP → HLS side by side locally with two active legs, run `nix develop .#demo --command just demo` from the repository root (see [demo/README.md](demo/README.md) and [demo/dual-active.toml](demo/dual-active.toml)).
+
 If something fails, see [Troubleshooting](../docs/troubleshooting.md#moq-ingest-problems).
-
-### Install a release
-
-Each [`ingest-v*` release](https://github.com/moq-dev/obs/releases?q=ingest-v) publishes a container image and prebuilt binaries, so you do not need a Rust toolchain.
-
-**Docker** (`linux/amd64` and `linux/arm64`). Pin a version such as `:v0.1.0` in production:
-
-```bash
-docker pull ghcr.io/moq-dev/moq-ingest:latest
-docker run --rm \
-  -p 1935:1935 -p 127.0.0.1:8080:8080 \
-  -v "$PWD/ingest/config.toml:/etc/moq-ingest/config.toml:ro" \
-  -e MOQ_INGEST_CONFIG=/etc/moq-ingest/config.toml \
-  -e MOQ_INGEST_ADMIN_BIND=0.0.0.0:8080 \
-  ghcr.io/moq-dev/moq-ingest:latest
-```
-
-The image runs as uid 10001, which must be able to read the mounted config.
-
-**Binary** for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (both need glibc 2.34 or newer), or `aarch64-apple-darwin`:
-
-```bash
-VERSION=0.1.0 TARGET=x86_64-unknown-linux-gnu
-curl -fsSL "https://github.com/moq-dev/obs/releases/download/ingest-v$VERSION/moq-ingest-v$VERSION-$TARGET.tar.gz" | tar -xz moq-ingest
-./moq-ingest --config ingest/config.toml
-```
-
-### Nix
-
-On Linux or macOS, run `moq-ingest` directly with your [configuration](config.example.toml).
-
-```bash
-nix run github:moq-dev/obs#moq-ingest -- --config ./config.toml
-```
-
-For a declarative NixOS install, add `inputs.obs.url = "github:moq-dev/obs";`
-to your flake and include this module in your NixOS `modules` list where
-`inputs` is in scope.
-
-```nix
-({ pkgs, ... }: {
-  nixpkgs.overlays = [ inputs.obs.overlays.default ];
-  environment.systemPackages = [ pkgs.moq-ingest ];
-})
-```
 
 ## Command Line
 
@@ -224,9 +229,9 @@ All `/v1/*` and `/metrics` endpoints require `Authorization: Bearer <admin.token
 | `POST /v1/break-glass` | Disable/promote target groups across all live and new streams immediately |
 | `DELETE /v1/break-glass` | Clear global break-glass override |
 
-**Example: immediately fail all live and new streams from MoQ to standby RTMP:**
-
 For live break-glass and target updates, outgoing destinations keep receiving media until all new publishers send their cached headers and first keyframe (first audio frame for audio-only streams). The overlap ends after `[failover].cutover_timeout_ms` (default 10,000 ms) even if a replacement is unreachable. Rotating credentials for the same destination stops the old publisher first. During overlap, `GET /v1/streams` can show both generations of a target ID.
+
+**Example: immediately fail all live and new streams from MoQ to standby RTMP:**
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/break-glass \
@@ -384,9 +389,11 @@ aws cloudformation deploy \
     EnableGlobalAccelerator=false
 ```
 
-`BinaryUrl` installs a prebuilt [release](#install-a-release) in seconds. The instances are ARM64, so use the `aarch64-unknown-linux-gnu` tarball. Without it, each new instance compiles `SourceRef` from source on first boot.
+`BinaryUrl` installs a prebuilt [release](#install) in seconds. The instances are ARM64, so use the `aarch64-unknown-linux-gnu` tarball. Without it, each new instance compiles `SourceRef` from source on first boot.
 
 These parameters build one static route for a single channel: only `IngestStreamKey` is accepted, and it publishes to the public `MoqTargetBroadcast` name. To route many broadcasters, set `RouteWebhookUrl` (or a full config with `ConfigTomlBase64`) instead.
+
+### Production secrets (SSM)
 
 The simplified parameters above (and `ConfigTomlBase64`) are `NoEcho`, but CloudFormation still embeds them in the launch template's UserData, readable by anyone with `ec2:DescribeLaunchTemplateVersions`. For production credentials, store the full `config.toml` in SSM Parameter Store instead and require TLS:
 
@@ -405,14 +412,34 @@ aws cloudformation deploy \
     EnablePlaintextRtmp=false
 ```
 
-- **`ConfigSsmParameter`**: each instance fetches the parameter at boot and fails to start if it can't. Standard SSM parameters are capped at 4 KB; pass `--tier Advanced` (up to 8 KB) if your `config.toml` exceeds that. Set `[admin] bind = "0.0.0.0:8080"` in that `config.toml` (the example binds `127.0.0.1`), or the NLB's `/healthz` checks fail and the Auto Scaling Group keeps replacing instances; `AllowedAdminCidr` and the security group still limit who reaches `:8080`. The stack rejects every inline config parameter alongside it (`AdminToken`, `RouteWebhookUrl`, `EventWebhookUrl`, `WebhookBearerToken`, `IngestStreamKey`, `MoqTargetUrl`, and `RtmpBackupUrl`), so put them in the `config.toml`. When migrating an existing stack, pass each as empty (e.g. `AdminToken=`), since `deploy` otherwise keeps previous values, and rotate them: earlier launch template versions still hold them in UserData. The instance role may read only that parameter and decrypt only with `ConfigSsmKmsKeyArn` (via SSM). It gets Session Manager access without `AmazonSSMManagedInstanceCore`'s account-wide parameter reads; other SSM features (State Manager, Inventory, Patch Manager) need that policy added back. To keep other principals in the account from decrypting the config, deny `kms:Decrypt` in the key policy to everyone except the `InstanceRoleArn` output and your operators.
-- **`EnablePlaintextRtmp=false`**: removes the public `:1935` listener. Instances accept `:1935` and NLB health checks on `:8080` only from the NLB security group, while `AllowedAdminCidr` continues to control direct access to the admin API. The target group preserves the encoder's client IP, so `moq-ingest` reports the encoder address as `peer` in routing webhooks and `GET /v1/streams` in both plaintext and TLS-only modes.
-- **Existing-stack migration**: adding the NLB security group replaces `IngestNlb` and `RtmpTargetGroup` for stacks created before this change. An in-place update causes an ingest outage from the beginning of the update because CloudFormation tightens `IngestSecurityGroup` before the replacement NLB exists. If `AllowedAdminCidr` is outside `10.42.0.0/16`, removing the old VPC-CIDR `:8080` rule can also make the old NLB's health checks fail and trigger Auto Scaling Group instance replacement. The replacement NLB receives a new `IngestNlbDns` hostname. For production, use this zero-downtime side-by-side cutover and rollback procedure.
-  1. Deploy a new stack, such as `moq-ingest-v2`, from the updated template with the same configuration, SSM parameter, and certificate. If a locked-down `ConfigSsmKmsKeyArn` key policy is in use, grant `kms:Decrypt` to the new stack's `InstanceRoleArn` (or use a separate key or parameter) before its instances boot. Remove the old role only after tearing down the old stack.
-  2. Verify `/healthz`, publish connectivity, and `peer` IP reporting on the new stack.
-  3. Point DNS CNAME or ALIAS, or an external Global Accelerator, to the new stack's `IngestNlbDns`. Before teardown, roll back by pointing DNS or Global Accelerator back to the old stack's `IngestNlbDns`.
-  4. Wait out the DNS TTL, verify `GET /v1/streams` is empty on **every** instance in the old Auto Scaling Group, and delete the old stack.
-- **Config changes and rotation**: a stack update writes a new launch template version but leaves running instances alone. Roll config out without dropping live encoders: suspend CPU scaling (`aws autoscaling suspend-processes --scaling-processes AlarmNotification`), so scale-in cannot terminate either instance mid-handoff; raise `DesiredCapacity` by one, wait for the new instance to pass `/healthz`, move the old instance to Standby with `aws autoscaling enter-standby --should-decrement-desired-capacity`, then resume scaling (`aws autoscaling resume-processes --scaling-processes AlarmNotification`). The target group keeps established connections open after deregistration, so broadcasters stay on the old instance until they stop. Terminate the old instance once `GET /v1/streams` on it is empty. When idle, `aws autoscaling start-instance-refresh` does the same with less ceremony.
+- Each instance fetches `ConfigSsmParameter` at boot and fails to start if it cannot. Standard SSM parameters are capped at 4 KB; pass `--tier Advanced` (up to 8 KB) if your `config.toml` exceeds that.
+- Set `[admin] bind = "0.0.0.0:8080"` in that `config.toml` (the example binds `127.0.0.1`), or NLB `/healthz` checks fail and the Auto Scaling Group keeps replacing instances. `AllowedAdminCidr` and the security group still limit who reaches `:8080`.
+- The stack rejects every inline config parameter alongside `ConfigSsmParameter` (`ConfigTomlBase64`, `AdminToken`, `RouteWebhookUrl`, `EventWebhookUrl`, `WebhookBearerToken`, `IngestStreamKey`, `MoqTargetUrl`, and `RtmpBackupUrl`); put them in the SSM `config.toml`. When migrating an existing stack, pass each as empty (e.g. `AdminToken=`) since `deploy` otherwise keeps previous values, and rotate them because earlier launch template versions still hold them in UserData.
+- The instance role can read only that parameter and decrypt only with `ConfigSsmKmsKeyArn` (via SSM). It gets Session Manager access without `AmazonSSMManagedInstanceCore`'s account-wide parameter reads (add that policy back if you need State Manager, Inventory, or Patch Manager). To keep other principals in the account from decrypting the config, deny `kms:Decrypt` in the key policy to everyone except the `InstanceRoleArn` output and your operators.
+
+### TLS-only mode
+
+`EnablePlaintextRtmp=false` removes the public `:1935` listener (requires `CertificateArn`). Instances accept `:1935` and NLB health checks on `:8080` only from the NLB security group, while `AllowedAdminCidr` controls direct access to the admin API. The target group preserves the encoder's client IP, so `moq-ingest` reports the encoder address as `peer` in routing webhooks and `GET /v1/streams` in both plaintext and TLS-only modes.
+
+### Migrating an existing stack
+
+Adding the NLB security group replaces `IngestNlb` and `RtmpTargetGroup` on older stacks. An in-place update causes an ingest outage from the start of the update because CloudFormation tightens `IngestSecurityGroup` before the replacement NLB exists (and if `AllowedAdminCidr` is outside `10.42.0.0/16`, removing the old VPC-CIDR `:8080` rule can fail the old NLB's health checks). The replacement NLB also gets a new `IngestNlbDns` hostname. For zero-downtime cutover:
+
+1. Deploy a new stack (e.g. `moq-ingest-v2`) from the updated template with the same configuration, SSM parameter, and certificate. If using a locked-down `ConfigSsmKmsKeyArn` key policy, grant `kms:Decrypt` to the new stack's `InstanceRoleArn` (or use a separate key/parameter) before its instances boot; remove the old role only after tearing down the old stack.
+2. Verify `/healthz`, publish connectivity, and `peer` IP reporting on the new stack.
+3. Point DNS CNAME/ALIAS, or an external Global Accelerator, to the new stack's `IngestNlbDns`. Before teardown, roll back by pointing it back to the old stack's `IngestNlbDns`.
+4. Wait out the DNS TTL, verify `GET /v1/streams` is empty on **every** instance in the old Auto Scaling Group, and delete the old stack.
+
+### Zero-downtime config rollouts
+
+A stack update writes a new launch template version but leaves running instances alone. To roll config out without dropping live encoders:
+
+1. Suspend CPU scaling so scale-in cannot terminate either instance mid-handoff: `aws autoscaling suspend-processes --scaling-processes AlarmNotification`.
+2. Raise `DesiredCapacity` by one and wait for the new instance to pass `/healthz`.
+3. Move the old instance to Standby: `aws autoscaling enter-standby --should-decrement-desired-capacity`. The target group keeps established connections open after deregistration, so broadcasters stay on the old instance until they stop.
+4. Resume scaling (`aws autoscaling resume-processes --scaling-processes AlarmNotification`) and terminate the old instance once its `GET /v1/streams` is empty.
+
+When idle, `aws autoscaling start-instance-refresh` does the same with less ceremony.
 
 ## License
 

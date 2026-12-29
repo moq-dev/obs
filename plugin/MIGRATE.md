@@ -22,6 +22,7 @@ settings now always use the library's defaults. `tls_fingerprint`, `tls_root`, a
 `tls_host_name` are gone too: use `http://` for a local relay with a generated
 certificate, and a certificate the computer trusts for any other. A stream that
 relied on one of them fails to connect rather than skipping verification.
+
 ## Stock OBS encoders keep their rate control
 
 Going live now keeps the rate control you selected in **Settings → Output**.
@@ -59,10 +60,8 @@ a URL `?jwt=` into an empty `bearer_token` field before connecting. OBS saves
 the normalized settings. The same encrypted relay requirement now applies to
 URL tokens. Pasting an empty `?jwt=` in the dock clears the previous token.
 
-The dock's Advanced dialog and its saved TLS, protocol, reconnect,
-and QUIC overrides are no longer read.
-The dock's encoder latency selector was removed as well. The MoQ service applies its normal
-low-latency encoder settings.
+The dock's Advanced dialog and encoder latency selector were removed. The MoQ
+service applies its normal low-latency encoder settings.
 
 ## 0.6 -> 0.22
 
@@ -88,7 +87,7 @@ A dropped stream stays live in OBS, reconnecting, until you stop it, instead of 
 
 ### The MoQ service tunes the stream encoder for low latency ([#8775](https://github.com/moq-dev/moq/pull/8775))
 
-Start Streaming with the MoQ service now turns off B-frames and caps the keyframe interval at 2 s on x264, NVENC, Quick Sync, AMF, VA-API, and VideoToolbox, keeping a shorter interval you chose. x264 and NVENC also turn off lookahead and pick their low-latency tune, Quick Sync runs its ultra-low latency mode, and AMF turns off pre-analysis. Other encoder-specific settings are left unchanged. The dock's **Low latency** mode also caps the keyframe interval at 2 s.
+Start Streaming with the MoQ service now turns off B-frames and caps the keyframe interval at 2 s on x264, NVENC, Quick Sync, AMF, VA-API, and VideoToolbox, keeping a shorter interval you chose. x264 and NVENC also turn off lookahead and pick their low-latency tune, Quick Sync runs its ultra-low latency mode, and AMF turns off pre-analysis. Other encoder-specific settings are left unchanged.
 
 ### The audio-only and video-only outputs are gone ([#6762](https://github.com/moq-dev/moq/pull/6762))
 

@@ -10,6 +10,12 @@ Set up the OBS Studio on the user's own machine from a web page, through OBS's b
 obs-websocket server (OBS 28 or newer), so a page that hands out a
 [Media over QUIC](https://moq.dev/) relay URL configures OBS in one click.
 
+## Install
+
+```sh
+npm install @moq/obs
+```
+
 ## Set up OBS
 
 The user does this once:
@@ -45,25 +51,31 @@ await obs.addSource({ url: "https://relay.example.com/anon", broadcast: "cam.han
 obs.close();
 ```
 
+### Errors
+
 `connect` fails with a `ConnectError` whose `reason` tells the page what to say:
 
 - `denied`: the browser was not allowed to reach apps on this device. Chrome 147+ and Firefox ask
-  first when a public page opens a WebSocket to loopback. [How to allow it](https://github.com/moq-dev/obs/blob/main/docs/troubleshooting.md#a-web-page-cannot-connect-to-obs).
+  first when a public page opens a WebSocket to loopback ([how to allow it](https://github.com/moq-dev/obs/blob/main/docs/troubleshooting.md#a-web-page-cannot-connect-to-obs)).
 - `unreachable`: OBS is not running, or its WebSocket server is off.
 - `refused`: the password is wrong, or OBS needs one.
 - `blocked` or `unsupported`: the browser refused the socket, or the server is not obs-websocket 5.
 
+Safari cannot reach OBS from an HTTPS page: it blocks `ws://` to loopback as mixed content.
+
 A rejected OBS request throws a `RequestError` with the obs-websocket `request` and `code`. Code 601 from
 `addSource` means the source name is taken.
+
+### Stream lifecycle
 
 For MoQ, `start()` waits for the relay to accept the session. If the initial connection fails,
 `start()` rejects and `obs.stream` returns to `stopped`. Continue watching `obs.stream` and
 [check playback](https://github.com/moq-dev/obs/blob/main/README.md#check-playback) before telling the user they are live.
 
-The browser waits 30 seconds. If `connect_timeout_ms` exceeds `30000` or is `0` (unlimited),
-OBS can still connect after `start()` times out.
+`start()` waits up to 30 seconds for OBS to report live; if a slow initial dial finishes after that
+deadline, OBS can still connect on its own.
 
-Safari cannot reach OBS from an HTTPS page: it blocks `ws://` to loopback as mixed content.
+### Profiles and destinations
 
 `configure` refuses while any OBS output runs, and keeps the user's other profiles as they were.
 New profiles inherit the active profile's video, audio format, and Simple stream encoder. With only one profile,
@@ -71,13 +83,17 @@ OBS reloads it through a temporary profile. A non-empty MoQ broadcast path must 
 between each pair of slashes and cannot start or end with a slash.
 
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
-and `addSource` need the [MoQ plugin](https://github.com/moq-dev/obs). `addSource` passes `token` through the
-source's bearer-token setting, so it stays out of the visible source URL. Without a `name` or
-`broadcast`, the source is named after the relay host alone, never its path or query, so pass
-`name` when several sources share a relay: OBS rejects a second source with the same name.
+and `addSource` need the [MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install).
 
-Pass `upsert: true` to replace a same-named MoQ source's settings across all scenes, including
-any scene already live. Other input types are left alone and cause an error. A new scene item
-starts hidden. An existing item keeps its visibility unless you pass `enabled`.
-`scene: "preview"` fails unless Studio Mode is on.
-Whoever holds the password controls that OBS, so keep it only as long as the page needs it.
+### Sources
+
+`addSource` passes `token` through the source's bearer-token setting, so it stays out of the visible
+source URL. Without a `name` or `broadcast`, the source is named after the relay host alone, never
+its path or query, so pass `name` when several sources share a relay (OBS rejects a duplicate name).
+
+Pass `upsert: true` to replace a same-named MoQ source's settings across all scenes, including any
+scene already live; non-MoQ inputs are left alone and throw an error. A new scene item starts hidden,
+and an existing item keeps its visibility unless you pass `enabled`. `scene: "preview"` fails unless
+Studio Mode is on.
+
+Whoever holds the obs-websocket password controls that OBS, so keep it only as long as the page needs it.

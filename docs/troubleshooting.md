@@ -43,7 +43,8 @@ If it is not listed there, open **Help → Log Files → View Current Log** and 
 | `A valid relay URL is required` | Include the scheme, for example `https://cdn.moq.dev/anon`. |
 | `Unsupported relay URL scheme` | Start the URL with `https://`. The plugin also accepts `http`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, and `unix`. |
 | `Disconnect streaming account` | The profile has a connected account (`Auth/Type` is set). Create a new profile under **Profile → New** or disconnect the account in **Settings → Stream**. |
-| `Disable Enhanced Broadcasting` | Turn off **Enhanced Broadcasting** (`Stream1/EnableMultitrackVideo`) in **Settings → Stream** and apply the change, or use a separate profile. OBS can otherwise log the full relay URL during RTMP setup. |
+| `Disable Enhanced Broadcasting in Settings → Stream or use a separate OBS Profile` | Turn off **Enhanced Broadcasting** (`Stream1/EnableMultitrackVideo`) in **Settings → Stream** and apply the change, or use a separate profile. OBS can otherwise log the full relay URL during RTMP setup. |
+| `Stop recording, replay buffer and virtual camera before switching to MoQ` | Stop those outputs before going live so OBS can apply MoQ's encoder settings. |
 | `Replace streaming service` | **Go Live** saves MoQ over the current service. Choose **No** and create a new profile to keep the old service and key. |
 | `Another streaming service is active` | Stop the current stream in OBS before using the MoQ dock. |
 | `OBS did not activate the MoQ output` | Check the relay URL, service, and encoders under **Settings → Output**. Open **Help → Log Files → View Current Log** for the OBS error. |
@@ -86,8 +87,10 @@ With **TLS key log** on (`keylog: true` on the MoQ service, or **TLS key log** i
 | `Forbidden` | The token is valid but does not cover this path. Compare the [full broadcast path](../README.md#broadcast-names) with what the token allows, including permission to publish or watch. |
 | `Bearer token requires a secure relay URL` | Over `http://`, `ws://`, or `tcp://`, others could read the token. Use `https://`. For a local relay, allow anonymous access and leave the token empty. |
 | `Remove the URL's jwt parameter before setting a bearer token` | Give the token once: in the token field or as `?jwt=` in the URL, not both. |
+| `Relay URL contains an invalid or duplicate jwt parameter` | Keep at most one `?jwt=` parameter in the URL, with no embedded NUL bytes, or move it to **Publish token**. |
+| `Stream destination changed. Restart before renewing the token.` | Stop and start the stream after changing the relay URL or broadcast name before presenting a new token. |
 
-Not every path makes this check, so scripts must use an encrypted URL themselves. Prefer the token field, because URLs end up in screenshots and logs. The dock moves a pasted `?jwt=` into **Publish token** for you.
+Only the dock, MoQ output, and MoQ Source with `bearer_token` enforce the secure-URL check; putting `?jwt=` directly in a MoQ Source's `url` bypasses it, so scripts must enforce HTTPS themselves. Prefer the token field, because URLs end up in screenshots and logs. The dock moves a pasted `?jwt=` into **Publish token** for you.
 
 ## OBS is live but nothing plays
 
@@ -108,16 +111,18 @@ Open the source's properties and read **Status**:
 | `Connected (waiting for broadcast)` | The relay works, but nobody is publishing that name. Compare it with the publisher's, `.hang` included. |
 | An error ending in `(retrying…)` | It retries by itself. Click **Reconnect** to try now. |
 | Any other error | It will not retry. Fix the URL, token, or setting it names. |
+| `Video: no supported rendition`, `Audio: no supported rendition` | No enabled track in the catalog could be decoded. Publish H.264, HEVC, or AV1 video with AAC or Opus audio, and a supported audio channel count (1–8 channels). |
+| `Video: <codec> · <error>`, `Audio: <error>`, `Catalog: <error>` | Subscribing or decoding failed. Check the error text and **Help → Log Files**. |
 | `OBS has no audio output` | Choose a sample rate and channels in **Settings → Audio**, then restart OBS. |
-| `Playing` | Media is arriving. Check the source's visibility, volume, and mute, then the log. |
+| `Playing` | Media is arriving. Check the source's visibility, volume, and mute, then the log. On macOS, the line below **Status** also notes `VideoToolbox · IOSurface` or a `CPU` fallback reason. |
 
 These lines in **Help → Log Files** explain the rest:
 
 | Log line | Meaning |
 | --- | --- |
-| `Unknown or unsupported codec` | Publish H.264, HEVC, or AV1 video with AAC or Opus audio. |
-| `Waiting for keyframe...` | Normal while joining. If it repeats, shorten the publisher's keyframe interval. |
-| `Unsupported audio channel count` | Publish a channel layout OBS supports, such as stereo. |
+| `Video track error:` / `Audio track error:` / `Catalog subscription error:` | Track decode or subscription failed. Publish H.264, HEVC, or AV1 video with AAC or Opus audio. |
+| `Unsupported audio channel count` | Publish a channel layout OBS supports (1–8 channels, such as mono or stereo). |
+| `Using CPU video delivery:` | macOS hardware decode or GPU conversion fell back to CPU for the reason shown. |
 
 ## A web page cannot connect to OBS
 
@@ -140,12 +145,13 @@ Once connected:
 | `the MoQ plugin is not loaded` | [Install the plugin](../plugin/README.md#install), or update OBS if the message names a version. |
 | `stop OBS's running outputs first` | Stop the stream, recording, replay buffer, and virtual camera before `configure`. |
 | `RequestError` with code 601 | A source with that name exists. Pass another `name`, or `upsert: true`. |
-| `Turn on Studio Mode in OBS` | Turn it on, or add the source to the program scene. |
+| `refusing to overwrite non-MoQ source` | `upsert: true` matched an existing source that is not a `moq_source`. Pass another `name`. |
+| `Turn on Studio Mode in OBS to add a source to the preview scene` | Turn on Studio Mode, or add the source to the program scene. |
 | `OBS stopped the stream before it went live`, `OBS did not go live within 30 s` | The stream failed inside OBS. Check **Help → Log Files** and [connection problems](#the-connection-fails-or-keeps-reconnecting). |
 
 `start()` resolves after the relay accepts the MoQ session and rejects when the initial connection fails. Watch `obs.stream` and [check playback](../README.md#check-playback) before telling the user they are live.
 
-While the first connection is pending, OBS 33 rejects ordinary Stop and `StopStream` with code 501 because the output is inactive. The dock enables Stop once streaming starts. Force-stopping or destroying the output cancels the dial. The relay connection and `start()` both default to 30 seconds. If `connect_timeout_ms` exceeds `30000` or is `0` (unlimited), OBS can still connect after `start()` times out.
+While the first connection is pending, OBS 33 rejects ordinary Stop and `StopStream` with code 501 because the output is inactive. The dock enables Stop once streaming starts; force-stopping or destroying the output cancels the dial. `start()` waits 30 seconds for OBS to go live—if a slow dial finishes after that deadline, OBS can still connect on its own.
 
 ## `moq-ingest` problems
 
@@ -155,7 +161,7 @@ Check the config first. This starts no listeners:
 moq-ingest --config config.toml --check-config
 ```
 
-Each static route needs nonblank, unique target IDs. Use a positive `target_queue_capacity`, positive dial, write, cutover and webhook timeouts, and `0 < reconnect_min_ms <= reconnect_max_ms`. Zero is valid for `failover_after_ms` to request immediate promotion.
+Each static route needs a nonblank `stream_key`, at least one target, and nonblank, unique target IDs. When `admin.token` is set, it must not be blank. Use a positive `target_queue_capacity`, positive dial, write, cutover, and webhook timeouts, and `0 < reconnect_min_ms <= reconnect_max_ms`. Zero is valid for `failover_after_ms` to request immediate promotion.
 
 ### The configuration is rejected
 

@@ -3,16 +3,33 @@
 An OBS Studio plugin for publishing to and subscribing from MoQ relays.
 
 It requires OBS Studio 33.0 or newer: an older OBS refuses to load it (see
-[MIGRATE.md](MIGRATE.md)). It loads into a stock install (no OBS source build required) and links
-the `moq-cpp` C++ package from [`moq-dev/moq`](https://github.com/moq-dev/moq)
-(`cpp/moq` over `rs/moq-ffi`). Usage, feature details, and prebuilt install
-links live in the [OBS plugin documentation](https://doc.moq.dev/bin/obs).
+[MIGRATE.md](MIGRATE.md)). It loads into a stock install (no OBS source build
+required) and links `moq-cpp` from [`moq-dev/moq`](https://github.com/moq-dev/moq)
+(`cpp/moq` over `rs/moq-ffi`). It registers the **MoQ** streaming service and
+output, **MoQ Source**, **MoQ Opus** audio encoder, and **MoQ** dock. Additional
+usage notes live in the [OBS plugin documentation](https://doc.moq.dev/bin/obs).
 
-## Install with Nix on Linux
+## Install
 
-Add `inputs.obs.url = "github:moq-dev/obs";` to your flake. In your
-`outputs = inputs@{ ... }: ...` function, include this module in the `modules`
-list for your NixOS system.
+This repository has not published a plugin build yet. Until one appears on its
+[releases page](https://github.com/moq-dev/obs/releases), install via Nix on Linux
+or build and package the plugin from source. An older build,
+[0.6.28](https://github.com/moq-dev/moq/releases/tag/obs-moq-v0.6.28) for Windows
+x64 and Apple silicon, predates this repository and behaves differently from these
+docs (see [MIGRATE.md](MIGRATE.md)).
+
+You need OBS Studio at the `major.minor` version the plugin was built against, or newer. That is the `obs-studio` version in [`buildspec.json`](buildspec.json). The plugin supports:
+
+| System | Architecture |
+| --- | --- |
+| Windows | x64 |
+| macOS 13 or newer | Apple silicon (`arm64`) |
+| Linux | x86_64 and aarch64 |
+
+### Nix (Linux)
+
+Add `inputs.obs.url = "github:moq-dev/obs";` to your flake, then include this
+module in your NixOS `modules` list:
 
 ```nix
 ({ pkgs, ... }: {
@@ -24,25 +41,15 @@ list for your NixOS system.
 })
 ```
 
-The overlay builds the plugin with your nixpkgs versions of OBS, Qt, and glibc.
-Outside NixOS, apply the same overlay when importing nixpkgs and
-install `pkgs.wrapOBS { plugins = [ pkgs.obs-moq ]; }`.
+The overlay builds the plugin against your nixpkgs versions of OBS, Qt, and glibc.
+Outside NixOS, apply the same overlay when importing nixpkgs and install
+`pkgs.wrapOBS { plugins = [ pkgs.obs-moq ]; }`.
 
-To build just the plugin, run `nix build github:moq-dev/obs#obs-moq`.
-Mixing `packages.${system}.obs-moq` with OBS from a different nixpkgs
-channel can cause ABI mismatches that prevent the plugin from loading.
+To build just the plugin, run `nix build github:moq-dev/obs#obs-moq`. Mixing
+`packages.${system}.obs-moq` with OBS from a different nixpkgs channel can cause
+ABI mismatches that prevent the plugin from loading.
 
-## Install
-
-This repository has not published a plugin build yet. Until one appears on its [releases page](https://github.com/moq-dev/obs/releases), build and package the plugin yourself. An older build, [0.6.28](https://github.com/moq-dev/moq/releases/tag/obs-moq-v0.6.28) for Windows x64 and Apple silicon, predates this repository: it behaves differently from these docs, as [MIGRATE.md](MIGRATE.md) lists.
-
-You need OBS Studio at the `major.minor` version the plugin was built against, or newer. That is the `obs-studio` version in [`buildspec.json`](buildspec.json). The plugin supports:
-
-| System | Architecture |
-| --- | --- |
-| Windows | x64 |
-| macOS 13 or newer | Apple silicon (`arm64`) |
-| Linux | x86_64 and aarch64 |
+### Package and copy into OBS
 
 1. From the repository root, build the archive into `dist/`. macOS and Windows also need the [prerequisites](#building-from-source) below:
 
@@ -90,7 +97,7 @@ If either is missing, see [the plugin does not appear](../docs/troubleshooting.m
 
 ## Publish
 
-**Go Live** saves MoQ as the current profile's streaming service and starts OBS's normal stream. To keep an existing service and stream key, create a new profile under **Profile → New** first. If a streaming account is connected, use a separate profile or disconnect the account in **Settings → Stream**. Choose encoders in **Settings → Output**.
+**Go Live** saves MoQ as the current profile's streaming service and starts OBS's normal stream. To keep an existing service and stream key, create a new profile under **Profile → New** first. If a streaming account is connected, use a separate profile or disconnect the account in **Settings → Stream**. Choose encoders in **Settings → Output** (the plugin also registers a **MoQ Opus** audio encoder, 48 kHz mono/stereo with 20 ms packets).
 
 1. In the **MoQ** dock, set **Relay URL** to `https://cdn.moq.dev/anon`, a public test relay, and **Broadcast name** to something unique ending in `.hang`, such as `obs-CHANGE-ME.hang`. Anyone who knows the name can watch.
 2. Leave **Publish token** empty for this relay. Other relays may need one. Pasting a URL that contains `?jwt=` moves its token into this field.
@@ -146,7 +153,7 @@ Outside Nix (or to override the flake's pinned `moq` source), pass a local
 `moq-dev/moq` checkout as the second `setup` argument; the first selects a
 preset (`""` for the platform default).
 
-## Packaging
+### Packaging
 
 Release dry runs use `just plugin package --target TARGET --moq-archive FILE` to
 link a local `moq-cpp` release archive. Tag builds use `--moq-release VERSION`

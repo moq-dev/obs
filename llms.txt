@@ -13,7 +13,7 @@ Facts to get right:
 
 ## Components
 
-- [Plugin `obs-moq`](plugin/README.md): MoQ output, MoQ Source, and dock for OBS Studio 33.0 or newer. On Mac it requires Apple silicon and macOS 13 or newer.
+- [Plugin `obs-moq`](plugin/README.md): MoQ output, MoQ Source, MoQ Opus encoder (`moq_opus`), and dock for OBS Studio 33.0 or newer. On Mac it requires Apple silicon and macOS 13 or newer.
 - [Browser SDK `@moq/obs`](js/README.md): set up a user's OBS from a web page over obs-websocket 5
 - [Ingest server `moq-ingest`](ingest/README.md): route RTMP(S) to MoQ and RTMP(S), with failover. Has every flag, JSON format, and metric
 - [Example ingest config](ingest/config.example.toml): every config section, with comments
@@ -45,7 +45,7 @@ moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts 
 - Stream service: `SetStreamServiceSettings` with `streamServiceType: "moq_service"` and `streamServiceSettings` keys `server` (relay URL), `key` (broadcast name), `bearer_token`. Then `StartStream`. Always send all three, with `""` for an empty one: OBS keeps the old value of any key left out, which could send one relay's token to another.
 - Source: `CreateInput` with `inputKind: "moq_source"` and `inputSettings` keys `url`, `broadcast`, `bearer_token` (optional), `quic_keylog`.
 - Optional debug keys on the stream service, with no UI: `insecure_tls` (bool, accepts any certificate, development only), `keylog` (bool, needs `SSLKEYLOGFILE` set when OBS starts), `protocol_version` (string, `""` offers every version). They stay set until you change them, even if `server` changes. No other connection setting exists.
-- Codecs: H.264, HEVC, AV1; AAC, Opus. The output needs both video and audio.
+- Codecs: H.264, HEVC, AV1; AAC, Opus (the plugin also registers a **MoQ Opus** encoder, `moq_opus`, 48 kHz mono/stereo with 20 ms packets). The output needs both video and audio.
 
 ## `@moq/obs` API
 
@@ -54,7 +54,7 @@ moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts 
 - `configure({ profile, destination, video, audio })` writes to a dedicated OBS profile (`MoQ` by default) and refuses while any output runs. Bitrates are in bits per second. `destination` is `{ kind: "moq", url, broadcast, token, renditions }` or `{ kind: "rtmp", server, key }`.
 - `ConnectError.reason`: `denied`, `unreachable`, `refused`, `blocked`, `unsupported`. `RequestError` has `request` and `code` (601: the name is taken).
 - For MoQ, `start()` waits for relay acceptance and rejects on initial connection failure. Watch `stream` and verify playback.
-- OBS 33 rejects `StopStream` with code 501 during an inactive initial dial. Force-stopping or destroying the output cancels the dial. With `connect_timeout_ms` above `30000` or set to `0` (unlimited), OBS can still connect after the 30 s `start()` deadline.
+- OBS 33 rejects `StopStream` with code 501 during an inactive initial dial. Force-stopping or destroying the output cancels the dial. `start()` waits 30 seconds; a slow initial dial can still connect after that deadline.
 
 ## `moq-ingest`
 
@@ -64,6 +64,6 @@ moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts 
 - Admin routes: `GET /healthz`, `GET /metrics`, `GET /v1/streams`, `PUT /v1/streams/{id}/targets`, `DELETE /v1/streams/{id}`, and `GET`, `POST`, `DELETE /v1/break-glass`. All but `/healthz` need `Authorization: Bearer <token>` when a token is set.
 - In `[[routes.targets]]`, only `kind = "moq"` accepts `broadcast` and only `kind = "rtmp"` accepts `stream_key`. Omit misplaced fields even when empty. The incoming `[[routes]]` still requires `stream_key`.
 - Target `state`: `standby`, `connecting`, `connected`, `reconnecting`, `disabled`, `failed`.
-- `--check-config` requires nonblank, unique target IDs within each static route. In `[failover]`, use positive `target_queue_capacity`, `dial_timeout_ms`, `write_timeout_ms`, `cutover_timeout_ms` and `0 < reconnect_min_ms <= reconnect_max_ms`. Keep `reconnect_max_ms` above `failover_after_ms` for flapping targets.
+- `--check-config` requires nonblank `admin.token` (if set), nonblank `routes[].stream_key`, non-empty `routes[].targets`, and nonblank, unique target IDs within each static route. In `[failover]`, use positive `target_queue_capacity`, `dial_timeout_ms`, `write_timeout_ms`, `cutover_timeout_ms` and `0 < reconnect_min_ms <= reconnect_max_ms`. Keep `reconnect_max_ms` above `failover_after_ms` for flapping targets.
 - Configure final URLs for `webhook.route_url` and `webhook.event_url` and a positive `webhook.timeout_ms`. Neither webhook follows redirects.
 - Routing HTTP 401/403 rejects the publish as `unauthorized`. Neither that denial nor `"allow": false` permits static fallback. Other non-2xx responses, including redirects, use `[[routes]]` only if `webhook.fallback_to_static = true`.

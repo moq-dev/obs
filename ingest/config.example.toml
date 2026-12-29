@@ -22,6 +22,8 @@ token = "replace-with-a-strong-random-token"
 [failover]
 # Timeout for dialing and handshaking an outbound MoQ or RTMP target.
 dial_timeout_ms = 5000
+# Maximum overlap while replacement targets connect and send their first keyframe during live cutover.
+cutover_timeout_ms = 10000
 # Timeout for a stalled outbound RTMP write.
 write_timeout_ms = 10000
 # If all active targets remain unhealthy for this long, automatically promote standby targets
