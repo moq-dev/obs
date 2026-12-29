@@ -82,7 +82,7 @@ run = "biome check --error-on-warnings ."
 
 [setup.bun-install]
 dev_shell = "js"
-inputs = ["package.json", "js/package.json", "ingest/demo/package.json", "bun.lock"]
+inputs = ["package.json", "js/package.json", "bun.lock"]
 run = "bun install --frozen-lockfile"
 
 [tests.ts-tsc]
@@ -90,7 +90,6 @@ tier = "gate"
 phase = "fast"
 dev_shell = "js"
 paths = [
-    "ingest/demo/",
     "js/**/*.ts",
     "js/tsconfig.json",
     "js/tsconfig.build.json",
@@ -101,10 +100,14 @@ paths = [
     "bun.lock",
 ]
 after = ["bun-install"]
-run = """
-bun run --cwd js check
-bun run tsc -p ingest/demo --noEmit
-"""
+run = "bun run --cwd js check"
+
+[tests.ingest-demo]
+tier = "gate"
+phase = "fast"
+dev_shell = "js"
+paths = ["ingest/demo/", "tsconfig.json", ".quest/tsconfig.json"]
+run = "bun install --cwd ingest/demo --frozen-lockfile && bun run --cwd ingest/demo tsc --noEmit"
 
 [tests.ts-test]
 tier = "gate"

@@ -46,6 +46,16 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: bun
+    directory: /ingest/demo
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      bun:
+        patterns: ["*"]
+
+  - package-ecosystem: bun
     directory: /browser-source
     schedule:
       interval: weekly

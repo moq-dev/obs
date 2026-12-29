@@ -5,5 +5,9 @@
 	"dependencies": {
 		"@moq/watch": "^0.22.1",
 		"hls.js": "1.7.5"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.5.0",
+		"typescript": "7.0.2"
 	}
 }

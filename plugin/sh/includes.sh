@@ -7,10 +7,16 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$here/.."
 
 obs_include=""
-for candidate in \
-    "${OBS_INCLUDE_DIR:-}" \
-    .deps/Frameworks/libobs.framework/Versions/A/Headers \
-    .deps/obs-studio-*/libobs; do
+obs_candidates=("${OBS_INCLUDE_DIR:-}")
+simde_candidates=()
+if [ -n "${OBS_DEPS_DIR:-}" ]; then
+    digest=$(cmake -E sha256sum buildspec.json)
+    shared="$OBS_DEPS_DIR/${digest%% *}"
+    obs_candidates+=("$shared/Frameworks/libobs.framework/Versions/A/Headers" "$shared"/obs-studio-*/libobs)
+    simde_candidates+=("$shared"/obs-deps-*/include)
+fi
+obs_candidates+=(.deps/Frameworks/libobs.framework/Versions/A/Headers .deps/obs-studio-*/libobs)
+for candidate in "${obs_candidates[@]}"; do
     if [ -n "$candidate" ] && [ -f "$candidate/obs.h" ]; then
         obs_include="$candidate"
         break
@@ -28,7 +34,8 @@ simde_include=""
 if command -v pkg-config >/dev/null && pkg-config --exists simde; then
     simde_include=$(pkg-config --variable=includedir simde)
 else
-    for candidate in .deps/obs-deps-*/include; do
+    simde_candidates+=(.deps/obs-deps-*/include)
+    for candidate in "${simde_candidates[@]}"; do
         if [ -f "$candidate/simde/x86/sse2.h" ]; then
             simde_include="$candidate"
             break

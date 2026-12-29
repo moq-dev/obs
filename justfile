@@ -43,6 +43,6 @@ fix:
 
 # Compare both active legs locally (nix develop .#demo).
 demo:
-    bun install --frozen-lockfile
+    bun install --cwd ingest/demo --frozen-lockfile
     cargo build --locked -p moq-ingest
     bun ingest/demo/server.ts "$(cargo metadata --no-deps --format-version 1 | bun -e 'console.log((await Bun.stdin.json()).target_directory)')/debug/moq-ingest"

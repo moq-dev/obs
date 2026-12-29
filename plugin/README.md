@@ -145,6 +145,13 @@ just plugin setup "" /path/to/moq
 just plugin build
 ```
 
+On macOS and Windows, export `OBS_DEPS_DIR` with an absolute path before
+`just plugin setup` to share OBS dependencies across worktrees. CMake uses a
+locked subdirectory named for the SHA-256 of `buildspec.json`. By default,
+dependencies stay in `plugin/.deps`. Rerun `just plugin setup` after changing
+`OBS_DEPS_DIR` or switching to a different buildspec to refresh CMake's
+cached package paths.
+
 Inside `nix develop` (the default shell, without full `obs-studio`), you can
 type-check and run unit tests with `just plugin compile`, `just plugin unit`,
 and `just plugin test`.

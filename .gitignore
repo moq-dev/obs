@@ -5,6 +5,7 @@
 !/.envrc
 target/
 node_modules/
+/ingest/demo/node_modules/
 dist/
 js/dist/
 plugin/build*/

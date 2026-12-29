@@ -14,6 +14,7 @@ Facts to get right:
 ## Components
 
 - [Plugin `obs-moq`](plugin/README.md): MoQ output, MoQ Source, MoQ Opus encoder (`moq_opus`), and dock for OBS Studio 33.0 or newer. On Mac it requires Apple silicon and macOS 13 or newer.
+- On macOS and Windows, `OBS_DEPS_DIR` overrides the plugin's downloaded OBS dependency cache. The cache is keyed by the `plugin/buildspec.json` SHA-256 and locked per key for safe sharing across worktrees.
 - [Browser SDK `@moq/obs`](js/README.md): set up a user's OBS from a web page over obs-websocket 5
 - [Ingest server `moq-ingest`](ingest/README.md): route RTMP(S) to MoQ and RTMP(S), with failover. Has every flag, JSON format, and metric
 - [Example ingest config](ingest/config.example.toml): every config section, with comments
