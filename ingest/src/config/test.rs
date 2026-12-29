@@ -85,6 +85,7 @@ fn accepts_broadcast_in_relay_url() {
 #[test]
 fn validate_queue_capacity_and_timings() {
 	for key in [
+		"rtmp.max_streams",
 		"failover.target_queue_capacity",
 		"failover.reconnect_min_ms",
 		"failover.reconnect_max_ms",
@@ -162,6 +163,131 @@ fn rejects_unknown_target_kind_cleanly() {
 		format!("{error:#}"),
 		"invalid routes[0].targets[0]: unsupported target kind `unknown` (expected `moq` or `rtmp`)"
 	);
+}
+
+#[test]
+fn validates_webhook_settings() {
+	for (settings, expected) in [
+		(
+			"bearer_token = '  '\nevent_url = 'https://host'",
+			"bearer_token must not be empty",
+		),
+		("bearer_token = 'token'", "bearer_token requires"),
+		("route_url = 'ftp://host'", "route_url must be an HTTP(S) URL"),
+		("event_url = 'ftp://host'", "event_url must be an HTTP(S) URL"),
+		(
+			"fallback_to_static = true\nevent_url = 'http://host'",
+			"fallback_to_static requires",
+		),
+	] {
+		let config: Config = toml::from_str(&format!("[webhook]\n{settings}")).unwrap();
+		let error = config.validate().unwrap_err();
+		assert!(error.to_string().contains(expected), "{error}");
+	}
+	for endpoint in [
+		"route_url = 'https://host'\nfallback_to_static = true",
+		"event_url = 'http://host'",
+	] {
+		let config: Config = toml::from_str(&format!("[webhook]\nbearer_token = 'token'\n{endpoint}")).unwrap();
+		config.validate().unwrap();
+	}
+	let config: Config =
+		toml::from_str("[webhook]\nbearer_token = 'token'\n[multitrack]\nconfig_webhook_url = 'https://host/config'")
+			.unwrap();
+	config.validate().unwrap();
+}
+
+fn static_config(target: &str) -> Config {
+	toml::from_str(&format!(
+		"[[routes]]\nstream_key = '*'\n[[routes.targets]]\nid = 'test'\n{target}"
+	))
+	.unwrap()
+}
+
+#[test]
+fn validates_placeholders_in_each_static_target_field() {
+	for (kind, field, prefix) in [
+		("moq", "url", "https://relay/"),
+		("moq", "broadcast", "live/"),
+		("rtmp", "url", "rtmp://host/app/"),
+		("rtmp", "stream_key", "key-"),
+	] {
+		let base = match field {
+			"broadcast" => "url = 'https://relay'",
+			"stream_key" => "url = 'rtmp://host/app'",
+			_ => "",
+		};
+		for value in [
+			"{app}",
+			"{stream_key}",
+			"{key}",
+			"{streamKey}",
+			"{}",
+			"{app",
+			"app}",
+			"{{app}}",
+		] {
+			let config = static_config(&format!("kind = '{kind}'\n{base}\n{field} = '{prefix}{value}'"));
+			let result = config.validate();
+			if value == "{app}" || (kind == "rtmp" && value == "{stream_key}") {
+				result.unwrap();
+			} else {
+				let error = format!("{:#}", result.unwrap_err());
+				assert!(error.contains(field), "{error}");
+				if value == "{stream_key}" {
+					assert!(error.contains("public and logged"), "{error}");
+				} else {
+					assert!(error.contains("template"), "{error}");
+				}
+			}
+		}
+	}
+}
+
+#[test]
+fn app_text_is_never_interpolated_as_a_stream_key() {
+	let config = static_config("kind = 'moq'\nurl = 'https://relay/{app}'\nbroadcast = '{app}/show'");
+	let target = crate::router::expand_static_target(&config.routes[0].targets[0], "{stream_key}", "private").unwrap();
+	assert_eq!(
+		target.destination.redacted_endpoint(),
+		"https://relay/%7Bstream_key%7D [broadcast={stream_key}/show]"
+	);
+}
+
+#[test]
+fn static_routes_must_be_reachable_and_can_be_standby_only() {
+	let mut config = static_config("kind = 'rtmp'\nrole = 'standby'\nurl = 'rtmp://host/app/key'");
+	config.validate().unwrap();
+	config.routes[0].app = Some("  ".into());
+	assert!(config.validate().unwrap_err().to_string().contains("routes[0].app"));
+
+	// Compare first-match reachability with all concrete publishes, including
+	// an unlisted app and key to distinguish wildcard fallbacks.
+	let mut patterns = Vec::new();
+	for app in [None, Some("*"), Some("live"), Some("other")] {
+		for key in ["*", "a", "b"] {
+			let mut route = config.routes[0].clone();
+			route.app = app.map(str::to_owned);
+			route.stream_key = key.into();
+			patterns.push(route);
+		}
+	}
+	for first in &patterns {
+		for second in &patterns {
+			config.routes = vec![first.clone(), second.clone()];
+			let reachable = ["live", "other", "third"].iter().any(|app| {
+				["a", "b", "c"]
+					.iter()
+					.any(|key| second.matches(app, key) && !first.matches(app, key))
+			});
+			let result = config.validate();
+			if reachable {
+				result.unwrap();
+			} else {
+				assert_eq!(result.unwrap_err().to_string(), "routes[1] is shadowed by routes[0]");
+			}
+		}
+	}
 }
 
 #[test]

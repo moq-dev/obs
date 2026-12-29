@@ -403,10 +403,7 @@ impl Router {
 
 	fn match_static(&self, app: &str, stream_key: &str) -> anyhow::Result<RouteDecision> {
 		for route in &self.static_routes {
-			if !matches_pattern(route.app.as_deref(), app) {
-				continue;
-			}
-			if route.stream_key != "*" && route.stream_key != stream_key {
+			if !route.matches(app, stream_key) {
 				continue;
 			}
 			let mut targets = Vec::with_capacity(route.targets.len());
@@ -448,16 +445,51 @@ impl Router {
 	}
 }
 
-fn matches_pattern(pattern: Option<&str>, value: &str) -> bool {
-	match pattern {
-		None | Some("*") => true,
-		Some(pat) => pat == value,
-	}
-}
-
 pub(crate) fn expand_static_target(tmpl: &StaticTarget, app: &str, stream_key: &str) -> anyhow::Result<TargetSpec> {
-	let interpolate = |s: &str| s.replace("{app}", app).replace("{stream_key}", stream_key);
-	let url = Url::parse(&interpolate(&tmpl.url))?;
+	anyhow::ensure!(
+		matches!(tmpl.kind.as_str(), "moq" | "rtmp"),
+		"unsupported target kind `{}` (expected `moq` or `rtmp`)",
+		tmpl.kind
+	);
+	// Scan only the template. A literal "{stream_key}" in an incoming app must
+	// never trigger a second substitution into a public MoQ endpoint.
+	let interpolate = |field: &str, mut template: &str| -> anyhow::Result<String> {
+		let mut output = String::with_capacity(template.len());
+		while let Some(pos) = template.find(['{', '}']) {
+			output.push_str(&template[..pos]);
+			anyhow::ensure!(
+				template.as_bytes()[pos] == b'{',
+				"invalid {field} template: unmatched `}}`"
+			);
+			template = &template[pos + 1..];
+			let Some(end) = template.find(['{', '}']) else {
+				anyhow::bail!("invalid {field} template: unmatched `{{`");
+			};
+			anyhow::ensure!(
+				template.as_bytes()[end] == b'}',
+				"invalid {field} template: nested `{{`"
+			);
+			match &template[..end] {
+				"app" => output.push_str(app),
+				"stream_key" if tmpl.kind == "rtmp" => output.push_str(stream_key),
+				"stream_key" => anyhow::bail!(
+					"MoQ target {field} must not contain {{stream_key}} because endpoints and broadcast paths are public and logged. Use a fixed broadcast name or webhook.route_url"
+				),
+				_ => {
+					let allowed = if tmpl.kind == "rtmp" {
+						"{app}, {stream_key}"
+					} else {
+						"{app}"
+					};
+					anyhow::bail!("invalid {field} template placeholder (allowed: {allowed})");
+				}
+			}
+			template = &template[end + 1..];
+		}
+		output.push_str(template);
+		Ok(output)
+	};
+	let url = Url::parse(&interpolate("url", &tmpl.url)?)?;
 	let destination = match tmpl.kind.as_str() {
 		"moq" => {
 			anyhow::ensure!(
@@ -466,14 +498,18 @@ pub(crate) fn expand_static_target(tmpl: &StaticTarget, app: &str, stream_key: &
 			);
 			Destination::Moq {
 				url,
-				broadcast: interpolate(tmpl.broadcast.as_deref().unwrap_or_default()),
+				broadcast: interpolate("broadcast", tmpl.broadcast.as_deref().unwrap_or_default())?,
 			}
 		}
 		"rtmp" => {
 			anyhow::ensure!(tmpl.broadcast.is_none(), "broadcast is only valid for kind = \"moq\"");
 			Destination::Rtmp {
 				url,
-				stream_key: tmpl.stream_key.as_deref().map(interpolate),
+				stream_key: tmpl
+					.stream_key
+					.as_deref()
+					.map(|template| interpolate("stream_key", template))
+					.transpose()?,
 			}
 		}
 		other => anyhow::bail!("unsupported target kind `{other}` (expected `moq` or `rtmp`)"),

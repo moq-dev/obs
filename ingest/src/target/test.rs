@@ -29,6 +29,54 @@ fn redacts_moq_jwt_query() {
 }
 
 #[test]
+fn rejects_moq_credentials_on_cleartext_or_malformed_jwt() {
+	for url in [
+		"http://127.0.0.1:14443/live?jwt=secret",
+		"ws://relay/live?jwt=secret",
+		"tcp://relay:443/live?jwt=secret",
+		"http://user:pass@relay/live",
+		"ws://user@relay/live",
+		"tcp://:pass@relay:443/live",
+		"http://relay/live?%6awt=",
+		"https://relay/live?jwt&%6Awt=two",
+		"https://relay/live?jwt=one&jwt=two",
+		"https://relay/live?jwt=%00secret",
+	] {
+		let destination = Destination::Moq {
+			url: Url::parse(url).unwrap(),
+			broadcast: "live".into(),
+		};
+		assert!(destination.resolve_moq().is_err(), "{url}");
+	}
+	let anonymous = Destination::Moq {
+		url: Url::parse("http://127.0.0.1:14443").unwrap(),
+		broadcast: "live".into(),
+	};
+	assert!(anonymous.resolve_moq().is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn validates_jwt_in_unix_request_path() {
+	for path in [
+		"%2F%3Fjwt%3Done%26jwt%3Dtwo",
+		"%2F%3Fjwt%3D%00secret",
+		"%2F%3Fx%3D%23%26%256Awt%3D%2500",
+	] {
+		let destination = Destination::Moq {
+			url: Url::parse(&format!("unix:///run/moq.sock?path={path}")).unwrap(),
+			broadcast: "live".into(),
+		};
+		assert!(destination.resolve_moq().is_err(), "{path}");
+	}
+	let valid = Destination::Moq {
+		url: Url::parse("unix:///run/moq.sock?jwt=unused&path=%2F%3Fjwt%3Dtoken").unwrap(),
+		broadcast: "live".into(),
+	};
+	valid.resolve_moq().unwrap();
+}
+
+#[test]
 fn publisher_identity_ignores_credentials_but_keeps_the_route() {
 	let moq = |url: &str, broadcast: &str| Destination::Moq {
 		url: Url::parse(url).unwrap(),
@@ -101,6 +149,27 @@ fn redacts_embedded_key_even_with_explicit_stream_key() {
 			.resolve_rtmp()
 			.is_err()
 	);
+}
+
+#[test]
+fn rejects_invalid_explicit_rtmp_stream_keys() {
+	for stream_key in ["", "  ", "\t"] {
+		let destination = rtmp("rtmps://relay/app/embedded", Some(stream_key));
+		assert!(
+			destination
+				.resolve_rtmp()
+				.unwrap_err()
+				.to_string()
+				.contains("stream_key must not be empty")
+		);
+	}
+	assert!(
+		rtmp("rtmps://relay/app?priority=1", Some("key"))
+			.resolve_rtmp()
+			.is_err()
+	);
+	assert!(rtmp("rtmps://relay/app/key#fragment", None).resolve_rtmp().is_err());
+	assert!(rtmp("rtmps://relay/app#", Some("key")).resolve_rtmp().is_err());
 }
 
 #[test]

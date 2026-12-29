@@ -100,3 +100,17 @@ async fn admin_auth_runs_before_body_extraction_and_leaves_healthz_open() {
 	}
 	ingest.shutdown().await;
 }
+
+#[test]
+fn healthcheck_and_check_config_are_mutually_exclusive() {
+	let result = std::process::Command::new(env!("CARGO_BIN_EXE_moq-ingest"))
+		.args(["--healthcheck", "--check-config"])
+		.output()
+		.unwrap();
+	assert!(!result.status.success());
+	let message = String::from_utf8_lossy(&result.stderr);
+	assert!(
+		message.contains("--healthcheck and --check-config cannot be used together"),
+		"{message}"
+	);
+}

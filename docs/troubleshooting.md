@@ -172,7 +172,9 @@ Check the config first. This starts no listeners:
 moq-ingest --config config.toml --check-config
 ```
 
-Each static route needs a nonblank `stream_key`, at least one target, and nonblank, unique target IDs. When `admin.token` is set, it must not be blank. Use a positive `target_queue_capacity`, positive dial, write, cutover, and webhook timeouts, and `0 < reconnect_min_ms <= reconnect_max_ms`. Zero is valid for `failover_after_ms` to request immediate promotion.
+At startup, `moq.tls_disable_verify = true` logs a warning because any MoQ relay certificate is accepted. A static route containing only `standby` targets is accepted for backup-only deployments and logs that matching publishes wait `failover_after_ms` before promotion.
+
+Each static route needs a nonblank `stream_key`, at least one target, and nonblank, unique target IDs. `rtmp.max_streams` must be positive. When `admin.token` or `webhook.bearer_token` is set, it must not be blank. Webhook URLs must be HTTP(S) URLs with hosts. Use a positive `target_queue_capacity`, positive dial, write, cutover, and webhook timeouts, and `0 < reconnect_min_ms <= reconnect_max_ms`. Zero is valid for `failover_after_ms` to request immediate promotion.
 
 Admin target updates validate the complete replacement before changing a live stream. `400` means an empty, duplicate, blank, or unusable target set. `422` means an unknown or cross-protocol request field. Break-glass `POST` requires at least one nonblank group and rejects `updated_at` or a group listed as both disabled and promoted. Use `DELETE /v1/break-glass` to clear the override.
 
@@ -184,6 +186,16 @@ Use the zero-based indices in `invalid routes[i].targets[j]` to find the affecte
 | --- | --- |
 | `stream_key is only valid for kind = "rtmp"` | Remove `stream_key` from the MoQ target. Keep the incoming key on `[[routes]]`. |
 | `broadcast is only valid for kind = "moq"` | Remove `broadcast` from the RTMP target. |
+| `MoQ target ... must not contain {stream_key}` | Use a fixed public broadcast name. Map per-broadcaster public names in the routing webhook. |
+| `invalid ... template placeholder` | Use only `{app}`, or `{app}` and `{stream_key}` for RTMP targets. |
+| `MoQ target URL must use an encrypted scheme when carrying credentials` | Move `?jwt=` or URL userinfo to an HTTPS, WSS, or other encrypted relay URL. |
+| `RTMP target URL must not include a query string when stream_key is set` | Append provider query parameters to the explicit `stream_key`, or omit it and embed the key in the URL path. |
+| `routes[j] is shadowed by routes[i]` | Remove duplicate rules and put specific matches before wildcard fallbacks. Omit `app` to match every app. Blank values are invalid. |
+| `MoQ target URL contains an invalid or duplicate jwt parameter` | Keep a single `jwt` without NUL bytes. For Unix sockets, check the decoded `path` query. |
+| `RTMP target URL must not include a fragment` | Remove the fragment. Omit a blank target `stream_key` when the URL includes the key. |
+| `--healthcheck and --check-config cannot be used together` | Run the config check separately from the probe against the running server. |
+
+Set `webhook.route_url` before enabling `fallback_to_static`. A `webhook.bearer_token` requires `webhook.route_url`, `webhook.event_url`, or `[multitrack].config_webhook_url`.
 
 ### OBS Enhanced Broadcasting cannot download a config
 

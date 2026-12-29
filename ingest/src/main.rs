@@ -72,6 +72,9 @@ async fn healthcheck(mut addr: SocketAddr) -> anyhow::Result<()> {
 async fn main() -> anyhow::Result<()> {
 	moq_tokio::crypto::install_default();
 	let cli = Cli::parse();
+	if cli.healthcheck && cli.check_config {
+		bail!("--healthcheck and --check-config cannot be used together");
+	}
 
 	let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,moq_ingest=info"));
 	if cli.log_json.unwrap_or_default() {

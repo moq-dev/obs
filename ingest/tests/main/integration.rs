@@ -218,7 +218,7 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 				role: TargetRole::Active,
 				kind: "moq".into(),
 				url: moq_url.to_string(),
-				broadcast: Some("{app}/{stream_key}".into()),
+				broadcast: Some("live/active-active".into()),
 				stream_key: None,
 			},
 			StaticTarget {
@@ -259,11 +259,11 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 	let moq_net::announce::Event::Present(ann) = ann else {
 		panic!("expected Present announce, got {ann:?}");
 	};
-	assert_eq!(ann.prefix.as_str(), "live/chan42");
+	assert_eq!(ann.prefix.as_str(), "live/active-active");
 
-	let (_video_track, mut video) = media(&moq_consumer, "live/chan42", false).await;
+	let (_video_track, mut video) = media(&moq_consumer, "live/active-active", false).await;
 	assert_frame(&mut video, 33, &avc_keyframe(1)[5..]).await;
-	let (_audio_track, mut audio) = media(&moq_consumer, "live/chan42", true).await;
+	let (_audio_track, mut audio) = media(&moq_consumer, "live/active-active", true).await;
 	assert_frame(&mut audio, 42, &[0xde, 0xad]).await;
 
 	// Verify remote RTMP server received every message verbatim including onCaptionInfo and query param.
@@ -364,7 +364,7 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 				role: TargetRole::Active,
 				kind: "moq".into(),
 				url: format!("https://127.0.0.1:{dead_port}"),
-				broadcast: Some("live/{stream_key}".into()),
+				broadcast: Some("live/failover".into()),
 				stream_key: None,
 			},
 			StaticTarget {
@@ -936,7 +936,7 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 				role: TargetRole::Active,
 				kind: "moq".into(),
 				url: moq_url.to_string(),
-				broadcast: Some("{app}/{stream_key}".into()),
+				broadcast: Some("live/slot".into()),
 				stream_key: None,
 			},
 			StaticTarget {
@@ -962,7 +962,7 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 	] {
 		send(&mut enc, &msg).await;
 	}
-	let mut following = moq_consumer.follow("live/cam", None).unwrap();
+	let mut following = moq_consumer.follow("live/slot", None).unwrap();
 	let first = timeout(IO_WAIT, following.available()).await.unwrap().unwrap().unwrap();
 	let (_track, mut video) = first_group(&first, false).await;
 	assert_frame(&mut video, 33, &avc_keyframe(1)[5..]).await;

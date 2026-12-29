@@ -48,6 +48,18 @@ impl RunningServer {
 /// Bind RTMP(S), the private admin API and the optional public OBS configuration listener.
 pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 	config.validate()?;
+	if config.moq.tls_disable_verify {
+		tracing::warn!("moq.tls_disable_verify is enabled: accepting any MoQ relay certificate");
+	}
+	for (index, route) in config.routes.iter().enumerate() {
+		if route.targets.iter().all(|target| target.role == TargetRole::Standby) {
+			tracing::warn!(
+				route_index = index,
+				failover_after_ms = config.failover.failover_after_ms,
+				"static route has only standby targets; matching publishes will wait failover_after_ms before auto-promoting standby targets"
+			);
+		}
+	}
 	if config.webhook.route_url.is_none() && config.routes.is_empty() {
 		tracing::warn!(
 			"no static routes or routing webhook configured; all incoming publishes will be rejected with \"no matching route\""

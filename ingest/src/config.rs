@@ -35,6 +35,7 @@ pub struct Config {
 impl Config {
 	/// Check settings and static route templates without opening sockets.
 	pub fn validate(&self) -> anyhow::Result<()> {
+		anyhow::ensure!(self.rtmp.max_streams > 0, "rtmp.max_streams must be greater than zero");
 		anyhow::ensure!(
 			self.rtmp.max_streams <= tokio::sync::Semaphore::MAX_PERMITS,
 			"max_streams exceeds queue limit"
@@ -59,13 +60,25 @@ impl Config {
 		if self.admin.token.as_deref().is_some_and(|token| token.trim().is_empty()) {
 			anyhow::bail!("admin.token must not be empty or whitespace-only");
 		}
+		self.webhook.validate(self.multitrack.config_webhook_url.is_some())?;
 		self.multitrack.validate()?;
 		for (index, route) in self.routes.iter().enumerate() {
+			anyhow::ensure!(
+				route.app.as_deref().is_none_or(|app| !app.trim().is_empty()),
+				"routes[{index}].app must not be empty or whitespace-only"
+			);
 			anyhow::ensure!(
 				!route.stream_key.trim().is_empty(),
 				"routes[{index}].stream_key must not be empty"
 			);
 			anyhow::ensure!(!route.targets.is_empty(), "routes[{index}].targets must not be empty");
+			// A wildcard in the later route can only be covered by another wildcard.
+			if let Some(earlier) = self.routes[..index]
+				.iter()
+				.position(|prev| prev.matches(route.app.as_deref().unwrap_or("*"), &route.stream_key))
+			{
+				anyhow::bail!("routes[{index}] is shadowed by routes[{earlier}]");
+			}
 			let mut target_ids = HashSet::with_capacity(route.targets.len());
 			for (target_index, target) in route.targets.iter().enumerate() {
 				anyhow::ensure!(
@@ -367,6 +380,39 @@ impl Default for WebhookConfig {
 }
 
 impl WebhookConfig {
+	fn validate(&self, has_multitrack_webhook: bool) -> anyhow::Result<()> {
+		if self
+			.bearer_token
+			.as_deref()
+			.is_some_and(|token| token.trim().is_empty())
+		{
+			anyhow::bail!("webhook.bearer_token must not be empty or whitespace-only");
+		}
+		for (name, url) in [
+			("webhook.route_url", &self.route_url),
+			("webhook.event_url", &self.event_url),
+		] {
+			if let Some(url) = url {
+				anyhow::ensure!(
+					matches!(url.scheme(), "http" | "https") && url.has_host(),
+					"{name} must be an HTTP(S) URL with a host"
+				);
+			}
+		}
+		anyhow::ensure!(
+			!self.fallback_to_static || self.route_url.is_some(),
+			"webhook.fallback_to_static requires webhook.route_url"
+		);
+		anyhow::ensure!(
+			self.bearer_token.is_none()
+				|| self.route_url.is_some()
+				|| self.event_url.is_some()
+				|| has_multitrack_webhook,
+			"webhook.bearer_token requires webhook.route_url, webhook.event_url, or multitrack.config_webhook_url"
+		);
+		Ok(())
+	}
+
 	pub fn timeout(&self) -> Duration {
 		Duration::from_millis(self.timeout_ms)
 	}
@@ -381,9 +427,17 @@ pub struct StaticRoute {
 	pub app: Option<String>,
 	/// RTMP stream key filter (`"*"` matches any stream key).
 	pub stream_key: String,
-	/// Targets to publish to; supports `{app}` and `{stream_key}` interpolation.
-	/// Use `{stream_key}` only in RTMP(S) provider URLs: MoQ `broadcast` names are public and logged.
+	/// MoQ URLs and broadcast paths are public and logged, so they reject `{stream_key}`.
 	pub targets: Vec<StaticTarget>,
+}
+
+impl StaticRoute {
+	pub(crate) fn matches(&self, app: &str, stream_key: &str) -> bool {
+		self.app
+			.as_deref()
+			.is_none_or(|pattern| pattern == "*" || pattern == app)
+			&& (self.stream_key == "*" || self.stream_key == stream_key)
+	}
 }
 
 /// Target template in a [`StaticRoute`].
@@ -397,7 +451,7 @@ pub struct StaticTarget {
 	pub role: TargetRole,
 	/// `"moq"` or `"rtmp"`.
 	pub kind: String,
-	/// Target URL template (supports `{app}` and `{stream_key}`).
+	/// Target URL template supports `{app}` and, for RTMP(S) only, `{stream_key}`.
 	pub url: String,
 	/// Broadcast path template for `kind = "moq"`.
 	#[serde(default)]

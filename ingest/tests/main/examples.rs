@@ -152,3 +152,8 @@ async fn default_example_config_routes_one_channel() {
 	);
 	assert!(!rtmp.destination.redacted_endpoint().contains(&backup_key));
 }
+
+#[test]
+fn dual_active_demo_config_is_valid() {
+	load(&ingest_dir().join("demo/dual-active.toml"));
+}

@@ -36,7 +36,8 @@ pub enum Destination {
 		/// Remote RTMP(S) URL: either `rtmps://host/<app>` (with `stream_key` set) or
 		/// `rtmps://host/<app>/<stream_key>` (including any query like `?priority=1`).
 		url: Url,
-		/// Explicit stream key; when set (non-empty), `url` must end at the single `/<app>` segment.
+		/// Explicit stream key; when set, it must be nonblank and `url` must end at the single
+		/// `/<app>` segment. Omit it to embed the key in `url`.
 		#[serde(default)]
 		stream_key: Option<String>,
 	},
@@ -128,6 +129,27 @@ impl Destination {
 			}
 			_ => anyhow::bail!("unsupported MoQ target URL scheme"),
 		}
+		// Unix sockets use the first form-decoded path as the request target.
+		let path;
+		let pairs = if url.scheme() == "unix" {
+			path = url.query_pairs().find(|(key, _)| key == "path").map(|(_, value)| value);
+			let query = path.as_deref().and_then(|p| p.split_once('?')).map_or("", |(_, q)| q);
+			url::form_urlencoded::parse(query.as_bytes())
+		} else {
+			url.query_pairs()
+		};
+		let mut tokens = pairs.filter(|(key, _)| key == "jwt");
+		let token = tokens.next();
+		anyhow::ensure!(
+			token.as_ref().is_none_or(|(_, value)| !value.contains('\0')) && tokens.next().is_none(),
+			"MoQ target URL contains an invalid or duplicate jwt parameter"
+		);
+		if matches!(url.scheme(), "http" | "ws" | "tcp") {
+			anyhow::ensure!(
+				token.is_none() && url.username().is_empty() && url.password().is_none(),
+				"MoQ target URL must use an encrypted scheme when carrying credentials"
+			);
+		}
 		moq_net::Path::new(broadcast).map_err(|_| anyhow::anyhow!("invalid MoQ broadcast path"))
 	}
 
@@ -142,10 +164,17 @@ impl Destination {
 			url.scheme()
 		);
 		anyhow::ensure!(url.has_host(), "RTMP target URL must include a host");
-		if let Some(key) = stream_key.as_deref().filter(|k| !k.is_empty()) {
+		anyhow::ensure!(url.fragment().is_none(), "RTMP target URL must not include a fragment");
+		if let Some(key) = stream_key.as_deref() {
+			anyhow::ensure!(
+				!key.trim().is_empty(),
+				"RTMP target stream_key must not be empty; omit stream_key to embed it in url"
+			);
+			anyhow::ensure!(
+				url.query().is_none(),
+				"RTMP target URL must not include a query string when stream_key is set; append query parameters to stream_key instead"
+			);
 			let mut dial = url.clone();
-			dial.set_query(None);
-			dial.set_fragment(None);
 			let app = dial.path().trim_matches('/').to_string();
 			anyhow::ensure!(!app.is_empty(), "RTMP target URL must include an app segment");
 			anyhow::ensure!(
@@ -171,7 +200,6 @@ impl Destination {
 		};
 		let mut dial = url.clone();
 		dial.set_query(None);
-		dial.set_fragment(None);
 		dial.set_path(app);
 		Ok((dial, full_key))
 	}

@@ -63,8 +63,9 @@ tls_disable_verify = false
 # An explicit denial (allow = false, HTTP 401 or 403) always rejects the publish.
 # A static route serves one channel: match a single incoming key and publish a fixed MoQ broadcast.
 # Use [webhook].route_url to give many broadcasters their own broadcasts.
-# Targets interpolate {app} and {stream_key}; use {stream_key} only in RTMP(S) provider URLs, never in
-# `broadcast`, which is public and shown in /v1/streams and logs.
+# Targets interpolate {app}. RTMP(S) targets may use {stream_key} in provider URLs, but MoQ URLs and
+# `broadcast` reject it because they are public and shown in /v1/streams and logs. Unknown or malformed
+# placeholders are rejected during --check-config.
 [[routes]]
 app = "live"
 # Only encoders publishing this key are forwarded.

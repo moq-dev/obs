@@ -103,7 +103,7 @@ cargo run --release -p moq-ingest -- --config ingest/config.toml --check-config
 cargo run --release -p moq-ingest -- --config ingest/config.toml
 ```
 
-`--check-config` prints `configuration is valid` and exits 0, or prints the problem and exits 1.
+`--check-config` prints `configuration is valid` and exits 0, or prints the problem and exits 1. Do not combine it with `--healthcheck`.
 
 Stream from OBS or FFmpeg to `rtmp://127.0.0.1:1935/live/<stream-key>`, using the route's `stream_key`. The example config serves one channel; for many broadcasters, set `[webhook].route_url` so each key gets its own broadcast name:
 
@@ -198,7 +198,17 @@ Flags override the config file. [`config.example.toml`](config.example.toml) lis
 
 Startup and `--check-config` require a nonblank, unique `id` for every target within each static route. Set positive queue capacity, timeouts and reconnect delays, with `reconnect_min_ms <= reconnect_max_ms`. For standby routes, keep `reconnect_max_ms` above `failover_after_ms` so repeated short connections can leave enough time for promotion. A connection that lasts the full failover window resets the backoff.
 
+### Static routes and target URLs
+
+- Set `rtmp.max_streams` above zero. Routes match in order. Give each route a nonblank `stream_key` and omit `app` or set it to a nonblank value. Put specific matches before `"*"` fallbacks. Validation rejects duplicates and any rule fully covered by an earlier rule.
+- Static target templates accept `{app}`. RTMP(S) targets also accept `{stream_key}` in `url` or `stream_key`. MoQ URLs and broadcast names reject `{stream_key}` because endpoints and broadcast paths are public and logged. Unknown placeholders and unmatched or nested braces fail validation.
+- MoQ rejects userinfo and `jwt` parameters on `http`, `ws` and `tcp`. Use an encrypted scheme for credentials. A request can have at most one `jwt`, with no NUL bytes. Unix sockets use the query inside the decoded `path` parameter.
+- RTMP(S) URLs reject fragments. With an explicit nonblank `stream_key`, put the query on the key, such as `key?priority=1`. Otherwise embed both key and query in the URL.
+- Startup warns when `moq.tls_disable_verify = true` accepts any relay certificate or when a route has only standby targets. Those routes wait `failover_after_ms` for automatic promotion.
+
 ## Routing Webhook Contract
+
+Use HTTP(S) URLs with a host for `route_url` and `event_url`. A nonblank `bearer_token` requires one of these URLs or `[multitrack].config_webhook_url`. Enabling `fallback_to_static` requires `route_url`.
 
 Set `[webhook].route_url` to authenticate stream keys and pick per-broadcaster destinations dynamically.
 
@@ -251,7 +261,7 @@ Each target takes these fields, here and in `PUT /v1/streams/{id}/targets`:
 | `group` | no | Name that break-glass disables or promotes. Omitted groups use the target `kind`; a literal `"default"` is a normal group name |
 | `role` | no | `active` (default) or `standby` |
 | `broadcast` | no | MoQ only: broadcast name under `url` |
-| `stream_key` | no | RTMP only: key to publish with. `url` must then end at the app |
+| `stream_key` | no | RTMP only: nonblank key to publish with. Omit it to embed the key in `url`; when set, `url` must end at the app |
 
 Webhook and admin target payloads reject unknown fields, blank IDs or groups, duplicate IDs, empty target lists, and fields belonging to the other protocol. A routing webhook `allow: true` response must include at least one usable destination, and every target must have a parseable URL. Invalid backup legs that pass the strict schema are isolated when another destination is usable. The optional `stream_id` must be a nonblank single path segment without whitespace or control characters.
 
@@ -265,7 +275,7 @@ Each example tees one channel to MoQ and a provider's RTMPS ingest, and is parse
 | Mux | [`examples/mux.toml`](examples/mux.toml) | `rtmps://global-live.mux.com:443/app` (plaintext `rtmp://…:5222/app`) |
 | Cloudflare Stream | [`examples/cloudflare-stream.toml`](examples/cloudflare-stream.toml) | `rtmps://live.cloudflare.com:443/live/` (RTMPS only) |
 
-Set the provider key with `stream_key`, or omit it and append the key to `url` (`…/app/<key>?priority=10`). Either way, `/v1/streams` and logs show only `scheme://host:port/<app>`.
+Set the provider key with a nonblank `stream_key`, or omit it and append the key to `url` (`…/app/<key>?priority=10`). When `stream_key` is set, append provider query parameters to that key. Either way, `/v1/streams` and logs show only `scheme://host:port/<app>`.
 
 - **Single channel (static config):** each example matches one incoming `stream_key` (never `"*"`, which would relay any publisher with your provider key), publishes a fixed public MoQ `broadcast` unrelated to either key, and forwards with the provider's `stream_key`.
 - **Many broadcasters:** use `[webhook].route_url` to map each incoming key to its own public MoQ broadcast and per-channel provider `stream_key`.
