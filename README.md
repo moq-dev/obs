@@ -19,6 +19,8 @@ This repository ships the client-side and server-side pieces that let broadcaste
 | Configure a broadcaster's OBS in one click from my web page | Use [`@moq/obs`](js/README.md) over OBS's built-in `obs-websocket`, for MoQ or RTMP(S). |
 | Move to a MoQ-native studio | Use [`moq-studio`](https://github.com/moq-dev/studio) once you no longer need OBS. |
 
+For guest playback without a plugin, see the [Windows Browser Source benchmark](docs/browser-source-cef-benchmark.md) and track the [proposed hosted page](https://github.com/moq-dev/demos/issues/39).
+
 ## Migration path
 
 ```

@@ -30,7 +30,7 @@ jobs:
       - name: Clean the checkout
         run: |
           # Keep Cargo and Bun caches, but discard stale builds and partial rustdoc output.
-          git clean -ffdx -e /target -e node_modules -e /browser-source/node_modules -e /ingest/demo/node_modules
+          git clean -ffdx -e /target -e node_modules -e /ingest/demo/node_modules
           rm -rf target/doc
       - name: Resolve base
         run: |

@@ -1,7 +1,11 @@
 # OBS Browser Source (CEF) benchmark: `@moq/watch` vs the native MoQ Source
 
-**Status: methodology ready, measurements pending.** The [prototype page](../browser-source/README.md)
-has landed; the numbers below need a PC running a stock OBS Studio 32.2.2.
+**Status: final.** Measured on 2026-12-28 with OBS Studio 32.2.2 and obs-moq 0.6.28. The prototype page has
+since been removed from this repository; it is archived at
+[`6b181fe`](https://github.com/moq-dev/obs/tree/6b181fe/browser-source).
+
+**Answer:** yes, a stock OBS plays MoQ well enough through a Browser Source. See the
+[recommendation](#recommendation).
 
 ## Question
 
@@ -25,10 +29,8 @@ users are, and one machine reads the publisher's clock and OBS's clock from the 
 latency figures need no clock synchronization.
 
 - **Native player**: the prebuilt `obs-moq` 0.6.28 Windows archive from `moq-dev/moq`, the newest
-  Windows build until this repository publishes its own plugin releases
-  (`quest/m1/plugin-cpp-release-archive.md`). It predates this repository's plugin
-  (`plugin/MIGRATE.md`), so its numbers describe that build; rerun the native rows once a current
-  Windows build exists.
+  Windows build when this was measured. It predates this repository's plugin (`plugin/MIGRATE.md`),
+  so the native numbers describe that build, not the current source.
 - **Relay**: the public `https://cdn.moq.dev/anon`. Its certificate is publicly trusted, so
   WebTransport needs no pinned certificate hash. Both players cross the same network path, so the
   comparison between them is fair; the absolute latency includes the round trip to the relay.
@@ -41,7 +43,7 @@ latency figures need no clock synchronization.
 - **Latency**: a second Browser Source shows the live wall clock (`/clock`). Each OBS screenshot then
   holds the live clock and the publish-time clock burned into each player's picture; their difference
   is glass-to-glass latency up to the OBS canvas. The clock page itself lags by about one CEF frame.
-- **CPU and GPU**: [`usage.ps1`](../browser-source/bench/usage.ps1) averages Windows performance
+- **CPU and GPU**: [`usage.ps1`](https://github.com/moq-dev/obs/blob/6b181fe/browser-source/bench/usage.ps1) averages Windows performance
   counters over 60 s for `obs64` (where the native source decodes) and `obs-browser-page` (CEF's
   renderer and GPU processes), as a share of the whole machine, plus each GPU engine's utilization
   (`VideoDecode` shows hardware decoding).
@@ -51,6 +53,8 @@ latency figures need no clock synchronization.
   decodes.
 
 ## Steps
+
+The measured run followed these steps with the [deviations](#deviations) listed under the results.
 
 Every command runs in **PowerShell 7.4 or newer** (`pwsh`), which passes FFmpeg's bytes to `moq`
 unaltered; Windows PowerShell 5.1 corrupts that pipe.
@@ -80,6 +84,7 @@ unaltered; Windows PowerShell 5.1 corrupts that pipe.
 
    ```powershell
    git clone https://github.com/moq-dev/obs $HOME\moq-obs
+   git -C $HOME\moq-obs checkout 6b181fe  # the last commit with browser-source/
    ```
 
 ### 2. Start the page server and publisher
@@ -96,7 +101,7 @@ printed broadcast name for the URLs below.
 ```powershell
 $fps = 30
 $name = "obs-cef-$(Get-Random)"; "broadcast: $name.hang"
-ffmpeg -hide_banner -loglevel error -re -f lavfi -i "testsrc2=size=1920x1080:rate=$fps" -f lavfi -i "aevalsrc=0.5*sin(2*PI*1000*t)*lt(mod(t\,1)\,0.1):s=48000:c=stereo" -vf "drawbox=x=0:y=0:w=160:h=160:color=black:t=fill,drawbox=x=0:y=0:w=160:h=160:color=white:t=fill:enable='lt(mod(t,1),0.1)',drawtext=font=Consolas:fontsize=96:fontcolor=yellow:box=1:boxcolor=black:x=200:y=20:text='%{localtime\:%T.%3N}'" -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -g (2*$fps) -b:v 8M -maxrate 8M -bufsize 8M -c:a aac -b:a 128k -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 - | & $HOME\moq-cli\moq.exe --connect https://cdn.moq.dev/anon --broadcast "$name.hang" import fmp4
+ffmpeg -hide_banner -loglevel error -re -f lavfi -i "testsrc2=size=1920x1080:rate=$fps" -f lavfi -i "aevalsrc=0.5*sin(2*PI*1000*t)*lt(mod(t\,1)\,0.1):s=48000:c=stereo" -vf "drawbox=x=0:y=0:w=160:h=160:color=black:t=fill,drawbox=x=0:y=0:w=160:h=160:color=white:t=fill:enable='lt(mod(t,1),0.1)',drawtext=fontfile=C\\:/Windows/Fonts/consola.ttf:fontsize=96:fontcolor=yellow:box=1:boxcolor=black:x=200:y=20:text='%{localtime\:%T.%3N}'" -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -g (2*$fps) -b:v 8M -maxrate 8M -bufsize 8M -c:a aac -b:a 128k -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 - | & $HOME\moq-cli\moq.exe --connect https://cdn.moq.dev/anon --broadcast "$name.hang" import fmp4
 ```
 
 ### 3. Build the scene
@@ -162,43 +167,224 @@ Paste every raw output into [Raw results](#raw-results) and fill the tables.
 
 ## Results
 
-Machine: _CPU, GPU, RAM, Windows build, GPU driver_. OBS 32.2.2, Browser Source hardware
-acceleration _on/off_, native player obs-moq 0.6.28. CEF user agent: _from the overlay_.
+Machine: Intel Core Ultra 7 260K (20 logical cores), NVIDIA GeForce RTX 5060 Ti, 32 GB RAM, Windows 11
+26H2 (build 26300), NVIDIA driver 621.14 (32.0.16.2114). OBS 32.2.2, Browser Source hardware acceleration
+on, native player obs-moq 0.6.28. CEF user agent: `Mozilla/5.0 (Windows NT 10.0; Win64; x64)
+AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.6533.120 OBS/32.2.2 Safari/537.36`.
 
 | | 1080p30 | 1080p60 |
 | --- | --- | --- |
-| CEF transport | | |
-| Drag-and-drop name and size applied | | |
-| Latency, native (median ms) | | |
-| Latency, CEF (median ms) | | |
-| CEF overlay delay (ms) | | |
-| CPU, native minus baseline (% of machine) | | |
-| CPU, CEF minus baseline (% of machine) | | |
-| GPU VideoDecode, native / CEF (%) | | |
-| GPU 3D, native / CEF (%) | | |
+| CEF transport | WebTransport | WebTransport |
+| Drag-and-drop name and size applied | not measured (desktop locked) | not measured (desktop locked) |
+| Latency, native (median ms), one join | 545 | 326.5 |
+| Latency, CEF (median ms), one join | 195.5 | 155.5 |
+| Latency, native (median ms, range), ten joins | 401 (123-785) | 184.5 (73-512) |
+| Latency, CEF (median ms, range), ten joins | 191.5 (154-227) | 139 (128-153) |
+| CEF overlay delay (ms) | 123 | 103 |
+| CPU, native minus baseline (% of machine) | 0.7 | 0.7 |
+| CPU, CEF minus baseline (% of machine) | 1.0 | 2.2 |
+| GPU VideoDecode, native / CEF (%) | 0.0 / 3.7 | 0.0 / 6.8 |
+| GPU 3D minus baseline, native / CEF (%) | 10.9 / 4.8 | 3.4 / 7.7 |
+
+CPU and GPU 3D sum `obs64` and `obs-browser-page`, minus the same sum in the baseline run.
+
+- **Latency depends on when the native source joins.** 0.6.28 seems to keep the offset it starts with: its
+  latency varied about sevenfold between joins but held steady over 30 s within one. CEF stayed within 73 ms.
+  "One join" is the ten-screenshot reading from the method; "ten joins" removes and re-adds both players
+  before each screenshot, which arrives 12 s later.
+- **0.6.28 decodes in software.** Its VideoDecode engine use is zero, so its lower CPU is not a hardware
+  decode advantage.
+- **GPU percentages are only comparable within a row, and loosely.** Windows reports them relative to the
+  GPU's current clock, which drops when it is idle. That is probably why native 3D use fell from 30 to
+  60 fps. Clocks were not logged.
+- **CEF drew slightly different colors** from the native source for the same stream (for example, pure green
+  came out darker). The cause was not investigated.
 
 | WebCodecs in CEF | Hardware | Software |
 | --- | --- | --- |
-| H.264 High 4.2 | | |
-| HEVC Main 4.1 | | |
-| AV1 Main 4.1 | | |
-| VP9 Profile 0 | | |
-| Opus | n/a | |
-| AAC-LC | n/a | |
+| H.264 High 4.2 | yes | yes |
+| HEVC Main 4.1 | yes | no |
+| AV1 Main 4.1 | yes | yes |
+| VP9 Profile 0 | yes | yes |
+| Opus | n/a | yes |
+| AAC-LC | n/a | yes |
+
+This is `isConfigSupported` on this GPU. Only H.264 was played.
 
 | A/V offset (60 fps) | Start | After 30 min | Drift |
 | --- | --- | --- | --- |
-| Native | | | |
-| CEF | | | |
+| Native | +66.6 ms | +25.6 ms | -41.0 ms |
+| CEF | -38.6 ms | -45.9 ms | -7.3 ms |
+
+Positive means video is late. One 60 fps frame is 16.7 ms, so CEF's drift is below what this method
+resolves, while the native change is real but comes from a single run. "Control audio via OBS" works: CEF
+appeared in the mixer and pulsed once a second.
+
+### Deviations
+
+The PC's desktop was locked, so OBS ran without anyone at the screen and was driven over `obs-websocket`:
+
+- The drag-and-drop check needs a physical mouse drag and was **not run**. The CEF source was created with
+  the name, URL, and size the link asks for, so whether OBS applies those hints is unverified.
+- OBS came from the official portable ZIP rather than `winget`, with the plugin inside that folder.
+- Latency reads `GetSourceScreenshot` of the scene instead of **Screenshot (Preview)**.
+- The mixer check reads OBS's `InputVolumeMeters` events for 5 s instead of watching the meter.
+- `usage.ps1` ran with an unattended display, so any cost of drawing the OBS window is not represented.
+- The ten-joins latency run is an addition.
+- The publisher passes `fontfile` instead of `font=Consolas`, which crashed FFmpeg 9.1 here because it has no
+  fontconfig file. The command above includes the fix.
 
 ## Raw results
 
+Overlay, 1080p30:
+
 ```text
-(overlay text, usage.ps1 outputs, per-screenshot latency readings, and ffmpeg sync output)
+transport webtransport, broadcast live, delay 123 ms
+video avc1.640028 1920x1080 @ 30.7/30 fps, 8088 kbps, late 21, stalls 0, errors 0
+audio mp4a.40.2 48000 Hz, underruns 0, skips 1, late 0
+
+Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.6533.120 OBS/32.2.2 Safari/537.36
+secure context yes, visibility visible, WebTransport yes
+WebGPU no
+WebGL WebKit WebGL
+H.264 High 4.2: hw yes, sw yes
+HEVC Main 4.1: hw yes, sw no
+AV1 Main 4.1: hw yes, sw yes
+VP9 Profile 0: hw yes, sw yes
+Opus yes, AAC-LC yes
+```
+
+Overlay, 1080p60 (capability lines identical):
+
+```text
+transport webtransport, broadcast live, delay 103 ms
+video avc1.64002a 1920x1080 @ 59.9/60 fps, 8347 kbps, late 61, stalls 0, errors 0
+audio mp4a.40.2 48000 Hz, underruns 0, skips 5, late 0
+```
+
+Latency per screenshot (ms, Clock minus burned-in time). The overlay delay read 123 ms (30 fps) and 103 ms
+(60 fps) in every screenshot except two of the 30 fps joins, the fourth (143 ms) and seventh (163 ms):
+
+```text
+30 fps, one join,  native: 565 568 525 563 559 527 531 564 531 526
+30 fps, one join,  CEF:    189 194 198 190 188 200 204 190 200 197
+30 fps, ten joins, native: 726 486 563 785 292 123 152 160 583 316
+30 fps, ten joins, CEF:    199 191 191 227 184 154 200 191 196 192
+60 fps, one join,  native: 331 309 318 310 327 331 319 332 329 326
+60 fps, one join,  CEF:    159 155 161 138 155 160 151 160 156 155
+60 fps, ten joins, native: 95 512 83 73 310 223 80 238 146 295
+60 fps, ten joins, CEF:    140 153 129 149 138 128 141 129 146 138
+```
+
+`usage.ps1` (GPU engines that read 0.0 are omitted, including `obs64 videodecode` in every run):
+
+```text
+# 30 fps, baseline (sources: Clock; OBS frames skipped in window: 0)
+CPU % of machine (average over 60 s, 20 logical cores):
+  cef                         0.3
+  obs64                       0.4
+GPU engine % (average over 60 s):
+  cef 3d                      2.5
+  obs64 3d                    1.5
+
+# 30 fps, native (sources: Clock, Native; OBS frames skipped in window: 0)
+CPU % of machine (average over 60 s, 20 logical cores):
+  cef                         0.3
+  obs64                       1.1
+GPU engine % (average over 60 s):
+  cef 3d                      2.6
+  obs64 3d                   12.3
+
+# 30 fps, cef (sources: CEF, Clock; OBS frames skipped in window: 0)
+CPU % of machine (average over 60 s, 20 logical cores):
+  cef                         1.2
+  obs64                       0.5
+GPU engine % (average over 60 s):
+  cef 3d                      7.1
+  cef videodecode             3.7
+  obs64 3d                    1.7
+
+# 60 fps, baseline (sources: Clock; OBS frames skipped in window: 0)
+CPU % of machine (average over 60 s, 20 logical cores):
+  cef                         0.6
+  obs64                       0.7
+GPU engine % (average over 60 s):
+  cef 3d                      1.7
+  obs64 3d                    1.7
+
+# 60 fps, native (sources: Clock, Native; OBS frames skipped in window: 0)
+CPU % of machine (average over 60 s, 20 logical cores):
+  cef                         0.6
+  obs64                       1.4
+GPU engine % (average over 60 s):
+  cef 3d                      0.5
+  obs64 3d                    6.3
+
+# 60 fps, cef (sources: CEF, Clock; OBS frames skipped in window: 0)
+CPU % of machine (average over 60 s, 20 logical cores):
+  cef                         2.7
+  obs64                       0.8
+GPU engine % (average over 60 s):
+  cef 3d                      7.0
+  cef videodecode             6.8
+  obs64 3d                    4.1
+```
+
+Audio mixer (5 s of meter events):
+
+```text
+CEF    98 events, 5 pulses, peak -11.9 dBFS
+Native 99 events, 6 pulses, peak -5.9 dBFS
+```
+
+A/V sync (OBS skipped no render or output frames during any recording):
+
+```text
+# CEF-start
+Video: h264 (High), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 60 fps
+black_end (flash): 0.083 1.083 2.083 3.067 4.067 5.067 6.067 7.067 8.067 9.067 10.067 10.367
+silence_end (beep): 0.109979 1.109979 2.109979 3.109979 4.109979 5.109979 6.109979 7.109979 8.109979 9.109979 10.109979 10.368
+(final pair is end-of-file, excluded)
+flash minus beep (ms): -27 -27 -27 -43 -43 -43 -43 -43 -43 -43 -43
+mean -38.6 ms over 11
+
+# CEF-30min
+Video: h264 (High), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 60 fps
+black_end (flash): 0.517 1.517 2.517 3.517 4.517 5.517 6.517 7.517 8.517 9.517 10.433
+silence_end (beep): 0.562896 1.562896 2.562896 3.562937 4.562937 5.562792 6.562792 7.562833 8.562833 9.562833 10.410667
+(final pair is end-of-file, excluded)
+flash minus beep (ms): -46 -46 -46 -46 -46 -46 -46 -46 -46 -46
+mean -45.9 ms over 10
+
+# Native-start
+Video: h264 (High), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 60 fps
+black_end (flash): 0.083 1.083 2.083 3.083 4.083 5.083 6.083 7.083 8.083 9.083 10.083 10.433
+silence_end (beep): 1.016396 2.016396 3.016396 4.016396 5.016396 6.016396 7.016396 8.016396 9.016396 10.016396 10.410667
+(final pair is end-of-file, excluded)
+flash minus beep (ms): 67 67 67 67 67 67 67 67 67 67
+mean 66.6 ms over 10
+
+# Native-30min
+Video: h264 (High), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 60 fps
+black_end (flash): 0.483 1.483 2.483 3.483 4.483 5.483 6.483 7.483 8.483 9.483 10.4
+silence_end (beep): 0.457354 1.457354 2.457354 3.457354 4.457354 5.457354 6.457354 7.457354 8.457354 9.457354 10.389333
+(final pair is end-of-file, excluded)
+flash minus beep (ms): 26 26 26 26 26 26 26 26 26 26
+mean 25.6 ms over 10
 ```
 
 ## Recommendation
 
-_Pending the measurements._ It answers whether a zero-install Browser Source is viable as the OBS
-playback path for guests, and whether a phone-to-OBS guest flow should reuse
-`join.studio.moq.dev` / `@moq/publish` for the publishing side.
+**A zero-install Browser Source is viable for guest playback in OBS. Host one, and make it the default way to
+bring in a guest who should not need a plugin.** It connects over WebTransport, decodes H.264 in hardware,
+held a steadier and usually lower latency than obs-moq 0.6.28, stayed in sync for 30 minutes, and routes audio
+to the mixer. It costs more CPU at 60 fps (2.2% of this machine against 0.7%), so expect to notice it first
+with several guests or on a slower PC, neither of which was measured.
+
+- The page belongs with the public web player, not in this repository:
+  [moq-dev/demos#39](https://github.com/moq-dev/demos/issues/39). That work should also check drag-and-drop.
+- Keep the native MoQ Source for what a page cannot do, such as native publishing alongside playback. These
+  numbers do not judge the current plugin source, which has never been measured here.
+- A phone-to-OBS guest flow should reuse an existing web publisher (`join.studio.moq.dev` or
+  `@moq/publish`) rather than add one here. Nothing about the publishing side was measured; the publisher in
+  this benchmark was the `moq` CLI.

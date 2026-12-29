@@ -87,7 +87,7 @@ cargo deny --locked --offline check licenses bans sources
 tier = "gate"
 phase = "fast"
 dev_shell = "js"
-paths = ["ingest/demo/", "js/**/*.ts", "js/**/*.json", "browser-source/", "package.json", "biome.jsonc", ".quest/biome-base.jsonc"]
+paths = ["ingest/demo/", "js/**/*.ts", "js/**/*.json", "package.json", "biome.jsonc", ".quest/biome-base.jsonc"]
 run = "biome check --error-on-warnings ."
 
 [setup.bun-install]
@@ -126,18 +126,6 @@ dev_shell = "js"
 paths = ["js/**/*.ts", "package.json", "js/package.json", "bun.lock"]
 after = ["bun-install"]
 run = "CI=true bun run --cwd js test"
-
-[tests.browser-source]
-tier = "gate"
-dev_shell = "js"
-paths = ["browser-source/", "tsconfig.json", ".quest/tsconfig.json"]
-run = """
-cd browser-source
-bun install --frozen-lockfile
-bun run check
-CI=true bun run test
-bun run build
-"""
 
 [tests.plugin-check]
 tier = "gate"
