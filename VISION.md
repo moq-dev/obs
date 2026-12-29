@@ -1,33 +1,41 @@
 # Vision
 
-Make Media over QUIC (MoQ) the obvious successor to RTMP, SRT, and WHIP for OBS and live platforms—**with no flag-day cutover**.
+Make Media over QUIC (MoQ) the obvious, strictly-better successor to RTMP, SRT, and WHIP for OBS Studio and live platforms—**shipped ASAP, with zero flag-day cutover and zero-downtime rollback at every hop**.
 
-Creators won't ditch OBS overnight, and platforms won't force unsigned plugins on day one. `moq-dev/obs` breaks that deadlock from both ends: edge RTMP(S)-to-MoQ on the server, native MoQ publish/playback/control in OBS. Every step works on its own and rolls back without dropping a stream.
+Creators won't ditch OBS overnight, and platforms won't force unsigned plugins on day one. `moq-dev/obs` breaks that deadlock from both ends: edge RTMP(S) + Enhanced Broadcasting → MoQ on the server, and native MoQ publish/playback/control in OBS. Every stage works standalone and rolls back without dropping a stream.
 
 ## Endgame
 
-The best outcome for this repo is to **shrink itself into irrelevance**:
+Don't build a permanent moat around OBS glue—make MoQ so compelling in OBS that adoption pulls the endgame forward:
 
-- **Upstream MoQ into OBS Studio.** Most plugin glue exists because stock OBS hides third-party services and churns ABIs. Once `moq-cpp`, the wire, and adoption settle, land service discovery (`obsproject/obs-studio#12911`) and native MoQ output upstream. *(Maintainer owns outreach; never post upstream unapproved.)*
+- **Upstream MoQ into OBS Studio.** Most plugin glue exists because stock OBS hides third-party services and churns ABIs. Keep `obs-moq` lean and upstream-ready to land service discovery (`obsproject/obs-studio#12911`) and native MoQ output in OBS Studio. *(Maintainer owns outreach; never post upstream unapproved.)*
 - **Graduate to MoQ-native studios.** [`moq-studio`](https://github.com/moq-dev/studio) is the clean-slate successor. Interop strictly at the broadcast boundary—Studio ↔ OBS feeds and shared guests—one feed at a time.
 
 ## Bold Bets
 
-Steer `/quest-brainstorm` and `/quest-plan` toward adoption unlocks over plumbing:
+Steer `/quest-brainstorm` and `/quest-plan` toward high-leverage adoption unlocks over plumbing:
 
-- **Zero-install wedges first.** Stock OBS beats Gatekeeper/SmartScreen:
-  - **Enhanced Broadcasting → `moq-ingest`:** serve OBS's Multitrack Video config for zero-plugin GPU simulcast into MoQ.
-  - **VDO.Ninja over MoQ:** measure `@moq/watch` in OBS CEF; if WebTransport, HW decode, and A/V sync hold up, a draggable URL beats a plugin for most guests—else back `MoQ Source` with data. Delete unmeasured spikes.
-  - **WHIP → MoQ** alongside edge RTMP for zero-install UDP last-mile.
-- **Ship binaries first.** Prebuilt `obs-moq` zips and `moq-ingest` binaries/containers beat new features; add signing/installers once creators hit OS warnings.
-- **Thin glue over Rust and `kodecs`.** Transport, congestion control, catalog ranking, RTMP caching, and codecs live in `moq-dev/moq` and [`kodecs`](https://github.com/moq-dev/kodecs). Use `kodecs` (via `moq-video`/`moq-audio`) for FFmpeg-free decoding and opt-in MoQ-tuned OBS encoders (`moq_h264`/`moq_hevc`/`moq_opus`) instead of reverse-engineering stock encoder flags. Never reimplement MoQ in C++.
-- **Use MoQ's advantages.** Visibility-driven on-demand pulls, low-res remote multiview, and viewer-feedback stats in OBS.
+- **Zero-install stock-OBS wedges, end to end:**
+  - **Enhanced Broadcasting → `moq-ingest`:** verify stock OBS 33 multitrack GPU simulcast end-to-end, expand beyond H.264 to HEVC/AV1, use `--config-url` for listed services, and replace manual `curl`/JSON copy-paste on Custom services with `@moq/obs` Config Override.
+  - **Browser Source guests by default:** [`docs/browser-source-cef-benchmark.md`](docs/browser-source-cef-benchmark.md) showed stock OBS 32.2.2 CEF on Windows runs `@moq/watch` over WebTransport with HW H.264 decode, mixer audio, and 30-min A/V sync (macOS, Linux, and OBS 33 still to verify). Default zero-install guests to the hosted Browser Source (`moq-dev/demos#39`), and make native `MoQ Source` earn its keep on multi-guest CPU, GPU zero-copy decode, and bidirectional plugin workflows—backed by benchmarks.
+  - **WHIP → MoQ as a first-class stock-OBS path:** treat OBS's built-in WHIP output as a real zero-install UDP last-mile wedge via `moq-dev/moq` and `@moq/obs` setup, not a localhost-only footnote.
+- **Ship zero-friction binaries ASAP.** Keep `moq-ingest` releases and multi-arch GHCR images shipping continuously; ship unsigned portable `obs-moq` archives (macOS, Windows, and a distro-portable Linux bundle) as soon as `moq-dev/moq` `cpp-v*` unblocks `m1`, then follow immediately in `m2` with signed/notarized macOS and Authenticode-signed Windows builds rather than waiting for creators to bounce off Gatekeeper or SmartScreen.
+- **Make MoQ's advantages unmistakable in OBS.** Ship what RTMP/SRT/WHIP cannot: OBS visibility-driven on-demand pulls, GPU zero-copy decode across macOS/Windows/Linux, low-res remote multiview, and live viewer/congestion/ABR feedback in OBS and `@moq/obs`.
+- **Programmable OBS control plane (`@moq/obs`).** Own automated studio orchestration, dashboard one-click setup (MoQ, Enhanced Broadcasting, WHIP, RTMP), guest staging, live telemetry, and instant client-side fallback—without pitching `obs-websocket` as casual stream-key onboarding.
+- **Thin glue over Rust and `kodecs`.** Transport, congestion control, RTMP caching, and `moq-video`/`moq-audio` decoding live in `moq-dev/moq` and [`kodecs`](https://github.com/moq-dev/kodecs); URL/origin security validation (`moq-dev/moq#14950`), playback/ranking/switching (`MoqWatchPlayer`, `moq-dev/moq#13830`), and E-RTMP track-ID parsing (`moq-dev/moq#14955`) belong there too—keep local implementations only until pinned upstream releases expose them. Use stock OBS GPU hardware encoders (NVENC, VideoToolbox, QSV, AMF, x264) with minimal plain low-latency defaults across Simple and Advanced modes (plus `moq_opus` for Opus). Never reimplement MoQ in C++.
+
+## Proof, Blast Radius, and Pruning
+
+Spend compute aggressively on mechanical verification so agents move at full speed without fear:
+
+- **Prove it mechanically.** Target `quest.toml` gates for every real risk surface: real Linux `libobs` + Qt dock linking, TSan and ASan/UBSan on C++/FFI, formal state-machine proofs (`klaw` in Rust, BFS reducers in TS) and deterministic failover simulations, property/fuzz tests on untrusted parsers (URLs, E-RTMP, GoLiveAPI, webhooks, TOML), cross-language security differential vectors, CloudFormation/Docker linters, and real OBS 33 verification. Turn recurring prose rules into gate checks or delete them.
+- **Keep mistakes cheap and reversible.** Fail closed before mutating live state, isolate target queues and failure domains, preserve zero-disconnect break-glass cutover and single-step rollback at every migration stage, and isolate release/signing credentials behind protected tags and smoke checks.
+- **Prune and rewrite relentlessly.** Prefer deleting dead layers and bold rewrites over bolting onto weak foundations. Every local workaround (`moq-url.h` parsing, `moq-source.cpp` ranking/trimming, local E-RTMP framing) must track its upstream deletion trigger and get ripped out the moment upstream ships.
 
 ## Anti-Goals
 
 - **No OBS forks.** `MoQBS` proved the point; stock OBS compatibility is the rule.
-- **No rebuilding OBS or fighting its encoders.** OBS owns composition, profiles, and Start Streaming—no parallel engines, QUIC-knob dialogs, vendor-encoder flag parsers, or rate-control rewriting. Keep only minimal low-latency defaults for Simple mode; put MoQ-tuned codecs in `kodecs`.
+- **No rebuilding OBS or fighting its encoders.** OBS owns composition, profiles, hardware encoders, and Start Streaming—no parallel engines, QUIC-knob dialogs, `x264opts` parsers, rate-control rewriting, or custom CPU-copied `moq_h264`/`moq_hevc` OBS video encoders.
 - **No scene importer.** Never parse OBS scenes, filters, or plugins for `moq-studio`.
-- **No Swiss-army ingest or pre-1.0 ops bloat.** `moq-ingest` does RTMP(S) → MoQ + failover (SRT/WHIP live in `moq-dev/moq`). Skip speculative Day-2 hardening and IaC polish until deployments need it.
-- **No legacy OBS or dead-weight codecs.** Track OBS 33+ and H.264/HEVC/AV1 + AAC/Opus; no old-ABI shims or static `libvpx`.
-- **No pitching `@moq/obs` as default casual onboarding.** WebSocket passwords, loopback prompts, and Safari blocks make it harder than a stream key—treat it as a **live production controller and optional dashboard setup** (guests, stats, simulcast), not the default onboarding path.
+- **No Swiss-army ingest or speculative multi-cloud IaC.** `moq-ingest` owns RTMP(S) → MoQ, Enhanced Broadcasting config, and failover (SRT/WHIP media gateways live in `moq-dev/moq`). Keep fail-closed security and zero-downtime Docker/AWS stacks sharp, but skip speculative multi-cloud/enterprise ops sprawl (Terraform, Helm, multi-region) until real deployments demand it.
+- **No legacy OBS or dead-weight codecs.** Track OBS 33+ and H.264/HEVC/AV1 + AAC/Opus only; delete old-ABI shims, legacy settings keys, and static `libvpx`.
