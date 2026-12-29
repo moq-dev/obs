@@ -1,4 +1,5 @@
 [repo]
+decisions = "orchestrator"
 cache = [
     "devShells.default",
     "devShells.lint",
