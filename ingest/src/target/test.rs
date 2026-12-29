@@ -102,3 +102,43 @@ fn redacts_embedded_key_even_with_explicit_stream_key() {
 			.is_err()
 	);
 }
+
+#[test]
+fn omitted_group_uses_kind_but_default_is_literal() {
+	let decode = |json: &str| serde_json::from_str::<TargetSpec>(json).unwrap();
+	let omitted = decode(r#"{"id":"moq","kind":"moq","url":"https://relay.example","broadcast":"live"}"#);
+	assert_eq!(omitted.group, None);
+	assert_eq!(omitted.effective_group(), "moq");
+	let literal =
+		decode(r#"{"id":"moq","group":"default","kind":"moq","url":"https://relay.example","broadcast":"live"}"#);
+	assert_eq!(literal.effective_group(), "default");
+}
+
+#[test]
+fn target_json_rejects_unknown_and_cross_protocol_fields_without_url_values() {
+	let unknown =
+		serde_json::from_str::<TargetSpec>(r#"{"id":"x","kind":"moq","url":"https://relay.example","extra":true}"#)
+			.unwrap_err()
+			.to_string();
+	assert!(unknown.contains("unknown field"));
+	assert!(!unknown.contains("relay.example"));
+
+	let cross_protocol = serde_json::from_str::<TargetSpec>(
+		r#"{"id":"x","kind":"moq","url":"https://relay.example?jwt=SECRET_TOKEN","stream_key":"secret"}"#,
+	)
+	.unwrap_err()
+	.to_string();
+	assert!(cross_protocol.contains("stream_key"));
+	assert!(!cross_protocol.contains("SECRET_TOKEN"));
+}
+
+#[test]
+fn target_structure_and_destinations_are_validated() {
+	let target = serde_json::from_str::<TargetSpec>(
+		r#"{"id":"x","kind":"moq","url":"https://relay.example","broadcast":"live"}"#,
+	)
+	.unwrap();
+	assert!(validate_target_structure(&[]).is_err());
+	assert!(validate_targets_strict(&[target.clone(), target.clone()]).is_err());
+	assert!(validate_targets_strict(&[target]).is_ok());
+}

@@ -214,7 +214,7 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 		targets: vec![
 			StaticTarget {
 				id: "moq-primary".into(),
-				group: "moq".into(),
+				group: Some("moq".into()),
 				role: TargetRole::Active,
 				kind: "moq".into(),
 				url: moq_url.to_string(),
@@ -223,7 +223,7 @@ async fn active_active_splits_rtmp_to_moq_and_rtmp_with_failure_isolation() {
 			},
 			StaticTarget {
 				id: "rtmp-backup".into(),
-				group: "rtmp".into(),
+				group: Some("rtmp".into()),
 				role: TargetRole::Active,
 				kind: "rtmp".into(),
 				url: format!("rtmp://{rtmp_dst_addr}/app/{{stream_key}}?priority=1"),
@@ -306,7 +306,7 @@ async fn first_keyframe_at_timestamp_zero_reaches_moq() {
 		stream_key: "zero".into(),
 		targets: vec![StaticTarget {
 			id: "moq".into(),
-			group: "moq".into(),
+			group: Some("moq".into()),
 			role: TargetRole::Active,
 			kind: "moq".into(),
 			url: url.to_string(),
@@ -360,7 +360,7 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 		targets: vec![
 			StaticTarget {
 				id: "moq-primary".into(),
-				group: "moq".into(),
+				group: Some("moq".into()),
 				role: TargetRole::Active,
 				kind: "moq".into(),
 				url: format!("https://127.0.0.1:{dead_port}"),
@@ -369,7 +369,7 @@ async fn active_standby_auto_failover_hot_attaches_mid_stream() {
 			},
 			StaticTarget {
 				id: "rtmp-standby".into(),
-				group: "rtmp".into(),
+				group: Some("rtmp".into()),
 				role: TargetRole::Standby,
 				kind: "rtmp".into(),
 				url: format!("rtmp://{rtmp_dst_addr}/app/{{stream_key}}"),
@@ -452,7 +452,7 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 					targets: vec![
 						TargetSpec {
 							id: "moq".into(),
-							group: "moq".into(),
+							group: Some("moq".into()),
 							role: TargetRole::Active,
 							destination: Destination::Moq {
 								url: moq_url,
@@ -461,7 +461,7 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 						},
 						TargetSpec {
 							id: "rtmp".into(),
-							group: "rtmp".into(),
+							group: Some("rtmp".into()),
 							role: TargetRole::Standby,
 							destination: Destination::Rtmp {
 								url: Url::parse(&format!("rtmp://{rtmp_dst_addr}/app/secret_backup_key")).unwrap(),
@@ -606,6 +606,136 @@ async fn webhook_routing_and_admin_break_glass_hot_switch() {
 	ingest.shutdown().await;
 }
 
+#[tokio::test]
+async fn admin_payload_validation_does_not_mutate_break_glass_or_streams() {
+	let mut config = Config::default();
+	config.rtmp.bind = "127.0.0.1:0".parse().unwrap();
+	config.admin.bind = "127.0.0.1:0".parse().unwrap();
+	let ingest = moq_ingest::start(config).await.unwrap();
+	let http = reqwest::Client::new();
+	let base = format!("http://{}", ingest.admin_addr);
+
+	let response = http
+		.post(format!("{base}/v1/break-glass"))
+		.json(&serde_json::json!({"disabled_groups": ["moq"]}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::OK);
+
+	for body in [
+		serde_json::json!({}),
+		serde_json::json!({"disabled_groups": [" "]}),
+		serde_json::json!({"disabled_groups": ["moq"], "promoted_groups": ["moq"]}),
+	] {
+		let response = http
+			.post(format!("{base}/v1/break-glass"))
+			.json(&body)
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+	}
+	let response = http
+		.post(format!("{base}/v1/break-glass"))
+		.json(&serde_json::json!({"disabled_groups": ["rtmp"], "updated_at": 1}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+	let state: serde_json::Value = http
+		.get(format!("{base}/v1/break-glass"))
+		.send()
+		.await
+		.unwrap()
+		.json()
+		.await
+		.unwrap();
+	assert_eq!(state["disabled_groups"], serde_json::json!(["moq"]));
+
+	for (body, expected) in [
+		(serde_json::json!({"targets": []}), StatusCode::BAD_REQUEST),
+		(
+			serde_json::json!({"targets": [{"id": "x", "kind": "moq", "url": "https://relay", "stream_key": ""}]}),
+			StatusCode::UNPROCESSABLE_ENTITY,
+		),
+		(
+			serde_json::json!({"targets": [{"id": "x", "kind": "rtmp", "url": "rtmp://host/app/key", "broadcast": ""}]}),
+			StatusCode::UNPROCESSABLE_ENTITY,
+		),
+		(
+			serde_json::json!({"targets": [{"id": "x", "kind": "rtmp", "url": "not a url"}]}),
+			StatusCode::BAD_REQUEST,
+		),
+	] {
+		let response = http
+			.put(format!("{base}/v1/streams/missing/targets"))
+			.json(&body)
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status(), expected);
+	}
+	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn routing_webhook_validation_is_strict_and_isolates_bad_backups() {
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let app = AxumRouter::new().route(
+		"/",
+		post(|Json(request): Json<RouteRequest>| async move {
+			let target = serde_json::json!({
+				"id": "primary",
+				"kind": "rtmp",
+				"url": "rtmp://127.0.0.1:1/app/key"
+			});
+			let response = match request.stream_key.as_str() {
+				"healthy" => serde_json::json!({
+					"allow": true,
+					"stream_id": "camera-1",
+					"targets": [target, {"id": "backup", "role": "standby", "kind": "rtmp", "url": "rtmp://host/app"}]
+				}),
+				"metadata" => serde_json::json!({"allow": true, "request_id": "opaque", "targets": [target]}),
+				"deny" => serde_json::json!({
+					"allow": false,
+					"reason": "denied",
+					"targets": [{"id": "bad", "kind": "rtmp", "url": "not a url?jwt=SECRET_TOKEN"}]
+				}),
+				_ => serde_json::json!({
+					"allow": true,
+					"targets": [{"id": "bad", "kind": "rtmp", "url": "not a URL?jwt=SECRET_TOKEN"}]
+				}),
+			};
+			Json(response)
+		}),
+	);
+	let webhook = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	let mut config = Config::default();
+	config.rtmp.bind = "127.0.0.1:0".parse().unwrap();
+	config.admin.bind = config.rtmp.bind;
+	config.webhook.route_url = Some(format!("http://{addr}/").parse().unwrap());
+	let ingest = moq_ingest::start(config).await.unwrap();
+
+	let decision = ingest.router.resolve("live", "healthy", None, addr).await.unwrap();
+	assert!(decision.allow);
+	assert_eq!(decision.stream_id.as_deref(), Some("camera-1"));
+	assert_eq!(decision.targets.len(), 2);
+	let decision = ingest.router.resolve("live", "metadata", None, addr).await.unwrap();
+	assert!(decision.allow);
+	let decision = ingest.router.resolve("live", "deny", None, addr).await.unwrap();
+	assert!(!decision.allow);
+	assert_eq!(decision.reason.as_deref(), Some("denied"));
+	assert!(decision.targets.is_empty());
+	let decision = ingest.router.resolve("live", "secret", None, addr).await.unwrap();
+	assert!(!decision.allow);
+	assert!(!decision.reason.unwrap_or_default().contains("SECRET_TOKEN"));
+
+	ingest.shutdown().await;
+	webhook.abort();
+}
+
 async fn rtmp_stream(addr: SocketAddr, failover: FailoverConfig) -> (moq_ingest::RunningServer, Forward, String) {
 	let mut cfg = Config {
 		failover,
@@ -618,7 +748,7 @@ async fn rtmp_stream(addr: SocketAddr, failover: FailoverConfig) -> (moq_ingest:
 		stream_key: "*".into(),
 		targets: vec![StaticTarget {
 			id: "old".into(),
-			group: "rtmp".into(),
+			group: Some("rtmp".into()),
 			role: TargetRole::Active,
 			kind: "rtmp".into(),
 			url: format!("rtmp://{addr}/app/live?token=old"),
@@ -635,7 +765,7 @@ async fn rtmp_stream(addr: SocketAddr, failover: FailoverConfig) -> (moq_ingest:
 fn replacement(addr: SocketAddr, key: &str) -> TargetSpec {
 	TargetSpec {
 		id: "new".into(),
-		group: "rtmp".into(),
+		group: Some("rtmp".into()),
 		role: TargetRole::Active,
 		destination: Destination::Rtmp {
 			url: Url::parse(&format!("rtmp://{addr}/app")).unwrap(),
@@ -802,7 +932,7 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 		targets: vec![
 			StaticTarget {
 				id: "moq".into(),
-				group: "moq".into(),
+				group: Some("moq".into()),
 				role: TargetRole::Active,
 				kind: "moq".into(),
 				url: moq_url.to_string(),
@@ -811,7 +941,7 @@ async fn unpublish_with_moq_subscribers_frees_the_slot_promptly() {
 			},
 			StaticTarget {
 				id: "rtmp".into(),
-				group: "rtmp".into(),
+				group: Some("rtmp".into()),
 				role: TargetRole::Active,
 				kind: "rtmp".into(),
 				url: format!("rtmp://{rtmp_addr}/app/{{stream_key}}"),
@@ -1103,7 +1233,7 @@ fn with_standby(primary: SocketAddr, backup: SocketAddr) -> Vec<TargetSpec> {
 	};
 	let mut standby = replacement(backup, "backup");
 	standby.role = TargetRole::Standby;
-	standby.group = "backup".into();
+	standby.group = Some("backup".into());
 	vec![old, standby]
 }
 
@@ -1334,7 +1464,15 @@ async fn shutdown_flushes_concurrent_stream_ends_and_counts_delivery_errors() {
 					allow: true,
 					stream_id: Some(req.app),
 					reason: None,
-					targets: vec![],
+					targets: vec![TargetSpec {
+						id: "auth-only".into(),
+						group: None,
+						role: TargetRole::Standby,
+						destination: Destination::Rtmp {
+							url: "rtmp://127.0.0.1:1/app/key".parse().unwrap(),
+							stream_key: None,
+						},
+					}],
 				})
 			}),
 		)

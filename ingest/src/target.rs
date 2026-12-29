@@ -3,6 +3,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -177,12 +179,13 @@ impl Destination {
 
 /// Complete specification of one output leg for a broadcast.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawTargetSpec")]
 pub struct TargetSpec {
 	/// Unique identifier within the stream (e.g. `"moq-primary"`, `"rtmp-backup"`).
 	pub id: String,
 	/// Logical provider/group tag used by global break-glass (e.g. `"moq"`, `"rtmp"`).
-	#[serde(default = "default_group")]
-	pub group: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub group: Option<String>,
 	/// Active immediately or standby until failover / break-glass.
 	#[serde(default)]
 	pub role: TargetRole,
@@ -191,19 +194,89 @@ pub struct TargetSpec {
 	pub destination: Destination,
 }
 
-pub(crate) fn default_group() -> String {
-	"default".to_string()
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTargetSpec {
+	id: String,
+	#[serde(default)]
+	group: Option<String>,
+	#[serde(default)]
+	role: TargetRole,
+	kind: String,
+	url: String,
+	#[serde(default)]
+	broadcast: Option<String>,
+	#[serde(default)]
+	stream_key: Option<String>,
+}
+
+impl TryFrom<RawTargetSpec> for TargetSpec {
+	type Error = String;
+
+	fn try_from(raw: RawTargetSpec) -> Result<Self, Self::Error> {
+		let url = Url::parse(&raw.url).map_err(|err| format!("invalid target url: {err}"))?;
+		let destination = match raw.kind.as_str() {
+			"moq" => {
+				if raw.stream_key.is_some() {
+					return Err("stream_key is only valid for kind = \"rtmp\"".into());
+				}
+				Destination::Moq {
+					url,
+					broadcast: raw.broadcast.unwrap_or_default(),
+				}
+			}
+			"rtmp" => {
+				if raw.broadcast.is_some() {
+					return Err("broadcast is only valid for kind = \"moq\"".into());
+				}
+				Destination::Rtmp {
+					url,
+					stream_key: raw.stream_key,
+				}
+			}
+			_ => return Err("unsupported target kind (expected \"moq\" or \"rtmp\")".into()),
+		};
+		Ok(Self {
+			id: raw.id,
+			group: raw.group,
+			role: raw.role,
+			destination,
+		})
+	}
 }
 
 impl TargetSpec {
-	/// Normalize default group to destination kind when omitted.
+	/// Return the configured group, or the destination kind when omitted.
 	pub fn effective_group(&self) -> &str {
-		if self.group == "default" {
-			self.destination.kind_name()
-		} else {
-			&self.group
+		self.group.as_deref().unwrap_or_else(|| self.destination.kind_name())
+	}
+}
+
+/// Validate target identities and group names without resolving network destinations.
+pub fn validate_target_structure(targets: &[TargetSpec]) -> anyhow::Result<()> {
+	anyhow::ensure!(!targets.is_empty(), "targets must not be empty");
+	let mut ids = HashSet::with_capacity(targets.len());
+	for (index, target) in targets.iter().enumerate() {
+		anyhow::ensure!(!target.id.trim().is_empty(), "target {index} id must not be blank");
+		anyhow::ensure!(ids.insert(&target.id), "target {index} id must be unique");
+		if let Some(group) = &target.group {
+			anyhow::ensure!(!group.trim().is_empty(), "target {index} group must not be blank");
 		}
 	}
+	Ok(())
+}
+
+/// Validate target identities and destination-specific protocol settings.
+pub fn validate_targets_strict(targets: &[TargetSpec]) -> anyhow::Result<()> {
+	validate_target_structure(targets)?;
+	for (index, target) in targets.iter().enumerate() {
+		let result = match &target.destination {
+			Destination::Moq { .. } => target.destination.resolve_moq().map(|_| ()),
+			Destination::Rtmp { .. } => target.destination.resolve_rtmp().map(|_| ()),
+		};
+		result.map_err(|err| anyhow::anyhow!("target {index} destination is invalid: {err}"))?;
+	}
+	Ok(())
 }
 
 /// Runtime lifecycle state of an individual target leg.

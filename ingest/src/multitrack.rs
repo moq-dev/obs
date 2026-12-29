@@ -243,7 +243,7 @@ impl Service {
 		}
 		let decision = self
 			.router
-			.resolve(&self.config.app, &data.authentication, None, peer)
+			.authorize(&self.config.app, &data.authentication, peer)
 			.await
 			.map_err(|_| "Routing service unavailable.")?;
 		if !decision.allow {

@@ -7,13 +7,14 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::task::JoinSet;
 use url::Url;
 
 use crate::config::{StaticRoute, StaticTarget, WebhookConfig};
 use crate::metrics::Metrics;
-use crate::target::{Destination, TargetRole, TargetSpec};
+use crate::target::{Destination, TargetRole, TargetSpec, validate_target_structure};
 
 /// Payload posted to the customer's routing webhook on incoming RTMP publish.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,6 +220,27 @@ impl Router {
 		tc_url: Option<&str>,
 		peer: SocketAddr,
 	) -> anyhow::Result<RouteDecision> {
+		self.resolve_inner(app, stream_key, tc_url, peer, false).await
+	}
+
+	/// Authorize an Enhanced Broadcasting configuration request without requiring destinations.
+	pub(crate) async fn authorize(
+		&self,
+		app: &str,
+		stream_key: &str,
+		peer: SocketAddr,
+	) -> anyhow::Result<RouteDecision> {
+		self.resolve_inner(app, stream_key, None, peer, true).await
+	}
+
+	async fn resolve_inner(
+		&self,
+		app: &str,
+		stream_key: &str,
+		tc_url: Option<&str>,
+		peer: SocketAddr,
+		allow_empty_targets: bool,
+	) -> anyhow::Result<RouteDecision> {
 		let req = RouteRequest {
 			app: app.to_string(),
 			stream_key: stream_key.to_string(),
@@ -227,7 +249,7 @@ impl Router {
 		};
 
 		if let Some(url) = &self.webhook.route_url {
-			match self.call_route_webhook(url, &req).await {
+			match self.call_route_webhook(url, &req, allow_empty_targets).await {
 				Ok(decision) => return Ok(decision),
 				Err(err) => {
 					tracing::warn!(%err, app = %app, "routing webhook request failed");
@@ -247,12 +269,20 @@ impl Router {
 		self.match_static(app, stream_key)
 	}
 
-	async fn call_route_webhook(&self, url: &Url, req: &RouteRequest) -> anyhow::Result<RouteDecision> {
+	async fn call_route_webhook(
+		&self,
+		url: &Url,
+		req: &RouteRequest,
+		allow_empty_targets: bool,
+	) -> anyhow::Result<RouteDecision> {
 		let mut builder = self.http.post(url.clone()).timeout(self.webhook.timeout()).json(req);
 		if let Some(token) = &self.webhook.bearer_token {
 			builder = builder.bearer_auth(token);
 		}
-		let resp = builder.send().await?;
+		let resp = builder
+			.send()
+			.await
+			.map_err(|err| anyhow::anyhow!(err.without_url().to_string()))?;
 		// A denial is a routing decision. Only webhook failures may fall back to static routes.
 		if resp.status() == reqwest::StatusCode::FORBIDDEN || resp.status() == reqwest::StatusCode::UNAUTHORIZED {
 			return Ok(RouteDecision {
@@ -263,7 +293,112 @@ impl Router {
 			});
 		}
 		anyhow::ensure!(resp.status().is_success(), "routing webhook returned {}", resp.status());
-		Ok(resp.json().await?)
+		let body = resp
+			.bytes()
+			.await
+			.map_err(|err| anyhow::anyhow!(err.without_url().to_string()))?;
+		let value: Value =
+			serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("routing webhook returned invalid JSON"))?;
+		let object = value
+			.as_object()
+			.ok_or_else(|| anyhow::anyhow!("routing webhook response must be a JSON object"))?;
+		let allow = object
+			.get("allow")
+			.and_then(Value::as_bool)
+			.ok_or_else(|| anyhow::anyhow!("routing webhook response requires boolean allow"))?;
+		if !allow {
+			if object
+				.get("targets")
+				.is_some_and(|targets| targets.as_array().is_some_and(|items| !items.is_empty()))
+			{
+				tracing::warn!("routing webhook denial included targets; ignoring them");
+			}
+			let reason = object.get("reason").and_then(Value::as_str).map(ToOwned::to_owned);
+			return Ok(RouteDecision {
+				allow: false,
+				stream_id: None,
+				reason,
+				targets: Vec::new(),
+			});
+		}
+
+		let known = ["allow", "stream_id", "reason", "targets"];
+		let unknown = object
+			.keys()
+			.filter(|key| !known.contains(&key.as_str()))
+			.cloned()
+			.collect::<Vec<_>>();
+		if !unknown.is_empty() {
+			tracing::warn!(keys = ?unknown, "routing webhook response contains unknown fields");
+		}
+		let stream_id = match object.get("stream_id") {
+			None | Some(Value::Null) => None,
+			Some(Value::String(id)) => {
+				anyhow::ensure!(
+					!id.trim().is_empty()
+						&& id != "." && id != ".."
+						&& !id.contains('/')
+						&& !id.chars().any(|ch| ch.is_whitespace() || ch.is_control()),
+					"routing webhook returned an unaddressable stream_id"
+				);
+				Some(id.clone())
+			}
+			Some(_) => anyhow::bail!("routing webhook stream_id must be a string"),
+		};
+		let reason = match object.get("reason") {
+			None | Some(Value::Null) => None,
+			Some(Value::String(reason)) => Some(reason.clone()),
+			Some(_) => anyhow::bail!("routing webhook reason must be a string"),
+		};
+		let target_values = match object.get("targets") {
+			None => Vec::new(),
+			Some(Value::Array(targets)) => targets.clone(),
+			Some(_) => anyhow::bail!("routing webhook targets must be an array"),
+		};
+		let mut targets = Vec::with_capacity(target_values.len());
+		for (index, value) in target_values.into_iter().enumerate() {
+			let target = serde_json::from_value::<TargetSpec>(value).map_err(|error| {
+				let message = error.to_string();
+				let reason = if message.contains("unknown field") {
+					"unknown field"
+				} else if message.contains("only valid for kind") {
+					"cross-protocol field"
+				} else if message.contains("invalid target url") {
+					"invalid target URL"
+				} else {
+					"invalid target schema"
+				};
+				anyhow::anyhow!("routing webhook target {index} is invalid: {reason}")
+			})?;
+			targets.push(target);
+		}
+		if targets.is_empty() && allow_empty_targets {
+			return Ok(RouteDecision {
+				allow: true,
+				stream_id,
+				reason,
+				targets,
+			});
+		}
+		validate_target_structure(&targets)?;
+		let mut usable = 0;
+		for target in &targets {
+			let result = match &target.destination {
+				Destination::Moq { .. } => target.destination.resolve_moq().map(|_| ()),
+				Destination::Rtmp { .. } => target.destination.resolve_rtmp().map(|_| ()),
+			};
+			match result {
+				Ok(()) => usable += 1,
+				Err(err) => tracing::warn!(target_id = %target.id, reason = %err, "routing webhook target is unusable"),
+			}
+		}
+		anyhow::ensure!(usable > 0, "routing webhook returned no usable targets");
+		Ok(RouteDecision {
+			allow: true,
+			stream_id,
+			reason,
+			targets,
+		})
 	}
 
 	fn match_static(&self, app: &str, stream_key: &str) -> anyhow::Result<RouteDecision> {
@@ -366,7 +501,7 @@ mod tests {
 	fn break_glass_disables_and_promotes_groups() {
 		let moq = TargetSpec {
 			id: "moq-1".into(),
-			group: "moq".into(),
+			group: Some("moq".into()),
 			role: TargetRole::Active,
 			destination: Destination::Moq {
 				url: Url::parse("https://relay.example.com/live").unwrap(),
@@ -375,7 +510,7 @@ mod tests {
 		};
 		let rtmp = TargetSpec {
 			id: "rtmp-backup".into(),
-			group: "rtmp".into(),
+			group: Some("rtmp".into()),
 			role: TargetRole::Standby,
 			destination: Destination::Rtmp {
 				url: Url::parse("rtmps://backup.example.com/app/key").unwrap(),

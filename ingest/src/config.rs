@@ -9,7 +9,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::target::{Destination, TargetRole, default_group};
+use crate::target::{Destination, TargetRole};
 
 /// Root configuration loaded from TOML (with CLI/env overrides).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -76,6 +76,12 @@ impl Config {
 					target_ids.insert(&target.id),
 					"routes[{index}].targets[{target_index}].id must be unique within its route"
 				);
+				if let Some(group) = &target.group {
+					anyhow::ensure!(
+						!group.trim().is_empty(),
+						"routes[{index}].targets[{target_index}].group must not be blank"
+					);
+				}
 				target
 					.validate()
 					.with_context(|| format!("invalid routes[{index}].targets[{target_index}]"))?;
@@ -385,8 +391,8 @@ pub struct StaticRoute {
 #[serde(deny_unknown_fields)]
 pub struct StaticTarget {
 	pub id: String,
-	#[serde(default = "default_group")]
-	pub group: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub group: Option<String>,
 	#[serde(default)]
 	pub role: TargetRole,
 	/// `"moq"` or `"rtmp"`.

@@ -174,6 +174,8 @@ moq-ingest --config config.toml --check-config
 
 Each static route needs a nonblank `stream_key`, at least one target, and nonblank, unique target IDs. When `admin.token` is set, it must not be blank. Use a positive `target_queue_capacity`, positive dial, write, cutover, and webhook timeouts, and `0 < reconnect_min_ms <= reconnect_max_ms`. Zero is valid for `failover_after_ms` to request immediate promotion.
 
+Admin target updates validate the complete replacement before changing a live stream. `400` means an empty, duplicate, blank, or unusable target set. `422` means an unknown or cross-protocol request field. Break-glass `POST` requires at least one nonblank group and rejects `updated_at` or a group listed as both disabled and promoted. Use `DELETE /v1/break-glass` to clear the override.
+
 ### The configuration is rejected
 
 Use the zero-based indices in `invalid routes[i].targets[j]` to find the affected `[[routes.targets]]` entry. Remove the misplaced field even if its value is empty.
@@ -203,9 +205,9 @@ The reason goes to the encoder and to the `moq-ingest` log:
 | `no matching route` | No `[[routes]]` entry matches the app and stream key. For `rtmp://host/live`, the app is `live`. |
 | `unauthorized` | The routing webhook answered 401 or 403. Check `[webhook].bearer_token` and the stream key. Static fallback never overrides a denial. |
 | `publish denied`, or your own text | The routing webhook answered `"allow": false`. |
-| `routing service unavailable` | The routing webhook failed, timed out (`timeout_ms`, 3 s by default), or returned a non-2xx status other than 401 or 403. Use the final URL because redirects are never followed. Set `fallback_to_static = true` to use `[[routes]]` on these failures. |
+| `routing service unavailable` | The routing webhook failed, timed out (`timeout_ms`, 3 s by default), returned a non-2xx status other than 401 or 403, or returned an invalid `allow: true` payload. Use the final URL because redirects are never followed. Set `fallback_to_static = true` to use `[[routes]]` on these failures. |
 | `server at capacity` | `max_streams` was reached. Raise it or add another server. |
-| `routing error` | The routing result was unusable. The log has the cause. |
+| `routing error` | The routing result was unusable. For webhooks, `allow: true` must contain nonempty, unique targets with strict protocol fields, an addressable `stream_id` when present, and at least one usable destination. A bad backup leg is isolated when another target is usable. |
 | `moq-ingest accepts publishes only` | A player connected. Watch from the MoQ relay instead. |
 
 ### A target does not receive media

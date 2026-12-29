@@ -66,7 +66,3 @@ Steps:
    - Validate with `just ci` (`rust-clippy`, `rust-test`, `rust-lint`, `format`).
 
 Public API: breaking (stricter `Config::validate()`, `Destination::resolve_moq()`, `Destination::resolve_rtmp()`, and CLI flag mutual exclusion: `{stream_key}` in MoQ static targets, unknown `{...}` placeholders, cleartext MoQ credentials, RTMP URL query/fragment with explicit `stream_key` or blank `stream_key`, `max_streams = 0`, misconfigured `[webhook]`, duplicate/shadowed static routes, and `--healthcheck --check-config` now fail loudly). Wire: none.
-
-## Related
-
-- [Make moq-ingest admin API and routing webhook fail closed on invalid payloads](/quest/m0/anti-misuse/ingest-admin-and-webhook-validation.md) - parallel `ingest/` quest covering HTTP admin and webhook JSON validation

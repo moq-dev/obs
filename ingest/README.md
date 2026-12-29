@@ -141,7 +141,7 @@ max_aggregate_bitrate_kbps = 12000
 
 **Terminate HTTPS before this listener.** Bind to loopback or a private interface behind the proxy. Expose only this listener's `POST /v1/multitrack-config` and `GET /healthz`. Keep the admin API private and disable request and response body logging. Both the configuration POST and the subsequent RTMP publish carry a stream key. Use RTMPS for the media connection over the internet.
 
-The endpoint accepts up to 64 KiB of [GoLiveAPI](https://github.com/obsproject/obs-studio/blob/33.0.3/frontend/utility/models/multitrack-video.hpp) JSON. It resolves `authentication` against the configured `app` (default `live`) using the normal routes or routing webhook. Expect two authorizations per stream. The configuration request has `tc_url: null` and the HTTP peer address, often the reverse proxy. A denial returns HTTP 200 with `status.result = "error"` so OBS can display the message.
+The endpoint accepts up to 64 KiB of [GoLiveAPI](https://github.com/obsproject/obs-studio/blob/33.0.3/frontend/utility/models/multitrack-video.hpp) JSON. It resolves `authentication` against the configured `app` (default `live`) using the normal routes or routing webhook. Expect two authorizations per stream. The configuration request has `tc_url: null` and the HTTP peer address, often the reverse proxy. A routing webhook may answer this authorization-only request with `{"allow": true}` and no targets because the later RTMP publish supplies the destinations. The RTMP publish still requires the full strict `allow: true` response with at least one usable target. A denial returns HTTP 200 with `status.result = "error"` so OBS can display the message.
 
 - Set `ingest_urls` to one public base URL per supported scheme, each ending in exactly `/<app>`. OBS supplies the key for `/{stream_key}`. Advertise both `rtmps://` and `rtmp://` only if both are available.
 - The built-in generator picks an H.264 encoder from the reported OS and GPU, falling back to x264 for unknown hardware. It uses CBR, a two-second GOP and no B-frames. It scales down from the first output canvas (default 1920×1080 at 30 fps). The limits above are the defaults. OBS can request fewer video tracks (server range 1–10) or a lower total bitrate in Kbps. Each live or requested VOD AAC track reserves 128 Kbps before video allocation.
@@ -248,10 +248,12 @@ Each target takes these fields, here and in `PUT /v1/streams/{id}/targets`:
 | `id` | yes | Name of this target, unique within the stream |
 | `kind` | yes | `moq` or `rtmp` |
 | `url` | yes | Destination URL |
-| `group` | no | Name that break-glass disables or promotes (default: the `kind`) |
+| `group` | no | Name that break-glass disables or promotes. Omitted groups use the target `kind`; a literal `"default"` is a normal group name |
 | `role` | no | `active` (default) or `standby` |
 | `broadcast` | no | MoQ only: broadcast name under `url` |
 | `stream_key` | no | RTMP only: key to publish with. `url` must then end at the app |
+
+Webhook and admin target payloads reject unknown fields, blank IDs or groups, duplicate IDs, empty target lists, and fields belonging to the other protocol. A routing webhook `allow: true` response must include at least one usable destination, and every target must have a parseable URL. Invalid backup legs that pass the strict schema are isolated when another destination is usable. The optional `stream_id` must be a nonblank single path segment without whitespace or control characters.
 
 ## Provider RTMP(S) Tee Examples
 
@@ -278,11 +280,11 @@ On the admin listener, all `/v1/*` and `/metrics` endpoints require `Authorizati
 | `GET /healthz` | Health check (`status`, `active_streams`, `break_glass_active`) |
 | `GET /metrics` | Prometheus metrics ([every metric](#metrics)) |
 | `GET /v1/streams` | List active streams and per-target health/counters |
-| `PUT /v1/streams/{id}/targets` | Hot-replace targets on one live stream without disconnecting the encoder |
+| `PUT /v1/streams/{id}/targets` | Validate and hot-replace targets on one live stream without disconnecting the encoder |
 | `DELETE /v1/streams/{id}` | Disconnect one live stream |
 | `GET /v1/break-glass` | Inspect active global break-glass override |
-| `POST /v1/break-glass` | Disable/promote target groups across all live and new streams immediately |
-| `DELETE /v1/break-glass` | Clear global break-glass override |
+| `POST /v1/break-glass` | Validate and disable/promote target groups across all live and new streams immediately |
+| `DELETE /v1/break-glass` | Clear global break-glass override. An empty `POST` is rejected |
 
 For live break-glass and target updates, outgoing destinations keep receiving media until all new publishers send their cached headers and first keyframe (first audio frame for audio-only streams). The overlap ends after `[failover].cutover_timeout_ms` (default 10,000 ms) even if a replacement is unreachable. Rotating credentials for the same destination stops the old publisher first. During overlap, `GET /v1/streams` can show both generations of a target ID.
 
@@ -370,7 +372,7 @@ curl -X DELETE http://127.0.0.1:8080/v1/break-glass \
 }
 ```
 
-It answers `202` with an empty body, and so does `DELETE /v1/streams/{id}`.
+It answers `202` with an empty body after synchronous validation. Invalid JSON shapes are `422`; invalid target sets or destinations are `400`, and the live stream is left unchanged. `DELETE /v1/streams/{id}` also answers `202` with an empty body.
 
 `POST` and `DELETE /v1/break-glass` return the new state and how many streams it reached. `GET` returns only the inner `state` object:
 
@@ -390,7 +392,8 @@ It answers `202` with an empty body, and so does `DELETE /v1/streams/{id}`.
 | --- | --- |
 | `401` `{"error": "missing or invalid bearer token"}` | A missing or wrong admin token |
 | `404` ``{"error": "stream `x` not found"}`` | No live stream has that ID |
-| `422`, plain text naming the field | The JSON body does not match the format |
+| `400` `{"error": "..."}` | A target set or break-glass group set is empty, blank, duplicated, has an invalid destination URL, or is otherwise invalid |
+| `422` | The JSON body has unknown fields, cross-protocol target fields, or another schema error |
 
 ### Metrics
 
