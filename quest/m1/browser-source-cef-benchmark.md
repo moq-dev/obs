@@ -11,6 +11,9 @@ Non-goals: hosting or shipping a production Browser Source web app inside `moq-d
 Decided 2026-12-27 (`quest-plan/first-principles-roadmap`):
 - ✅ Capture the Windows OBS CEF benchmark measurements first, then retire the `browser-source/` spike—either graduating it to a hosted watch URL via a follow-up issue or archiving the negative findings and committing to native `MoQ Source` (rejected: deleting `browser-source/` unmeasured; keeping the unmeasured spike wired into CI and Dependabot indefinitely).
 
+Decided 2026-12-28 (maintainer, `/quest-run`):
+- ✅ Run the Windows OBS Studio CEF vs. native benchmark autonomously on the `windows` worker host and retire `browser-source/` afterward (rejected: waiting for manual maintainer PC run; dropping unmeasured).
+
 Steps:
 
 1. **Record benchmark results and recommendation (`docs/browser-source-cef-benchmark.md`).**
@@ -25,10 +28,6 @@ Steps:
    - Run `just ci` and verify no dangling references to `browser-source/` remain in active configs or docs.
 
 Public API: none (`browser-source/` is private and unpublished). Wire: none.
-
-## Waiting
-
-- Maintainer (PC): run the Windows OBS Studio CEF vs. native benchmark in `docs/browser-source-cef-benchmark.md` (1080p30 and 1080p60) and provide the raw overlay, `usage.ps1`, latency, and A/V sync outputs (verify: `docs/browser-source-cef-benchmark.md` `Results` and `Raw results` are ready to populate).
 
 ## Related
 
