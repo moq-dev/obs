@@ -33,6 +33,7 @@
 
 #include "moq-output.h"
 #include "obs-stub.h"
+#include "moq-test-group.h"
 #include "moq-test-relay.h"
 #include "moq-url.h"
 
@@ -580,13 +581,9 @@ std::vector<Update> updates()
 	return g_updates;
 }
 
-int main()
+namespace {
+void TestPackets()
 {
-	// Before any thread starts: the key log test needs the variable missing.
-	unsetenv("SSLKEYLOGFILE");
-	register_moq_output();
-	CHECK(g_info.get_congestion && g_info.get_dropped_frames);
-	CHECK(g_info.get_congestion(nullptr) == 0 && g_info.get_dropped_frames(nullptr) == 0);
 	{
 		MoQOutput o(nullptr, OUTPUT);
 		CHECK(MoQOutputStatsTest::Loss(o, 100, 25) == 0.25f);
@@ -787,6 +784,10 @@ int main()
 		o.Stop();
 	}
 	printf("short outage replays cached frames without drops: ok\n");
+}
+
+void TestOutages()
+{
 	// A long outage outgrows the cache. Every primary frame that falls out of it is a
 	// drop, whether the byte cap or the idle expiry evicted its group, and never the
 	// other renditions' frames.
@@ -912,6 +913,10 @@ int main()
 		o.Stop();
 	}
 	printf("long outage counts the frames its cache evicted: ok\n");
+}
+
+void TestSessions()
+{
 	// Read real MoQ groups. Reordered presentation stays in a single GOP,
 	// while a decode rewind inserts a marker group before the next keyframe.
 	for (bool rewind : {false, true}) {
@@ -1028,7 +1033,10 @@ int main()
 		output.Stop();
 	}
 	printf("retired stats never replace the accepted sample: ok\n");
+}
 
+void TestRates()
+{
 	// Read the initial catalog from the relay, before measured rates arrive.
 	// Only CBR (including an unspecified mode) with a positive bitrate reserves
 	// video bandwidth. Following additionally requires live bitrate updates.
@@ -1215,7 +1223,10 @@ int main()
 		CHECK(!applied.empty() && applied.back() == (Update{VIDEO_ENCODER, "bitrate", 8000}));
 	}
 	printf("stop restores the configured bitrate: ok\n");
+}
 
+void TestSimulcast()
+{
 	// Slots are VIDEO, LOW, MID. A configured rate can reverse the size order.
 	// Missing rates use coded area for that rung. Equal rates keep output slot order.
 	struct LadderCase {
@@ -1515,7 +1526,10 @@ int main()
 		}
 	}
 	printf("stop drains the session: ok\n");
+}
 
+void TestConnection()
+{
 	// Settings moq-ffi refuses fail the start before any capture begins.
 	for (bool keylog : {false, true}) {
 		reset(BAD_URL);
@@ -1685,7 +1699,10 @@ int main()
 		CHECK(signalCount() == 1);
 	}
 	printf("a failing first dial fails the start: ok\n");
+}
 
+void TestTeardown()
+{
 	// libobs ignores ordinary stop on an inactive initial dial. Force-stop
 	// invokes the plugin's stop callback with timestamp zero.
 	{
@@ -1977,6 +1994,27 @@ int main()
 		Drain(worker);
 	}
 	printf("worker survives exceptions: ok\n");
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+	// Before any thread starts: the key log test needs the variable missing.
+	unsetenv("SSLKEYLOGFILE");
+	register_moq_output();
+	CHECK(g_info.get_congestion && g_info.get_dropped_frames);
+	CHECK(g_info.get_congestion(nullptr) == 0 && g_info.get_dropped_frames(nullptr) == 0);
+	const int result = RunTestGroups(argc, argv,
+					 {
+						 {"packets", TestPackets},
+						 {"outages", TestOutages},
+						 {"sessions", TestSessions},
+						 {"rates", TestRates},
+						 {"simulcast", TestSimulcast},
+						 {"connection", TestConnection},
+						 {"teardown", TestTeardown},
+					 });
 
 	// Join moq-ffi's runtime threads as obs_module_unload does, or one that exited idle is
 	// still unjoined at exit, which ThreadSanitizer reports as a leak.
@@ -1986,6 +2024,7 @@ int main()
 		fprintf(stderr, "%d failure(s)\n", g_failures);
 		return 1;
 	}
-	printf("all MoQOutput tests passed\n");
-	return 0;
+	if (argc == 1)
+		printf("all MoQOutput tests passed\n");
+	return result;
 }

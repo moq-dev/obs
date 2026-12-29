@@ -37,6 +37,7 @@
 // Include the implementation so catalog-shape tests need no production test hooks.
 #include "../src/moq-source.cpp"
 #include "obs-stub.h"
+#include "moq-test-group.h"
 #include "moq-test-relay.h"
 
 namespace {
@@ -692,16 +693,9 @@ void DeliverCatalog(moq_source *ctx, const moq::Catalog &catalog)
 }
 } // namespace
 
-int main()
+namespace {
+void TestSettings()
 {
-	ObsStub::on_log = recordFailure;
-	ObsStub::on_text = [](const char *name, const char *label, obs_text_type type) {
-		if (strcmp(name, "status") == 0 && type == OBS_TEXT_INFO)
-			g_status = label;
-	};
-	register_moq_source();
-	CHECK(g_registered);
-
 	CHECK(!moq_source_nanoseconds({1, 0}));
 	CHECK(!moq_source_nanoseconds({1, std::nullopt}));
 	CHECK(!moq_source_nanoseconds({UINT64_MAX, 1}));
@@ -893,7 +887,10 @@ int main()
 		destroySource(ctx);
 	}
 	report("destroy while backing off");
+}
 
+void TestPlayback()
+{
 	{
 		TestRelay relay;
 		reset(relay.Url());
@@ -1163,11 +1160,14 @@ int main()
 		destroySource(source);
 	}
 	report("ended replacement leaves playback");
+}
 
+void TestAudio()
+{
+	TestRelay relay;
 	// AAC-LC from an ingest decodes through moq-audio, resampled from 44.1 kHz to the
 	// OBS rate and placed on the mono speaker.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false, false);
 		moq::AudioInit init{};
@@ -1199,7 +1199,6 @@ int main()
 	// speakers, quad upmixed onto the 5.1 surround pair, and nine channels refused
 	// while the current audio keeps playing.
 	for (uint32_t channels : {6u, 4u, 9u}) {
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -1261,7 +1260,6 @@ int main()
 	// already handed OBS, so it resumes where that ended instead of rewinding, whether its live
 	// edge leads the old one's or trails it.
 	for (int64_t lead_us : {20'000, -100'000}) {
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false);
 		void *source = createSource();
@@ -1309,7 +1307,6 @@ int main()
 	// A replacement that decoded only audio the old rendition already output, then failed,
 	// leaves the old one playing.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false);
 		void *source = createSource();
@@ -1385,7 +1382,6 @@ int main()
 	// still subscribed, leaves the old one playing once the old reads on past both playout delays
 	// and the replacement's warmup without it decoding again.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false);
 		void *source = createSource();
@@ -1458,7 +1454,6 @@ int main()
 	// A replacement whose old rendition failed before the replacement decoded still resumes
 	// where the old one's output ended.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false);
 		void *source = createSource();
@@ -1506,7 +1501,6 @@ int main()
 	// while the catalog stays online: OBS cannot see that publisher, so the restarted one's fresh
 	// audio, stamped behind what OBS already holds, is never trimmed as a replay.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false);
 		void *source = createSource();
@@ -1585,10 +1579,13 @@ int main()
 		CHECK(lastAudio().frames == 960);
 	}
 	report("restarted sibling rendition plays its audio whole");
+}
 
+void TestRenditions()
+{
+	TestRelay relay;
 	// A metadata-only snapshot leaves the same rendition and decoder running.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -1616,7 +1613,6 @@ int main()
 
 	// The same track name with a new decoder configuration is a replacement; metadata alone is not.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -1663,7 +1659,6 @@ int main()
 	// preference, coded area, then bitrate; audio by enabled, bitrate, sample rate, then channel
 	// count. An unknown bitrate ranks below a known one, and exact ties keep name order.
 	{
-		TestRelay relay;
 		Publisher publisher(relay, "obs/test");
 		const auto snapshot = CatalogSnapshot(publisher);
 		const auto base_video = snapshot.video.begin()->second;
@@ -1734,7 +1729,6 @@ int main()
 	// moq-audio does not decode, or a channel count OBS has no layout for) falls through to
 	// the next playable one.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -1844,7 +1838,6 @@ int main()
 	// With every rendition disabled, the section is handled like an absent one, even the
 	// rendition the source plays.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -1872,7 +1865,6 @@ int main()
 	// A new rendition that has not delivered a picture cannot stop the old track, a
 	// metadata-only update keeps it waiting, and its first decoded picture takes over.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -1912,7 +1904,6 @@ int main()
 	// A same-publisher rendition can join with media that overlaps the old video by more than
 	// OBS's resync threshold, including after a failed track. Keep the shared publisher clock.
 	for (bool failed : {false, true}) {
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", true, true, 6'000'000);
 		auto *ctx = static_cast<moq_source *>(createSource());
@@ -1955,7 +1946,6 @@ int main()
 	// A keyframe that does not decode is no proof the replacement plays: the old track keeps
 	// playing, and no picture of the replacement's reaches OBS.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -1993,7 +1983,6 @@ int main()
 	// Any setup failure tries the next ranked rendition, not only a decoder's refusal: here
 	// the preferred rendition names a track the publisher never made.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -2027,7 +2016,6 @@ int main()
 	// rendition, as a setup failure does. The failure is delivered while the candidate's read
 	// is idle, since backends differ in which bad streams they refuse.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -2088,7 +2076,6 @@ int main()
 	// Real catalog callbacks during backoff must still apply new tracks and removals.
 	// Keep both failures in the snapshot so a refresh cannot silently retry either.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		auto *ctx = static_cast<moq_source *>(createSource());
@@ -2134,7 +2121,6 @@ int main()
 	// Once a rendition has failed, a metadata-only catalog update keeps the fallback that is
 	// waiting for its first picture instead of starting over at the failed one.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -2176,12 +2162,15 @@ int main()
 		destroySource(source);
 	}
 	report("a metadata-only update keeps the pending fallback");
+}
 
+void TestRecovery()
+{
+	TestRelay relay;
 	// A picture the decoder refuses on the playing track costs only that picture: moq-video
 	// reads on past it, and so does the source. The failure is delivered in place of the read
 	// in flight, since backends differ in which bad streams they refuse.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -2220,7 +2209,6 @@ int main()
 	// error once and then reads as ended, is released, its last picture staying on screen, and
 	// its rendition subscribes afresh, so the fault does not freeze the source.
 	for (bool ends : {false, true}) {
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -2272,7 +2260,6 @@ int main()
 	// A failure lasts only while the catalog lists the rendition unchanged, so the list stays
 	// the catalog's size: one the publisher disables and enables again gets another try.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -2319,7 +2306,6 @@ int main()
 	// A failed audio rendition gets another try once its bitrate changes, which PCM's decoder
 	// checks, and stays skipped while listed unchanged.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -2353,7 +2339,6 @@ int main()
 	// An audio replacement whose packets moq-audio refuses never takes over, and one that
 	// fails is dropped; the current audio keeps playing through both.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -2415,7 +2400,6 @@ int main()
 	// on. A failure of the active track stops only that track; the pending replacement still
 	// takes over without another catalog update.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -2473,7 +2457,6 @@ int main()
 	// A decoded frame that is not whole samples of the track's layout fails the track rather
 	// than reaching OBS.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -2497,7 +2480,6 @@ int main()
 	// The public publishing wrapper cannot author a sibling-reference catalog, so deliver
 	// that snapshot directly; resolution and subscription still cross the real relay.
 	for (bool sibling : {false, true}) {
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
@@ -2555,7 +2537,6 @@ int main()
 
 	// A broadcast with no video rendition plays its audio and blanks the video.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false, true);
 		// Before createSource, since the catalog may blank before it returns.
@@ -2572,7 +2553,6 @@ int main()
 	// A video track no picture of which decodes leaves the video blank, not half installed,
 	// and the audio still plays.
 	{
-		TestRelay relay;
 		reset(relay.Url());
 		Publisher publisher(relay, "obs/test", false, true);
 		auto video = Publisher::VideoTrack(publisher.broadcast, std::nullopt, TestH264Init());
@@ -2587,7 +2567,10 @@ int main()
 		destroySource(source);
 	}
 	report("undecodable rendition");
+}
 
+void TestLifecycle()
+{
 	// Another publisher identity taking over the path while the source plays, as a GOAWAY
 	// drain's replacement session does, plays without a blank. The old identity keeps playing
 	// until the new one delivers, and the new one keeps playing once the old one ends.
@@ -2868,6 +2851,29 @@ int main()
 		destroySource(source);
 	}
 	report("broadcast ends");
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+	ObsStub::on_log = recordFailure;
+	ObsStub::on_text = [](const char *name, const char *label, obs_text_type type) {
+		if (strcmp(name, "status") == 0 && type == OBS_TEXT_INFO)
+			g_status = label;
+	};
+	register_moq_source();
+	CHECK(g_registered);
+
+	const int result = RunTestGroups(argc, argv,
+					 {
+						 {"settings", TestSettings},
+						 {"playback", TestPlayback},
+						 {"audio", TestAudio},
+						 {"renditions", TestRenditions},
+						 {"recovery", TestRecovery},
+						 {"lifecycle", TestLifecycle},
+					 });
 
 	// Join moq-ffi's runtime threads as obs_module_unload does, or one that exited idle is
 	// still unjoined at exit, which ThreadSanitizer reports as a leak.
@@ -2877,6 +2883,7 @@ int main()
 		fprintf(stderr, "%d failure(s)\n", g_failures);
 		return 1;
 	}
-	printf("all moq_source tests passed\n");
-	return 0;
+	if (argc == 1)
+		printf("all moq_source tests passed\n");
+	return result;
 }

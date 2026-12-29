@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Type-check every plugin source and unit test, without linking the plugin or an
-# obs-deps download.
+# Check plugin sources and the tests outside unit.sh's portable plain suite.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -29,7 +28,7 @@ while IFS= read -r flag; do includes+=("$flag"); done <<<"$includes_raw"
 
 qt=$(pkg-config --cflags Qt6Widgets Qt6Gui Qt6Core)
 
-for source in src/*.cpp test/*.cpp; do
+for source in src/*.cpp test/moq-dock-test.cpp test/moq-video-mac-test.cpp; do
     if ((${#running[@]} >= limit)); then wait_job; fi
     # shellcheck disable=SC2086
     start_job "$source" "$cxx" -std=c++17 -fsyntax-only -Werror -Wno-unused-command-line-argument \

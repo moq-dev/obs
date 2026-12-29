@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared by compile.sh and unit.sh. Each worker owns a process group and a log.
 init_jobs() {
-    limit=${!1:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+    limit=${!1:-${QUEST_WORKERS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}}
     if [[ ! "$limit" =~ ^[1-9][0-9]*$ ]]; then
         echo "error: $1 must be a positive integer, not '$limit'" >&2
         exit 2
