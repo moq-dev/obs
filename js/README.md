@@ -77,23 +77,32 @@ deadline, OBS can still connect on its own.
 
 ### Profiles and destinations
 
-`configure` refuses while any OBS output runs, and keeps the user's other profiles as they were.
-New profiles inherit the active profile's video, audio format, and Simple stream encoder. With only one profile,
-OBS reloads it through a temporary profile. A non-empty MoQ broadcast path must have a name
-between each pair of slashes and cannot start or end with a slash.
+`configure` refuses while any OBS output runs, and keeps the user's other profiles as they were. It also
+refuses to change an existing profile with a connected streaming account (`Auth/Type` set). Disconnect
+that account or choose a separate profile. A new `MoQ` profile can still be created while another
+profile has an account. New profiles inherit the active profile's video, audio format, and Simple stream
+encoder. With only one profile, OBS reloads it through a temporary profile. A non-empty MoQ broadcast
+path must have a name between each pair of slashes and cannot start or end with a slash.
 
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
 and `addSource` need the [MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install).
 
 ### Sources
 
+`Source.scene` accepts the `"program"` and `"preview"` targets, or `{ name: string }` for a literal
+scene name. The object form lets a scene literally named `program` or `preview` be addressed and
+rejects blank names. `scene: "preview"` fails unless Studio Mode is on.
+
 `addSource` passes `token` through the source's bearer-token setting, so it stays out of the visible
-source URL. Without a `name` or `broadcast`, the source is named after the relay host alone, never
-its path or query, so pass `name` when several sources share a relay (OBS rejects a duplicate name).
+source URL. Relay URLs must use `http`, `https`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, or `unix`,
+with the required host, port, or path. The SDK rejects `?jwt=` in every URL, even without `token`.
+Pass a non-empty, unpadded `token` separately for authenticated sources, and use a secure relay scheme.
+Broadcast paths and explicit source names must not be blank or contain empty path segments. Without a
+`name` or `broadcast`, the source is named after the relay host alone, never its path or query, so pass
+`name` when several sources share a relay (OBS rejects a duplicate name).
 
 Pass `upsert: true` to replace a same-named MoQ source's settings across all scenes, including any
 scene already live; non-MoQ inputs are left alone and throw an error. A new scene item starts hidden,
-and an existing item keeps its visibility unless you pass `enabled`. `scene: "preview"` fails unless
-Studio Mode is on.
+and an existing item keeps its visibility unless you pass `enabled`.
 
 Whoever holds the obs-websocket password controls that OBS, so keep it only as long as the page needs it.

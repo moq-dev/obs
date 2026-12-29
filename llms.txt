@@ -43,8 +43,8 @@ moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts 
 
 ## Plugin over obs-websocket
 
-- Stream service: `SetStreamServiceSettings` with `streamServiceType: "moq_service"` and `streamServiceSettings` keys `server` (relay URL), `key` (broadcast name), `bearer_token`. Then `StartStream`. Always send all three, with `""` for an empty one: OBS keeps the old value of any key left out, which could send one relay's token to another.
-- Source: `CreateInput` with `inputKind: "moq_source"` and `inputSettings` keys `url`, `broadcast`, `bearer_token` (optional), `quic_keylog`.
+- Stream service: `SetStreamServiceSettings` with `streamServiceType: "moq_service"` and `streamServiceSettings` keys `server` (relay URL), `key` (broadcast name), `bearer_token`, `insecure_tls`, `insecure_tls_origin`, `keylog`, and `protocol_version`. Then `StartStream`. Always send the first three, with `""` for an empty one, and reset the four debug keys to `false`, `""`, `false`, and `""`: OBS keeps omitted values, which could send one relay's token to another or retain hidden development overrides.
+- Source: `CreateInput` with `inputKind: "moq_source"` and `inputSettings` keys `url`, `broadcast`, and explicit `bearer_token` (use `""` when absent), plus optional `quic_keylog`.
 - Optional debug keys on the stream service, with no UI: `insecure_tls` (bool, accepts any certificate, development only), `keylog` (bool, needs `SSLKEYLOGFILE` set when OBS starts), `protocol_version` (string, `""` offers every version). They stay set until you change them, even if `server` changes. No other connection setting exists.
 - Codecs: H.264, HEVC, AV1; AAC, Opus (the plugin also registers a **MoQ Opus** encoder, `moq_opus`, 48 kHz mono/stereo with 20 ms packets). The output needs both video and audio.
 
@@ -52,7 +52,8 @@ moq --connect https://cdn.moq.dev/anon --broadcast obs-CHANGE-ME.hang export ts 
 
 - `connect({ password, port = 4455, signal })` returns an `Obs`.
 - `Obs` methods: `configure`, `start`, `stop`, `addSource`, `close`. State: `version`, `plugin`, `stream` (`stopped`, `starting`, `live`, `reconnecting`, `stopping`), `stats`, `closed`.
-- `configure({ profile, destination, video, audio })` writes to a dedicated OBS profile (`MoQ` by default) and refuses while any output runs. Bitrates are in bits per second. `destination` is `{ kind: "moq", url, broadcast, token, renditions }` or `{ kind: "rtmp", server, key }`.
+- `configure({ profile, destination, video, audio })` writes to a dedicated OBS profile (`MoQ` by default) and refuses while any output runs or when an existing target profile has `Auth/Type` set. Bitrates are in bits per second. `destination` is `{ kind: "moq", url, broadcast, token, renditions }` or `{ kind: "rtmp", server, key }`. MoQ relay URLs use `http`, `https`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, or `unix`, and `?jwt=` is rejected unconditionally. RTMP servers use `rtmp:` or `rtmps:` with a hostname and no fragment. Blank names, tokens, and broadcast path segments are rejected before OBS RPCs.
+- `Source.scene` is `"program" | "preview" | { name: string }`. The object form targets a literal scene name, including one named `program` or `preview`. `start()` and `stop()` reject while a `configure()` is in flight.
 - `ConnectError.reason`: `denied`, `unreachable`, `refused`, `blocked`, `unsupported`. `RequestError` has `request` and `code` (601: the name is taken).
 - For MoQ, `start()` waits for relay acceptance and rejects on initial connection failure. Watch `stream` and verify playback.
 - OBS 33 rejects `StopStream` with code 501 during an inactive initial dial. Force-stopping or destroying the output cancels the dial. `start()` waits 30 seconds; a slow initial dial can still connect after that deadline.

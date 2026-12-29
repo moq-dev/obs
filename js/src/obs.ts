@@ -144,15 +144,18 @@ export interface Source {
 	 */
 	name?: string;
 	/**
-	 * The scene to add it to: `"program"`, `"preview"` (requires Studio Mode), or a scene name.
+	 * The scene to add it to: `"program"`, `"preview"` (requires Studio Mode), or `{ name }` for a literal scene name.
 	 * Defaults to the preview scene while Studio Mode is on, else the scene on program.
 	 */
-	scene?: string;
+	scene?: SceneTarget;
 	/** New scene items default to hidden. Existing items keep their visibility if omitted. */
 	enabled?: boolean;
 	/** Replace a same-named MoQ source's settings across all scenes and add it to this scene if missing. */
 	upsert?: boolean;
 }
+
+/** The scene an added source targets. Objects address literal scene names. */
+export type SceneTarget = "program" | "preview" | { name: string };
 
 const VersionResponse = z.object({ obsVersion: z.string(), obsWebSocketVersion: z.string() });
 const InputSettings = z.object({ inputKind: z.string() });
@@ -249,6 +252,7 @@ export class Obs {
 	#skippedBase: number | undefined;
 	// Each configure runs whole: they all write to whichever profile is current.
 	#configuring: Promise<unknown> = Promise.resolve();
+	#configuringCount = 0;
 
 	/** The OBS and obs-websocket versions. */
 	readonly version: Version;
@@ -294,9 +298,16 @@ export class Obs {
 	 * an earlier one settles wait for it.
 	 */
 	configure(config: Config): Promise<Configured> {
+		try {
+			validateConfig(config);
+		} catch (error) {
+			return Promise.reject(error);
+		}
+		this.#configuringCount++;
 		const run = this.#configuring.then(() => this.#configure(config));
-		this.#configuring = run.catch(() => {});
-		return run;
+		const settled = run.finally(() => this.#configuringCount--);
+		this.#configuring = settled.catch(() => {});
+		return settled;
 	}
 
 	async #configure(config: Config): Promise<Configured> {
@@ -306,11 +317,8 @@ export class Obs {
 			throw new RangeError(`invalid rendition count: ${renditions}, must be 1 to ${MAX_RENDITIONS}`);
 		}
 		if (destination.kind === "moq") {
-			if (destination.broadcast !== "" && destination.broadcast.split("/").includes("")) {
-				throw new RangeError("invalid MoQ broadcast path: empty path segments are not allowed");
-			}
+			validateBroadcast(destination.broadcast);
 			this.#requirePlugin();
-			if (destination.token) validateTokenUrl(destination.url);
 		}
 		const fps = config.video?.fps;
 		if (fps !== undefined && (!Number.isInteger(fps) || fps < 1)) throw new RangeError(`invalid fps: ${fps}`);
@@ -355,8 +363,19 @@ export class Obs {
 			};
 			await this.#setInherited({ ...pending, [profile]: inherited });
 			await this.#activate(profile, () => this.#session.request("CreateProfile", { profileName: profile }));
-		} else if (before.currentProfileName !== profile) {
-			await this.#switch(profile);
+		} else {
+			const switched = before.currentProfileName !== profile;
+			if (switched) await this.#switch(profile);
+			try {
+				if (await this.#parameter("Auth", "Type")) {
+					throw new Error(
+						`profile "${profile}" has a connected streaming account; disconnect the streaming account or use a separate profile`,
+					);
+				}
+			} catch (error) {
+				if (switched) await this.#switch(before.currentProfileName);
+				throw error;
+			}
 		}
 		if (inherited?.audio) await this.#setAudio(inherited.audio);
 
@@ -428,6 +447,10 @@ export class Obs {
 					server: String(destination.url),
 					key: destination.broadcast,
 					bearer_token: destination.token ?? "",
+					insecure_tls: false,
+					insecure_tls_origin: "",
+					keylog: false,
+					protocol_version: "",
 				},
 			});
 		} else {
@@ -458,19 +481,21 @@ export class Obs {
 
 	/** Starts streaming and resolves once OBS is live, or rejects if the output stops first. */
 	async start(): Promise<void> {
+		if (this.#configuringCount > 0) throw new Error("cannot start/stop while configure() is in progress");
 		await this.#transition("StartStream", "STARTED");
 	}
 
 	/** Stops streaming and resolves once the output has stopped. */
 	async stop(): Promise<void> {
+		if (this.#configuringCount > 0) throw new Error("cannot start/stop while configure() is in progress");
 		await this.#transition("StopStream", "STOPPED");
 	}
 
 	/** Adds a MoQ Source playing `source.broadcast` to a scene. New items default to hidden. */
 	async addSource(source: Source): Promise<void> {
+		validateSource(source);
 		this.#requirePlugin();
-		if (source.token) {
-			validateTokenUrl(source.url);
+		if (source.token !== undefined) {
 			const defaults = SourceDefaults.parse(
 				await this.#session.request("GetInputDefaultSettings", { inputKind: "moq_source" }),
 			);
@@ -480,10 +505,10 @@ export class Obs {
 		const broadcast = source.broadcast ?? "";
 		const sceneName = await this.#scene(source.scene);
 		// The host alone: a relay URL's path or query may carry a token, and names show in screenshots.
-		// Parsed only when needed, so a URL this cannot parse still reaches the plugin, which judges it.
+		// Parsed only when needed for the default name. Validation above rejects unparseable URLs.
 		const inputName =
 			source.name ?? (broadcast ? `MoQ ${broadcast}` : `MoQ ${URL.parse(source.url)?.host ?? ""}`.trimEnd());
-		const inputSettings = { url: String(source.url), broadcast, bearer_token: source.token };
+		const inputSettings = { url: String(source.url), broadcast, bearer_token: source.token ?? "" };
 		try {
 			await this.#session.request("CreateInput", {
 				sceneName,
@@ -520,7 +545,11 @@ export class Obs {
 		}
 	}
 
-	async #scene(scene: string | undefined): Promise<string> {
+	async #scene(scene: SceneTarget | undefined): Promise<string> {
+		if (scene && typeof scene === "object") {
+			if (scene.name.trim() === "") throw new RangeError("scene name must not be blank");
+			return scene.name;
+		}
 		if (scene !== undefined && scene !== "program" && scene !== "preview") return scene;
 		if (scene !== "program") {
 			const { studioModeEnabled } = StudioMode.parse(await this.#session.request("GetStudioModeEnabled"));
@@ -745,14 +774,84 @@ export class Obs {
 	}
 }
 
-function validateTokenUrl(relay: string | URL) {
-	const url = new URL(relay);
-	if (["http:", "ws:", "tcp:"].includes(url.protocol)) throw new Error("Bearer token requires a secure relay URL");
-	const params =
-		url.protocol === "unix:"
-			? new URLSearchParams(url.searchParams.get("path")?.split(/\?(.*)/s)[1])
-			: url.searchParams;
-	if (params.has("jwt")) throw new Error("Remove the jwt parameter before setting a bearer token");
+const RELAY_SCHEMES = ["http:", "https:", "ws:", "wss:", "moqt:", "moql:", "tcp:", "tls:", "unix:"];
+const NETWORK_RELAY_SCHEMES = RELAY_SCHEMES.filter((scheme) => scheme !== "unix:");
+
+function validateConfig(config: Config) {
+	if (config.profile !== undefined && config.profile.trim() === "") {
+		throw new RangeError("profile name must not be blank");
+	}
+	const destination = config.destination;
+	if (destination.kind === "moq") {
+		validateRelayUrl(destination.url, destination.token);
+		validateBroadcast(destination.broadcast);
+	} else if (destination.kind === "rtmp") {
+		validateRtmpServer(destination.server);
+	} else {
+		throw new RangeError(`unsupported destination kind: ${String((destination as { kind?: unknown }).kind)}`);
+	}
+}
+
+function validateSource(source: Source) {
+	validateRelayUrl(source.url, source.token);
+	validateBroadcast(source.broadcast ?? "");
+	if (source.name !== undefined && source.name.trim() === "") throw new RangeError("source name must not be blank");
+	if (source.scene && typeof source.scene === "object" && source.scene.name.trim() === "") {
+		throw new RangeError("scene name must not be blank");
+	}
+}
+
+function validateRelayUrl(relay: string | URL, token: string | undefined) {
+	let url: URL;
+	try {
+		url = new URL(relay);
+	} catch {
+		throw new RangeError("invalid relay URL: expected an absolute URL");
+	}
+	if (!RELAY_SCHEMES.includes(url.protocol)) throw new RangeError(`unsupported relay URL scheme: ${url.protocol}`);
+	if (NETWORK_RELAY_SCHEMES.includes(url.protocol) && url.hostname === "") {
+		throw new RangeError("relay URL must include a hostname");
+	}
+	if (token !== undefined) {
+		if (token.length === 0 || token !== token.trim()) throw new RangeError("token must not be blank or padded");
+		if (["http:", "ws:", "tcp:"].includes(url.protocol)) {
+			throw new RangeError("Bearer token requires a secure relay URL");
+		}
+	}
+	if ((url.protocol === "tcp:" || url.protocol === "tls:") && url.port === "") {
+		throw new RangeError(`${url.protocol.slice(0, -1)} relay URL must include a port`);
+	}
+	if (url.protocol === "unix:" && url.pathname === "") throw new RangeError("unix relay URL must include a path");
+
+	if (url.searchParams.has("jwt") || (url.protocol === "unix:" && unixPathHasJwt(url.searchParams.get("path")))) {
+		throw new RangeError("remove the jwt parameter from the relay URL and pass it as token instead");
+	}
+}
+
+function unixPathHasJwt(path: string | null): boolean {
+	if (path === null) return false;
+	const query = path.slice(path.indexOf("?") + 1);
+	return path.includes("?") && new URLSearchParams(query).has("jwt");
+}
+
+function validateBroadcast(broadcast: string) {
+	if (broadcast !== "" && broadcast.split("/").includes("")) {
+		throw new RangeError("invalid MoQ broadcast path: empty path segments are not allowed");
+	}
+}
+
+function validateRtmpServer(server: string | URL) {
+	let url: URL;
+	try {
+		url = new URL(server);
+	} catch {
+		throw new RangeError("invalid RTMP server URL: expected an absolute URL");
+	}
+	if (url.protocol !== "rtmp:" && url.protocol !== "rtmps:") {
+		throw new RangeError("RTMP server URL must use rtmp: or rtmps:");
+	}
+	if (url.hostname === "") throw new RangeError("RTMP server URL must include a hostname");
+	if (url.hash !== "") throw new RangeError("RTMP server URL must not include a fragment");
 }
 
 // obs-websocket's bounds on each side of a canvas or output size.

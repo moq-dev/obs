@@ -86,11 +86,17 @@ With **TLS key log** on (`keylog: true` on the MoQ service, or **TLS key log** i
 | `Connected · new token not in use` | Check the reason in the dock's stats. Enter a valid replacement in **Publish token** and press Enter to renew it while live. |
 | `Forbidden` | The token is valid but does not cover this path. Compare the [full broadcast path](../README.md#broadcast-names) with what the token allows, including permission to publish or watch. |
 | `Bearer token requires a secure relay URL` | Over `http://`, `ws://`, or `tcp://`, others could read the token. Use `https://`. For a local relay, allow anonymous access and leave the token empty. |
-| `Remove the URL's jwt parameter before setting a bearer token` | Give the token once: in the token field or as `?jwt=` in the URL, not both. |
+| `Remove the URL's jwt parameter before setting a bearer token` | Give the token in the explicit token field. `@moq/obs` rejects `?jwt=` in every relay URL, including a URL without a token field. |
 | `Relay URL contains an invalid or duplicate jwt parameter` | Keep at most one `?jwt=` parameter in the URL, with no embedded NUL bytes, or move it to **Publish token**. |
 | `Stream destination changed. Restart before renewing the token.` | Stop and start the stream after changing the relay URL or broadcast name before presenting a new token. |
 
-Only the dock, MoQ output, and MoQ Source with `bearer_token` enforce the secure-URL check; putting `?jwt=` directly in a MoQ Source's `url` bypasses it, so scripts must enforce HTTPS themselves. Prefer the token field, because URLs end up in screenshots and logs. The dock moves a pasted `?jwt=` into **Publish token** for you.
+At the raw plugin and obs-websocket level, only the dock, MoQ output, and MoQ Source with
+`bearer_token` enforce the secure-URL check. Putting `?jwt=` directly in a MoQ Source's `url` with
+an empty bearer field still bypasses that check, so scripts using raw obs-websocket must enforce
+HTTPS themselves. The dock moves a pasted `?jwt=` into **Publish token** for you.
+
+The `@moq/obs` SDK validates every relay URL before sending an OBS request and rejects `?jwt=`
+unconditionally. Prefer its token field, because URLs end up in screenshots and logs.
 
 ## OBS is live but nothing plays
 
@@ -144,6 +150,11 @@ Once connected:
 | --- | --- |
 | `the MoQ plugin is not loaded` | [Install the plugin](../plugin/README.md#install), or update OBS if the message names a version. |
 | `stop OBS's running outputs first` | Stop the stream, recording, replay buffer, and virtual camera before `configure`. |
+| `connected streaming account` | The target profile has `Auth/Type` set. Disconnect the account in **Settings → Stream**, or configure a separate profile. |
+| `invalid relay URL`, `Unsupported relay URL scheme`, or `relay URL must include` | Use a complete MoQ URL with one of `http`, `https`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, or `unix`. Include a host for network schemes, a port for `tcp` and `tls`, and a path for `unix`. |
+| `remove the jwt parameter` | Remove `?jwt=` from the URL and pass the credential as `token`. The SDK rejects URL JWTs even when no token field is set. |
+| `token must not be blank or padded` | Pass a non-empty token without leading or trailing whitespace. Cleartext relay schemes cannot carry bearer tokens. |
+| `RTMP server URL` | Use an `rtmp:` or `rtmps:` URL with a hostname and no `#fragment`. |
 | `RequestError` with code 601 | A source with that name exists. Pass another `name`, or `upsert: true`. |
 | `refusing to overwrite non-MoQ source` | `upsert: true` matched an existing source that is not a `moq_source`. Pass another `name`. |
 | `Turn on Studio Mode in OBS to add a source to the preview scene` | Turn on Studio Mode, or add the source to the program scene. |

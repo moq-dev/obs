@@ -20,6 +20,7 @@ export {
 	type Ignored,
 	Obs,
 	PORT,
+	type SceneTarget,
 	type Source,
 	type Stats,
 	type StreamState,

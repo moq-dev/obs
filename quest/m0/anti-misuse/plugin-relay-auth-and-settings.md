@@ -57,5 +57,4 @@ Public API: breaking (`moq_service` replaces `insecure_tls` with `insecure_tls_o
 ## Related
 
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - landing these breaking plugin settings changes before the first prebuilt binary release avoids migrating binary users
-- [Make @moq/obs scene targeting type-safe and fail closed before mutating OBS](/quest/m0/anti-misuse/js-obs-fail-closed-api.md) - `@moq/obs` resets both `insecure_tls` and `insecure_tls_origin` so the two quests land independently in any order
 - [Replace moq-source.cpp catalog ranking and audio-switch trimming with moq-ffi](/quest/m1/simplify/source-selection-upstream.md) - orthogonal playback cleanup in `moq-source.cpp`

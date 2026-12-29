@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { FakeObs, type FakeOptions } from "./fake.test-util.ts";
-import { type Config, ConnectError, connect, type Ignored, RequestError } from "./index.ts";
+import { type Config, ConnectError, connect, type Ignored, RequestError, type SceneTarget } from "./index.ts";
 
 let clock: Manual;
 let installed: { close(): void };
@@ -136,7 +136,15 @@ test("puts a MoQ destination in a new profile and reloads it for the layers", as
 	expect(fake.profiles.get("Untitled")?.size).toBe(0);
 	expect(fake.service).toEqual({
 		type: "moq_service",
-		settings: { server: "https://relay.example/anon", key: "me.hang", bearer_token: "jwt" },
+		settings: {
+			server: "https://relay.example/anon",
+			key: "me.hang",
+			bearer_token: "jwt",
+			insecure_tls: false,
+			insecure_tls_origin: "",
+			keylog: false,
+			protocol_version: "",
+		},
 	});
 	expect(fake.video).toMatchObject({ outputWidth: 1280, outputHeight: 720, fpsNumerator: 60, fpsDenominator: 1 });
 	// The canvas stays the one the scenes were laid out on, not the monitor's.
@@ -483,6 +491,98 @@ test("rejects invalid settings before touching OBS", async () => {
 	client.close();
 });
 
+test("rejects relay and RTMP inputs before touching OBS", async () => {
+	obs();
+	const client = await connect();
+	fake.log = [];
+	const badMoq = (url: string, token?: string) =>
+		client.configure({
+			destination: { kind: "moq", url, broadcast: "live", ...(token === undefined ? {} : { token }) },
+		});
+	for (const [url, token] of [
+		["https://relay.example/?jwt=abc", undefined],
+		["http://relay.example", "token"],
+		["ftp://relay.example", undefined],
+		["https://", undefined],
+		["unix:///relay.sock?path=%2Ffoo%3Fbar%3D1%23frag%26jwt%3Dabc", undefined],
+		["https://relay.example", ""],
+		["https://relay.example", " token"],
+	] as [string, string | undefined][]) {
+		await expect(badMoq(url, token)).rejects.toThrow(RangeError);
+	}
+	await expect(
+		client.configure({ destination: { kind: "rtmp", server: "https://live.example/app", key: "key" } }),
+	).rejects.toThrow("rtmp");
+	await expect(
+		client.configure({ destination: { kind: "rtmp", server: "rtmp://live.example/app#fragment", key: "key" } }),
+	).rejects.toThrow("fragment");
+	await expect(client.configure({ ...MOQ, profile: "  " })).rejects.toThrow(RangeError);
+	await expect(client.addSource({ url: "https://relay.example", name: "  " })).rejects.toThrow(RangeError);
+	await expect(client.addSource({ url: "https://relay.example", broadcast: "a//b" })).rejects.toThrow(RangeError);
+	expect(fake.log).toEqual([]);
+	client.close();
+});
+
+test("refuses an authenticated existing profile and restores the active profile", async () => {
+	obs();
+	fake.profiles.set("Publish", new Map([["Auth.Type", "rtmp_common"]]));
+	const client = await connect();
+	fake.log = [];
+	await expect(client.configure({ ...MOQ, profile: "Publish" })).rejects.toThrow("connected streaming account");
+	expect(fake.current).toBe("Untitled");
+	expect(fake.profiles.get("Publish")).toEqual(new Map([["Auth.Type", "rtmp_common"]]));
+	expect(fake.log.filter((entry) => entry.type.startsWith("Set")).map((entry) => entry.type)).toEqual([
+		"SetCurrentProfile",
+		"SetCurrentProfile",
+	]);
+	client.close();
+});
+
+test("creates a separate profile when the active profile has an account", async () => {
+	obs();
+	fake.profiles.get("Untitled")?.set("Auth.Type", "rtmp_common");
+	const client = await connect();
+	await expect(client.configure(MOQ)).resolves.toMatchObject({ profile: "MoQ" });
+	expect(fake.current).toBe("MoQ");
+	client.close();
+});
+
+test("targets literal preview scenes and rejects blank scene names", async () => {
+	obs();
+	const client = await connect();
+	await client.addSource({ url: "https://relay.example", scene: { name: "preview" }, name: "Literal preview" });
+	expect(created()[0]?.sceneName).toBe("preview");
+	fake.log = [];
+	await expect(client.addSource({ url: "https://relay.example", scene: { name: " " } })).rejects.toThrow(RangeError);
+	expect(fake.log).toEqual([]);
+	client.close();
+});
+
+test("resets hidden MoQ service settings and blocks stream transitions during configure", async () => {
+	obs();
+	const client = await connect();
+	fake.service = {
+		type: "moq_service",
+		settings: {
+			insecure_tls: true,
+			insecure_tls_origin: "https://old.example",
+			keylog: true,
+			protocol_version: "old",
+		},
+	};
+	const pending = client.configure(MOQ);
+	await expect(client.start()).rejects.toThrow("cannot start/stop while configure() is in progress");
+	await expect(client.stop()).rejects.toThrow("cannot start/stop while configure() is in progress");
+	await pending;
+	expect(fake.service.settings).toMatchObject({
+		insecure_tls: false,
+		insecure_tls_origin: "",
+		keylog: false,
+		protocol_version: "",
+	});
+	client.close();
+});
+
 test("starts, follows the state, and stops", async () => {
 	obs();
 	const client = await connect();
@@ -631,7 +731,7 @@ test("configure rejects insecure or conflicting bearer tokens before changing OB
 	]) {
 		await expect(
 			client.configure({ destination: { kind: "moq", url, broadcast: "live", token: "token" } }),
-		).rejects.toThrow(url.includes("?") ? "Remove the jwt parameter" : "secure relay URL");
+		).rejects.toThrow(url.includes("?") ? "remove the jwt parameter" : "secure relay URL");
 	}
 	expect(fake.log.length).toBe(before);
 	client.close();
@@ -642,7 +742,7 @@ test("an empty URL credential conflicts with a separate token", async () => {
 	const client = await connect();
 	for (const url of ["https://relay.example/?jwt=", "unix:///relay?path=%2F%3Fa%3Db%23c%26jwt%3D"]) {
 		await expect(client.addSource({ url, broadcast: "guest", token: "token" })).rejects.toThrow(
-			"Remove the jwt parameter",
+			"remove the jwt parameter",
 		);
 	}
 	expect(fake.log.some((entry) => entry.type === "CreateInput")).toBe(false);
@@ -672,7 +772,7 @@ test("stages a MoQ Source off-air in the program scene", async () => {
 		broadcast: "x",
 		token: "secret",
 		name: "Guest",
-		scene: "Other",
+		scene: { name: "Other" },
 		enabled: true,
 	});
 	expect(created()).toEqual([
@@ -680,7 +780,7 @@ test("stages a MoQ Source off-air in the program scene", async () => {
 			sceneName: "Scene",
 			inputName: "MoQ bbb.hang",
 			inputKind: "moq_source",
-			inputSettings: { url: "https://relay.example", broadcast: "bbb.hang" },
+			inputSettings: { url: "https://relay.example", broadcast: "bbb.hang", bearer_token: "" },
 			sceneItemEnabled: false,
 		},
 		{
@@ -702,7 +802,7 @@ test("duplicates require opt-in and a MoQ upsert replaces settings while preserv
 	await expect(client.addSource(source)).rejects.toThrow("code 601");
 	expect(fake.inputs.get("Guest")?.settings.bearer_token).toBe("secret");
 	await client.addSource({ ...source, broadcast: "new", upsert: true });
-	expect(fake.inputs.get("Guest")?.settings).toEqual({ url: source.url, broadcast: "new" });
+	expect(fake.inputs.get("Guest")?.settings).toEqual({ url: source.url, broadcast: "new", bearer_token: "" });
 	expect(fake.sceneItems.get("Scene")?.get("Guest")?.enabled).toBe(true);
 	await client.addSource({ ...source, upsert: true, enabled: false });
 	expect(fake.sceneItems.get("Scene")?.get("Guest")?.enabled).toBe(false);
@@ -741,7 +841,7 @@ test("resolves the target scene from Studio Mode", async () => {
 	const client = await connect();
 	for (const studioMode of [false, true]) {
 		fake.studioMode = studioMode;
-		for (const scene of [undefined, "program", "preview", "Other"]) {
+		for (const scene of [undefined, "program", "preview", { name: "Other" }] as (SceneTarget | undefined)[]) {
 			fake.log = [];
 			const added = client.addSource({ url, broadcast: "b", scene, name: `Scene test ${studioMode}-${scene}` });
 			if (scene === "preview" && !studioMode) {
@@ -750,7 +850,8 @@ test("resolves the target scene from Studio Mode", async () => {
 				continue;
 			}
 			await added;
-			const expected = scene === "Other" ? "Other" : scene === "program" || !studioMode ? "Scene" : "Preview";
+			const expected =
+				typeof scene === "object" ? "Other" : scene === "program" || !studioMode ? "Scene" : "Preview";
 			expect([studioMode, scene, created()[0]?.sceneName]).toEqual([studioMode, scene, expected]);
 		}
 	}
@@ -778,24 +879,21 @@ test("falls back to program when Studio Mode turns off mid-request, unless previ
 	client.close();
 });
 
-test("passes a URL it cannot parse through to the plugin", async () => {
+test("rejects a URL it cannot parse before touching OBS", async () => {
 	obs();
 	const client = await connect();
-	await client.addSource({ url: "relay.example", broadcast: "b" });
-	await client.addSource({ url: "relay.example" });
-	expect(created()).toMatchObject([
-		{ inputName: "MoQ b", inputSettings: { url: "relay.example" } },
-		{ inputName: "MoQ", inputSettings: { url: "relay.example" } },
-	]);
+	await expect(client.addSource({ url: "relay.example", broadcast: "b" })).rejects.toThrow(RangeError);
+	await expect(client.addSource({ url: "relay.example" })).rejects.toThrow(RangeError);
+	expect(created()).toEqual([]);
 	client.close();
 });
 
 test("names a source without a broadcast after the relay host alone", async () => {
 	obs();
 	const client = await connect();
-	await client.addSource({ url: "https://user:pass@relay.example:4443/secret/path?jwt=abc#frag" });
+	await client.addSource({ url: "https://user:pass@relay.example:4443/secret/path?foo=abc#frag" });
 	await client.addSource({ url: "https://relay.example/anon", broadcast: "" });
-	await client.addSource({ url: "unix:///run/relay.sock?path=%2Fsecret%3Fjwt%3Dabc" });
+	await client.addSource({ url: "unix:///run/relay.sock?path=%2Fsecret%3Ffoo%3Dabc" });
 	expect(created()).toMatchObject([
 		{ inputName: "MoQ relay.example:4443", inputSettings: { broadcast: "" } },
 		{ inputName: "MoQ relay.example", inputSettings: { broadcast: "" } },
