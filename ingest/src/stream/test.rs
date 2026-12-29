@@ -6,8 +6,8 @@ async fn stalled_publish_and_play_rejections_release_the_connection() {
 	for play in [false, true] {
 		// Let the client pipeline its handshake. A one-byte receive window
 		// blocks either reply as soon as the client stops reading.
-		let (input, send) = tokio::io::simplex(4096);
-		let (receive, output) = tokio::io::simplex(1);
+		let (send, input) = tokio::io::duplex(4096);
+		let (output, receive) = tokio::io::duplex(1);
 		let client = tokio::io::join(receive, send);
 		let server = tokio::io::join(input, output);
 		let url = "rtmp://localhost/live".parse().unwrap();
