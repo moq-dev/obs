@@ -17,7 +17,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry/cache \
 	&& cargo build --release --locked -p moq-ingest \
 	&& cp /src/target/release/moq-ingest /usr/local/bin/moq-ingest
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim AS base
 
 # Links the GHCR package to this repository.
 LABEL org.opencontainers.image.source=https://github.com/moq-dev/obs
@@ -26,8 +26,6 @@ RUN apt-get update \
 	&& apt-get install -y --no-install-recommends ca-certificates \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& useradd --system --no-create-home --uid 10001 moq
-
-COPY --from=builder /usr/local/bin/moq-ingest /usr/local/bin/moq-ingest
 
 USER moq
 EXPOSE 1935/tcp 8080/tcp
@@ -38,3 +36,11 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
 	CMD ["/usr/local/bin/moq-ingest", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/moq-ingest"]
+
+# Release CI uses the unpacked Linux tarball as its build context.
+FROM base AS release
+COPY --chmod=0755 moq-ingest /usr/local/bin/moq-ingest
+
+# Keep the source build as the default for self-hosters.
+FROM base AS runtime
+COPY --from=builder /usr/local/bin/moq-ingest /usr/local/bin/moq-ingest
