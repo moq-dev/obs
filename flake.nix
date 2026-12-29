@@ -121,6 +121,7 @@
               "-DCMAKE_INSTALL_DATADIR=share"
             ];
             postInstall = ''
+              ln -sf ${moq-ffi-prebuilt}/lib/libmoq_ffi.a "$out/lib/libmoq_ffi.a"
               cmake -DBINDINGS="$out/include/moq/ffi/moq.cpp" -P ${./plugin/cmake/patch-moq-bindings.cmake}
             '';
             dontStrip = true;
@@ -156,7 +157,6 @@
                 qt6.qtbase
                 cmake
                 pkg-config
-                bindgen
                 git
               ]
               ++ lib.optionals stdenv.hostPlatform.isDarwin [ flock ]
@@ -216,10 +216,19 @@
               packages = [ pkgs.nodejs ];
             };
             format = pkgs.mkShell {
-              inputsFrom = with self.devShells.${system}; [
-                lint
-                js
-                rust
+              packages = with pkgs; [
+                nixfmt
+                shfmt
+                taplo
+                biome
+                git
+                (rust-bin.fromRustupToolchain (
+                  (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain
+                  // {
+                    components = [ "rustfmt" ];
+                    profile = "minimal";
+                  }
+                ))
               ];
             };
           };
@@ -234,11 +243,18 @@
                 pkgs.ffmpeg-headless
               ];
             });
+            # `nix develop .#plugin-local`: default shell plus bindgen for local MOQ_LOCAL overrides.
+            plugin-local = self.devShells.${system}.default.overrideAttrs (old: {
+              nativeBuildInputs = old.nativeBuildInputs ++ [ bindgen ];
+            });
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             # `nix develop .#obs`: default shell plus full obs-studio for linking the Linux plugin.
             obs = self.devShells.${system}.default.overrideAttrs (old: {
-              nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.obs-studio ];
+              nativeBuildInputs = old.nativeBuildInputs ++ [
+                pkgs.obs-studio
+                bindgen
+              ];
             });
           };
         };

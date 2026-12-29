@@ -154,7 +154,8 @@ cached package paths.
 
 Inside `nix develop` (the default shell, without full `obs-studio`), you can
 type-check and run unit tests with `just plugin compile`, `just plugin unit`,
-and `just plugin test`.
+and `just plugin test`. For a `MOQ_LOCAL` override, use
+`nix develop .#plugin-local` so the binding generator is available.
 
 Outside Nix (or to override the flake's pinned `moq` source), pass a local
 `moq-dev/moq` checkout as the second `setup` argument; the first selects a

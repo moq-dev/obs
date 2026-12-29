@@ -3,24 +3,24 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-if [[ -z "${MOQ_LOCAL:-}" || ! -f "$MOQ_LOCAL/cpp/moq/CMakeLists.txt" ]]; then
-    echo "MOQ_LOCAL must point to a moq checkout containing cpp/moq (run inside 'nix develop')" >&2
-    exit 1
-fi
-if ! command -v flock >/dev/null 2>&1; then
-    echo "flock not on PATH; run inside 'nix develop', which supplies it on every platform" >&2
-    exit 1
-fi
-if ! bindgen=$(command -v uniffi-bindgen-cpp); then
-    echo "uniffi-bindgen-cpp not on PATH; run inside 'nix develop', which supplies it" >&2
-    exit 1
-fi
-
 if [[ -n ${MOQ_CPP_PREFIX:-} && -f $MOQ_CPP_PREFIX/lib/pkgconfig/moq-cpp.pc &&
     ${MOQ_LOCAL:-} == "${MOQ_LOCAL_PINNED:-}" &&
     ${MOQ_FFI_DIR:-} == "${MOQ_FFI_DIR_PINNED:-}" ]]; then
     printf '%s\n' "$MOQ_CPP_PREFIX"
     exit 0
+fi
+
+if [[ -z "${MOQ_LOCAL:-}" || ! -f "$MOQ_LOCAL/cpp/moq/CMakeLists.txt" ]]; then
+    echo "MOQ_LOCAL must point to a moq checkout containing cpp/moq (run inside 'nix develop')" >&2
+    exit 1
+fi
+if ! command -v flock >/dev/null 2>&1; then
+    echo "flock not on PATH; run inside 'nix develop .#plugin-local', which supplies it on every platform" >&2
+    exit 1
+fi
+if ! bindgen=$(command -v uniffi-bindgen-cpp); then
+    echo "uniffi-bindgen-cpp not on PATH; run inside 'nix develop .#plugin-local', which supplies it" >&2
+    exit 1
 fi
 
 fingerprint() {

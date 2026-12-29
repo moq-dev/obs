@@ -38,7 +38,3 @@ Steps:
    - Run `just ci --all` and `just plugin test` (TSan), verifying all plugin tests pass with zero warnings/leaks and recording before/after wall-clock and peak-RSS measurements in the PR summary.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [Drop duplicate nixpkgs Rust toolchain from plugin shells and slim format devShell](/quest/m0/ci-efficiency/slim-nix-devshells.md) - complementary Nix closure reduction for `devShells.plugin`
