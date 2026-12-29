@@ -19,7 +19,7 @@ Broadcaster (OBS / Mobile / Hardware Encoder)
 │        │                                                 │
 │        ├──► MoQ Sink (isolated bounded queue)            │
 │        │      RTMP -> MoQ (FLV demux + QUIC publish)     │
-│        │      ──► https://cdn.moq.pro/... (or any relay) │
+│        │      ──► https://cdn.kixel.ai/… (or any relay)  │
 │        │                                                 │
 │        └──► RTMP(S) Sink (isolated bounded queue)        │
 │               Verbatim RTMP forward (metadata, captions, │
@@ -233,7 +233,7 @@ Set `[webhook].route_url` to authenticate stream keys and pick per-broadcaster d
       "group": "moq",
       "role": "active",
       "kind": "moq",
-      "url": "https://cdn.moq.pro/my-project?jwt=...",
+      "url": "https://cdn.kixel.ai/my-project?jwt=...",
       "broadcast": "live/channel-42.hang"
     },
     {
@@ -450,7 +450,7 @@ aws cloudformation deploy \
     BinaryUrl=https://github.com/moq-dev/obs/releases/download/ingest-v0.1.0/moq-ingest-v0.1.0-aarch64-unknown-linux-gnu.tar.gz \
     AdminToken="$ADMIN_TOKEN" \
     IngestStreamKey="$INGEST_KEY" \
-    MoqTargetUrl="https://cdn.moq.pro/my-project?jwt=$PUBLISH_JWT" \
+    MoqTargetUrl="https://cdn.kixel.ai/my-project?jwt=$PUBLISH_JWT" \
     MoqTargetBroadcast=live/channel.hang \
     RtmpBackupUrl="rtmps://ingest.backup.example.com/app/$BACKUP_STREAM_KEY" \
     RtmpBackupRole=standby \

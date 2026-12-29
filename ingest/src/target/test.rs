@@ -19,12 +19,12 @@ fn resolves_rtmp_url_preserving_stream_key_query_and_redacts() {
 #[test]
 fn redacts_moq_jwt_query() {
 	let dest = Destination::Moq {
-		url: Url::parse("https://cdn.moq.pro/proj123?jwt=super.secret.token").unwrap(),
+		url: Url::parse("https://cdn.kixel.ai/proj123?jwt=super.secret.token").unwrap(),
 		broadcast: "live/alice.hang".into(),
 	};
 	let redacted = dest.redacted_endpoint();
 	assert!(!redacted.contains("super.secret.token"));
-	assert!(redacted.contains("https://cdn.moq.pro/proj123"));
+	assert!(redacted.contains("https://cdn.kixel.ai/proj123"));
 	assert!(redacted.contains("live/alice.hang"));
 }
 

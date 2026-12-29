@@ -198,7 +198,7 @@ Parameters:
     NoEcho: true
     Default: ""
     Description: >
-      Static primary MoQ relay URL (e.g. https://cdn.moq.pro/<project>?jwt=<token>)
+      Static primary MoQ relay URL (e.g. https://cdn.kixel.ai/<project>?jwt=<token>)
       used when ConfigTomlBase64 and RouteWebhookUrl are empty.
 
   MoqTargetBroadcast:

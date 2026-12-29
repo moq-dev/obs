@@ -21,6 +21,6 @@ Backwards compatibility with existing OBS Studio clients, shipping both client-s
 ## Upstreams & Downstreams
 
 - **Upstreams**: `moq-dev/moq` (`moq-rtmp`, `moq-mux`, `moq-net`, `moq-tokio`, `moq-ffi`, `cpp/moq`, `@moq/clock`, `@moq/signals`), `moq-dev/kodecs`, and `kixel-ai/quest`.
-- **Downstreams**: `moq-dev/moq.pro` (private; CDN fleet & dashboard).
+- **Downstreams**: private CDN fleet and dashboard.
 
 Quests: before any work, run `quest context` and follow it, or read https://github.com/kixel-ai/quest/blob/main/docs/context.md where `quest` is not installed, unless this session already holds its rules.

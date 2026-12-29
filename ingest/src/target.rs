@@ -25,7 +25,7 @@ pub enum TargetRole {
 pub enum Destination {
 	/// Convert RTMP -> MoQ locally and publish over QUIC/WebTransport to a MoQ relay.
 	Moq {
-		/// Relay connect URL, e.g. `https://cdn.moq.pro/<project>?jwt=<token>`.
+		/// Relay connect URL, e.g. `https://cdn.kixel.ai/<project>?jwt=<token>`.
 		url: Url,
 		/// Broadcast path within the relay session (empty string if encoded in `url`).
 		#[serde(default)]

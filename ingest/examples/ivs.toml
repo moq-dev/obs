@@ -16,7 +16,7 @@ id = "moq"
 group = "moq"
 role = "active"
 kind = "moq"
-url = "https://cdn.moq.pro/my-project?jwt=REPLACE_WITH_PUBLISH_JWT"
+url = "https://cdn.kixel.ai/my-project?jwt=REPLACE_WITH_PUBLISH_JWT"
 # Public broadcast name; keep it independent of any stream key.
 broadcast = "live/channel.hang"
 
