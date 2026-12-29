@@ -6,6 +6,10 @@ cd "$(dirname "$0")"
 name=$(node -p 'require("./package.json").name')
 version=$(node -p 'require("./package.json").version')
 
+# Build beside js/ so the shared tsconfig and workspace dependencies resolve.
+stage=$(mktemp -d "$PWD/../.release.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+
 mode=${1:-}
 case $mode in
     dry-run) ;;
@@ -16,7 +20,7 @@ case $mode in
             exit 1
         fi
         # Reruns of a tag that already published skip; any registry failure but a 404 is fatal.
-        err=$(mktemp)
+        err="$stage/npm-view.err"
         if published=$(npm view "$name@$version" version 2>"$err"); then
             if [[ -n $published ]]; then
                 echo "$name@$version is already published, skipping"
@@ -33,9 +37,11 @@ case $mode in
         ;;
 esac
 
+# Pack fresh output without touching local dist/ or old license copies.
+cp -R src package.json README.md tsconfig*.json ../LICENSE-MIT ../LICENSE-APACHE "$stage/"
+ln -s "$PWD/node_modules" "$stage/node_modules"
+cd "$stage"
 bun run build
-# npm only packs files inside js/, and the dual license must ship with the package.
-cp ../LICENSE-MIT ../LICENSE-APACHE .
 bun x publint --strict .
 
 if [[ $mode == dry-run ]]; then

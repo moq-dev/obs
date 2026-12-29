@@ -52,15 +52,25 @@ zizmor --offline .github
 tier = "gate"
 dev_shell = "rust"
 workspace = "cargo"
+exclude = [
+    "ingest/**/*.md",
+    "ingest/demo/**",
+    "ingest/deploy/**",
+    "ingest/Dockerfile",
+    "ingest/release.sh",
+    "ingest/config.example.toml",
+    "ingest/examples/**",
+]
 caches = ["mbx"]
-run = "cargo clippy --locked --all-targets $QUEST_CARGO_PACKAGES -- -D warnings"
+run = "cargo clippy --locked --all-targets ${QUEST_WORKERS:+-j \"$QUEST_WORKERS\"} $QUEST_CARGO_PACKAGES -- -D warnings"
 
 [tests.rust-test]
 tier = "gate"
 dev_shell = "rust"
 workspace = "cargo"
+exclude = ["ingest/**/*.md", "ingest/demo/**", "ingest/deploy/**", "ingest/Dockerfile", "ingest/release.sh"]
 caches = ["mbx"]
-run = "cargo nextest run --locked --no-tests=pass $QUEST_CARGO_PACKAGES"
+run = "cargo nextest run --locked --no-tests=pass ${QUEST_WORKERS:+--test-threads \"$QUEST_WORKERS\"} $QUEST_CARGO_PACKAGES"
 
 [tests.rust-lint]
 tier = "gate"
