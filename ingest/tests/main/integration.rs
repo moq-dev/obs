@@ -1509,3 +1509,113 @@ async fn webhook_denials_override_static_fallback_but_failures_use_it() {
 		server.abort();
 	}
 }
+
+/// OBS sends individual Enhanced-RTMP OneTrack tags with interleaved keyframes.
+#[tokio::test]
+async fn multitrack_standby_replays_each_header_and_publishes_both_keyframes() {
+	let (url, origin, _stop) = spawn_moq_receiver().await;
+	let (backup, mut received) = spawn_rtmp_receiver().await;
+	let cfg: Config = toml::from_str(&format!(
+		r#"
+		rtmp.bind = "127.0.0.1:0"
+		admin.bind = "127.0.0.1:0"
+		moq.tls_disable_verify = true
+		[[routes]]
+		app = "live"
+		stream_key = "channel"
+		[[routes.targets]]
+		id = "moq"
+		kind = "moq"
+		url = "{url}"
+		broadcast = "channel.hang"
+		[[routes.targets]]
+		id = "backup"
+		kind = "rtmp"
+		role = "standby"
+		url = "rtmp://{backup}/live"
+		stream_key = "{{stream_key}}"
+	"#
+	))
+	.unwrap();
+	let ingest = moq_ingest::start(cfg).await.unwrap();
+	assert!(ingest.multitrack_addr.is_none());
+	let mut encoder = publish(ingest.rtmp_addr, "live", "channel?clientConfigId=test-id")
+		.await
+		.unwrap();
+
+	let video = |track, packet, payload: &[u8], timestamp| {
+		let data = [&[0x96, packet][..], b"avc1", &[track], payload].concat();
+		Message::new(MessageKind::Video, data.into(), timestamp)
+	};
+	let headers = [
+		video(0, 0, &avc_seq_header()[5..], 0),
+		video(1, 0, &avc_seq_header()[5..], 0),
+		Message::new(MessageKind::Audio, aac_seq_header(), 0),
+	];
+	for msg in &headers {
+		send(&mut encoder, msg).await;
+	}
+	// Wait until all three have passed the standby, then promote it without sending them again.
+	wait_targets(&ingest, |targets| {
+		targets.iter().any(|t| t.id == "moq" && t.messages_forwarded == 3)
+	})
+	.await;
+	let policy = moq_ingest::router::BreakGlassState {
+		promoted_groups: ["rtmp".into()].into(),
+		..Default::default()
+	};
+	assert_eq!(ingest.registry.apply_break_glass(policy).await, 1);
+	wait_targets(&ingest, |targets| {
+		targets
+			.iter()
+			.any(|t| t.id == "backup" && t.state == moq_ingest::target::TargetState::Connected)
+	})
+	.await;
+
+	// CodedFrames includes a 3-byte composition time. Either track can arrive first.
+	let frames = [
+		video(1, 1, &avc_keyframe(2)[2..], 2000),
+		video(0, 1, &avc_keyframe(1)[2..], 2000),
+		Message::new(MessageKind::Audio, Bytes::from_static(&[0xaf, 1, 0xde, 0xad]), 2000),
+	];
+	for msg in &frames {
+		send(&mut encoder, msg).await;
+	}
+	for mut expected in headers.into_iter().chain(frames) {
+		expected.timestamp = 2000;
+		let (key, message) = timeout(IO_WAIT, received.recv()).await.unwrap().unwrap();
+		assert_eq!(key, "channel");
+		assert_eq!(message, expected);
+	}
+
+	timeout(IO_WAIT, async {
+		let broadcast = origin
+			.follow("channel.hang", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut catalogs = hang::Catalog::<()>::subscribe(&broadcast).await.unwrap();
+		loop {
+			let catalog = catalogs.next().await.unwrap().unwrap().value;
+			if catalog.video.renditions.len() != 2 || catalog.audio.renditions.len() != 1 {
+				continue;
+			}
+			let mut payloads = Vec::new();
+			for name in catalog.video.renditions.keys().chain(catalog.audio.renditions.keys()) {
+				let mut track = broadcast.track(name).unwrap().subscribe(None).await.unwrap();
+				let mut group = track.recv_group().await.unwrap().unwrap();
+				let frame = group.read_frame().await.unwrap().unwrap();
+				payloads.push(hang::container::Frame::decode(frame.payload).unwrap().payload.to_vec());
+			}
+			for payload in [&avc_keyframe(1)[5..], &avc_keyframe(2)[5..], &[0xde, 0xad]] {
+				assert!(payloads.iter().any(|p| p == payload));
+			}
+			break;
+		}
+	})
+	.await
+	.expect("waiting for both MoQ renditions and AAC");
+	ingest.shutdown().await;
+}

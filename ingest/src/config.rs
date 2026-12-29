@@ -25,6 +25,8 @@ pub struct Config {
 	pub moq: MoqConfig,
 	#[serde(default)]
 	pub webhook: WebhookConfig,
+	#[serde(default)]
+	pub multitrack: MultitrackConfig,
 	/// Static routing rules used when no routing webhook is configured (or as fallback).
 	#[serde(default)]
 	pub routes: Vec<StaticRoute>,
@@ -57,6 +59,7 @@ impl Config {
 		if self.admin.token.as_deref().is_some_and(|token| token.trim().is_empty()) {
 			anyhow::bail!("admin.token must not be empty or whitespace-only");
 		}
+		self.multitrack.validate()?;
 		for (index, route) in self.routes.iter().enumerate() {
 			anyhow::ensure!(
 				!route.stream_key.trim().is_empty(),
@@ -77,6 +80,110 @@ impl Config {
 					.validate()
 					.with_context(|| format!("invalid routes[{index}].targets[{target_index}]"))?;
 			}
+		}
+		Ok(())
+	}
+}
+
+/// Optional OBS Enhanced Broadcasting (GoLiveAPI) listener.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MultitrackConfig {
+	/// Plain HTTP. Leave unset to disable, or place behind an HTTPS reverse proxy.
+	pub bind: Option<SocketAddr>,
+	/// Public RTMP(S) base URLs, one per scheme, ending in the configured app.
+	#[serde(deserialize_with = "ingest_urls")]
+	pub ingest_urls: Vec<Url>,
+	pub app: String,
+	pub max_video_tracks: u32,
+	pub max_aggregate_bitrate_kbps: u64,
+	/// Optional replacement for the built-in ladder generator.
+	#[serde(deserialize_with = "config_webhook_url")]
+	pub config_webhook_url: Option<Url>,
+}
+
+// Url::parse silently strips whitespace such as tabs and trailing spaces.
+fn parse_url<E: serde::de::Error>(raw: String) -> Result<Url, E> {
+	if raw.chars().any(char::is_whitespace) {
+		return Err(E::custom("multitrack URLs must not contain whitespace"));
+	}
+	Url::parse(&raw).map_err(E::custom)
+}
+
+fn ingest_urls<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Url>, D::Error> {
+	Vec::<String>::deserialize(de)?.into_iter().map(parse_url).collect()
+}
+
+fn config_webhook_url<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Url>, D::Error> {
+	Option::<String>::deserialize(de)?.map(parse_url).transpose()
+}
+
+impl Default for MultitrackConfig {
+	fn default() -> Self {
+		Self {
+			bind: None,
+			ingest_urls: Vec::new(),
+			app: "live".into(),
+			max_video_tracks: 3,
+			max_aggregate_bitrate_kbps: 12_000,
+			config_webhook_url: None,
+		}
+	}
+}
+
+impl MultitrackConfig {
+	fn validate(&self) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			!matches!(self.app.as_str(), "" | "." | "..")
+				&& !self.app.contains(['/', '?', '#', '\\'])
+				&& !self.app.contains(char::is_whitespace),
+			"multitrack.app must be a single non-empty path segment without whitespace"
+		);
+		anyhow::ensure!(
+			(1..=10).contains(&self.max_video_tracks),
+			"multitrack.max_video_tracks must be between 1 and 10"
+		);
+		anyhow::ensure!(
+			self.max_aggregate_bitrate_kbps > 0,
+			"multitrack.max_aggregate_bitrate_kbps must be greater than zero"
+		);
+		if let Some(url) = &self.config_webhook_url {
+			anyhow::ensure!(
+				matches!(url.scheme(), "http" | "https")
+					&& url.has_host()
+					&& url.fragment().is_none()
+					&& url.username().is_empty()
+					&& url.password().is_none(),
+				"multitrack.config_webhook_url must be an HTTP(S) URL without credentials or a fragment"
+			);
+		} else if self.bind.is_some() {
+			anyhow::ensure!(
+				!self.ingest_urls.is_empty(),
+				"multitrack.bind requires ingest_urls or config_webhook_url"
+			);
+		}
+		let mut schemes = HashSet::new();
+		for (index, url) in self.ingest_urls.iter().enumerate() {
+			anyhow::ensure!(
+				matches!(url.scheme(), "rtmp" | "rtmps"),
+				"multitrack.ingest_urls[{index}] must use rtmp:// or rtmps://"
+			);
+			anyhow::ensure!(
+				url.has_host()
+					&& url.username().is_empty()
+					&& url.password().is_none()
+					&& url.query().is_none()
+					&& url.fragment().is_none(),
+				"multitrack.ingest_urls[{index}] requires a host and no credentials, query or fragment"
+			);
+			anyhow::ensure!(
+				schemes.insert(url.scheme()),
+				"multitrack.ingest_urls must not contain duplicate schemes"
+			);
+			anyhow::ensure!(
+				url.path().strip_prefix('/') == Some(&self.app),
+				"multitrack.ingest_urls[{index}] must have exactly one path segment matching multitrack.app"
+			);
 		}
 		Ok(())
 	}

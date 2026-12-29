@@ -172,6 +172,17 @@ Use the zero-based indices in `invalid routes[i].targets[j]` to find the affecte
 | `stream_key is only valid for kind = "rtmp"` | Remove `stream_key` from the MoQ target. Keep the incoming key on `[[routes]]`. |
 | `broadcast is only valid for kind = "moq"` | Remove `broadcast` from the RTMP target. |
 
+### OBS Enhanced Broadcasting cannot download a config
+
+1. Check `[multitrack].bind`, `--multitrack-bind` or `MOQ_INGEST_MULTITRACK_BIND`. With no bind address the feature stays off. Probe `GET /healthz` on that listener and route `POST /v1/multitrack-config` there. Keep it on loopback or a private interface behind HTTPS because the request carries the stream key. Never proxy the admin listener publicly.
+2. Run `--check-config`. Set `ingest_urls` to one base per RTMP(S) scheme with a single path segment matching `app` (default `live`), or configure `config_webhook_url`. Set `max_video_tracks` to 1–10 and `max_aggregate_bitrate_kbps` to a positive Kbps value. Allow 128 Kbps per AAC track plus video.
+3. An HTTP 200 with `status.result = "error"` means OBS received a refusal. Check the key and app, then the routing and config webhooks. Allow both calls to complete within four seconds. HTTP 413 means the request exceeded 64 KiB.
+4. With `--config-url`, use **Amazon IVS → Auto (RTMPS, Recommended)** for RTMPS. A specific regional server overrides the returned endpoint and receives the key. For **Service → Custom**, follow the [curl and Config Override instructions](../ingest/README.md#custom-service-and-one-time-configuration). OBS skips the download.
+
+### Enhanced Broadcasting failover drops renditions
+
+RTMP(S) failover targets must support Enhanced-RTMP multitrack. The splitter replays each track’s sequence header and forwards all renditions verbatim. Check the destination’s multitrack support before promoting a standby.
+
 ### The encoder is rejected
 
 The reason goes to the encoder and to the `moq-ingest` log:

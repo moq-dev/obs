@@ -24,6 +24,10 @@ struct Cli {
 	#[usage(long, env = "MOQ_INGEST_ADMIN_BIND")]
 	admin_bind: Option<SocketAddr>,
 
+	/// Override the optional OBS Enhanced Broadcasting config HTTP listener.
+	#[usage(long, env = "MOQ_INGEST_MULTITRACK_BIND")]
+	multitrack_bind: Option<SocketAddr>,
+
 	/// Override Bearer token for `/metrics` and `/v1/*` admin endpoints.
 	#[usage(long, env = "MOQ_INGEST_ADMIN_TOKEN")]
 	admin_token: Option<String>,
@@ -105,6 +109,9 @@ async fn main() -> anyhow::Result<()> {
 	if let Some(bind) = cli.admin_bind {
 		config.admin.bind = bind;
 	}
+	if let Some(bind) = cli.multitrack_bind {
+		config.multitrack.bind = Some(bind);
+	}
 	if let Some(token) = cli.admin_token {
 		config.admin.token = Some(token);
 	}
@@ -155,6 +162,7 @@ mod test {
 				.env("MOQ_INGEST_CONFIG", "env.toml")
 				.env("MOQ_INGEST_RTMP_BIND", "127.0.0.1:1935")
 				.env("MOQ_INGEST_ADMIN_BIND", "[::1]:8080")
+				.env("MOQ_INGEST_MULTITRACK_BIND", "[::1]:8082")
 				.env("MOQ_INGEST_ADMIN_TOKEN", "from-env")
 				.env("MOQ_INGEST_LOG_JSON", "false")
 				.status()
@@ -167,6 +175,7 @@ mod test {
 		assert_eq!(env.config, Some("env.toml".into()));
 		assert_eq!(env.rtmp_bind, Some("127.0.0.1:1935".parse().unwrap()));
 		assert_eq!(env.admin_bind, Some("[::1]:8080".parse().unwrap()));
+		assert_eq!(env.multitrack_bind, Some("[::1]:8082".parse().unwrap()));
 		assert_eq!(env.admin_token.as_deref(), Some("from-env"));
 		assert_eq!(env.log_json, Some(false));
 
@@ -178,6 +187,8 @@ mod test {
 				"[::1]:1936",
 				"--admin-bind",
 				"127.0.0.1:8081",
+				"--multitrack-bind",
+				"127.0.0.1:8083",
 				"--admin-token",
 				"from-cli",
 				"--log-json",
@@ -186,6 +197,7 @@ mod test {
 			assert_eq!(cli.config, Some("cli.toml".into()));
 			assert_eq!(cli.rtmp_bind, Some("[::1]:1936".parse().unwrap()));
 			assert_eq!(cli.admin_bind, Some("127.0.0.1:8081".parse().unwrap()));
+			assert_eq!(cli.multitrack_bind, Some("127.0.0.1:8083".parse().unwrap()));
 			assert_eq!(cli.admin_token.as_deref(), Some("from-cli"));
 			assert_eq!(cli.log_json, Some(true));
 		}

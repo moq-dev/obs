@@ -34,7 +34,7 @@ Broadcaster (OBS / Mobile / Hardware Encoder)
 ### Key capabilities
 
 - **Edge RTMP → MoQ conversion**: converts legacy RTMP (H.264 + AAC) and Enhanced-RTMP (HEVC, AV1, VP9, Opus, multitrack) into MoQ right on your edge using [`moq-rtmp`](https://github.com/moq-dev/moq/tree/main/rs/moq-rtmp), sending QUIC over the WAN instead of TCP.
-- **Verbatim RTMP(S) forwarding**: relays audio, video, `onMetaData`, captions (`onCaptionInfo`), cue points, E-RTMP multitrack, and stream key queries (e.g. `?priority=1`) untouched (no remuxing or transcoding).
+- **Verbatim RTMP(S) forwarding**: relays audio, video, `onMetaData`, captions (`onCaptionInfo`), cue points, E-RTMP multitrack, and stream key queries (e.g. `?priority=1`) unchanged except for OBS’s reserved `clientConfigId` parameter.
 - **Per-broadcaster routing**: choose which broadcasters go to MoQ, RTMP, or both via an HTTP routing webhook or static TOML config.
 - **Failure isolation**: every destination runs on its own task with a bounded queue. If MoQ degrades or goes down, the broadcaster's RTMP connection and any RTMP leg keep streaming uninterrupted while MoQ reconnects with jittered exponential backoff.
 - **Zero-disconnect break-glass & active-standby failover**: `moq-ingest` caches each stream's latest `onMetaData` and video/audio sequence headers. Standby targets stay dormant (zero duplicate ingest cost) and can be **hot-attached mid-stream** on the next video keyframe (~1-2 s), either automatically after `failover_after_ms` or instantaneously via `POST /v1/break-glass`, without dropping a single broadcaster.
@@ -124,6 +124,60 @@ Confirm that media arrives, not only that the encoder connected:
 
 To compare MoQ and RTMP → HLS side by side locally with two active legs, run `nix develop .#demo --command just demo` from the repository root (see [demo/README.md](demo/README.md) and [demo/dual-active.toml](demo/dual-active.toml)).
 
+### OBS Studio 33 Enhanced Broadcasting
+
+Stock OBS 33+ can encode multiple resolutions locally and publish them over a single Enhanced-RTMP connection. Viewers can select a rendition in the MoQ catalog. RTMP(S) failover targets **must support Enhanced-RTMP multitrack** because forwarding preserves every tag.
+
+The configuration listener is disabled until you set `multitrack.bind`. Add this section alongside your normal routes and replace the public server address with your RTMPS endpoint.
+
+```toml
+[multitrack]
+bind = "127.0.0.1:8081"
+app = "live"
+ingest_urls = ["rtmps://ingest.example.com/live"]
+max_video_tracks = 3
+max_aggregate_bitrate_kbps = 12000
+```
+
+**Terminate HTTPS before this listener.** Bind to loopback or a private interface behind the proxy. Expose only this listener's `POST /v1/multitrack-config` and `GET /healthz`. Keep the admin API private and disable request and response body logging. Both the configuration POST and the subsequent RTMP publish carry a stream key. Use RTMPS for the media connection over the internet.
+
+The endpoint accepts up to 64 KiB of [GoLiveAPI](https://github.com/obsproject/obs-studio/blob/33.0.3/frontend/utility/models/multitrack-video.hpp) JSON. It resolves `authentication` against the configured `app` (default `live`) using the normal routes or routing webhook. Expect two authorizations per stream. The configuration request has `tc_url: null` and the HTTP peer address, often the reverse proxy. A denial returns HTTP 200 with `status.result = "error"` so OBS can display the message.
+
+- Set `ingest_urls` to one public base URL per supported scheme, each ending in exactly `/<app>`. OBS supplies the key for `/{stream_key}`. Advertise both `rtmps://` and `rtmp://` only if both are available.
+- The built-in generator picks an H.264 encoder from the reported OS and GPU, falling back to x264 for unknown hardware. It uses CBR, a two-second GOP and no B-frames. It scales down from the first output canvas (default 1920×1080 at 30 fps). The limits above are the defaults. OBS can request fewer video tracks (server range 1–10) or a lower total bitrate in Kbps. Each live or requested VOD AAC track reserves 128 Kbps before video allocation.
+- To supply your own complete configuration, set `config_webhook_url` to a trusted HTTPS endpoint under `[multitrack]`. Then `ingest_urls` is optional. The webhook receives the full POST after authorization, uses `[webhook].bearer_token` if set and must return a GoLiveAPI configuration within 64 KiB. It owns encoder selection and budgeting. The server checks the response, refuses redirects and waits at most `min(webhook.timeout_ms, 4000)` ms within a four-second total routing and configuration deadline. Failures produce an OBS error. A nonempty `meta.config_id` makes OBS append `clientConfigId` to the key. Ingest removes only that parameter before routing and interpolation, preserving other query parameters.
+
+#### Listed service and automatic configuration
+
+For a platform listed in OBS (`rtmp_common`), configure its `multitrack_video_configuration_url` or launch OBS with the override **every time** you use this profile.
+
+```sh
+obs --config-url https://config.example.com/v1/multitrack-config
+```
+
+Under **Settings → Stream**, choose **Show All → Amazon IVS** and **Server → Auto (RTMPS, Recommended)** for the example above. For a private plaintext RTMP test, use **Auto (RTMP)** or **Twitch → Auto (Recommended)** with an `rtmp://` endpoint. OBS filters the returned endpoints by the selected scheme. Enable Multitrack Video (called Enhanced Broadcasting on Twitch), then enter your own ingest key.
+
+**Never select a third-party regional server.** A specific server overrides the returned URL and receives your stream key. Without the launch override, the listed service can also receive your key during configuration. Cancel any fallback to regular streaming and use a separate profile for testing.
+
+#### Custom service and one-time configuration
+
+OBS 33 skips the configuration download for `rtmp_custom`, even with `--config-url`. For **Service → Custom**, set **Server** to your own `rtmps://ingest.example.com/live` and enter your key. Fetch the JSON once with Bash, jq and curl. This example requests x264 with the default canvas. Match the canvas and frame rate to your profile. To request hardware encoding, include `capabilities.system.name` and `capabilities.gpu` with the OBS adapter's numeric `vendor_id`.
+
+```bash
+read -rs -p 'Ingest key: ' key
+printf '%s' "$key" | jq -Rs '{
+  service:"Custom", schema_version:"2025-01-25", authentication:.,
+  client:{name:"obs-studio",version:"33",supported_codecs:["h264"]},
+  capabilities:{system:{name:"Linux"},gpu:[]},
+  preferences:{maximum_aggregate_bitrate:8000,audio_channels:2,
+    canvases:[{width:1920,height:1080,framerate:{numerator:30,denominator:1}}]}
+}' | curl -fsS --json @- https://config.example.com/v1/multitrack-config |
+  jq -e 'select(.status.result == "success" and all(.ingest_endpoints[]; .authentication == null))'
+unset key
+```
+
+Paste the successful JSON into **Settings → Stream → Enable Multitrack Video → Enable Config Override → Config Override (JSON)**. OBS saves and logs custom overrides, so never paste a configuration containing credentials. Fetch a fresh configuration after changing the encoder, resolution, frame rate or bandwidth settings.
+
 If something fails, see [Troubleshooting](../docs/troubleshooting.md#moq-ingest-problems).
 
 ## Command Line
@@ -135,6 +189,7 @@ Flags override the config file. [`config.example.toml`](config.example.toml) lis
 | `-c`, `--config <FILE>` | `MOQ_INGEST_CONFIG` | TOML config file |
 | `--rtmp-bind <ADDR>` | `MOQ_INGEST_RTMP_BIND` | RTMP(S) listener (default `0.0.0.0:1935`) |
 | `--admin-bind <ADDR>` | `MOQ_INGEST_ADMIN_BIND` | Admin API listener (default `127.0.0.1:8080`) |
+| `--multitrack-bind <ADDR>` | `MOQ_INGEST_MULTITRACK_BIND` | Optional OBS Enhanced Broadcasting config listener |
 | `--admin-token <TOKEN>` | `MOQ_INGEST_ADMIN_TOKEN` | Bearer token for `/v1/*` and `/metrics` |
 | `--log-json[=true\|false]` | `MOQ_INGEST_LOG_JSON` | Log as JSON |
 | `--check-config` | | Validate the config and exit |
@@ -216,7 +271,7 @@ Set the provider key with `stream_key`, or omit it and append the key to `url` (
 
 ## Break-Glass & Admin API
 
-All `/v1/*` and `/metrics` endpoints require `Authorization: Bearer <admin.token>` when configured. `/healthz` stays open for load balancer health probes. Stream keys and `?jwt=` query strings are redacted from every response and log line.
+On the admin listener, all `/v1/*` and `/metrics` endpoints require `Authorization: Bearer <admin.token>` when configured. `/healthz` stays open for load balancer health probes. Stream keys and `?jwt=` query strings are redacted from every response and log line.
 
 | Endpoint | Description |
 | --- | --- |

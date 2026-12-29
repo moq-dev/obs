@@ -338,7 +338,7 @@ struct DormantTarget {
 pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	let peer = publish.peer();
 	let app = publish.app().to_string();
-	let stream_key = publish.stream_key().to_string();
+	let stream_key = strip_client_config_id(publish.stream_key());
 	let tc_url = publish.tc_url().map(ToOwned::to_owned);
 
 	let mut shutdown_rx = rt.shutdown_rx.clone();
@@ -641,6 +641,24 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	drains.join_all().await;
 	let _ = done_tx.send(());
 	tracing::debug!(%stream_id, "RTMP ingest targets drained");
+}
+
+// OBS adds this routing-independent field for a nonempty GoLive config_id.
+// Keep the raw encoding, order, duplicates and empty values of the user's query.
+fn strip_client_config_id(key: &str) -> String {
+	let Some((base, query)) = key.split_once('?') else {
+		return key.into();
+	};
+	let mut result = base.to_owned();
+	let mut separator = '?';
+	for item in query.split('&') {
+		if item.split('=').next() != Some("clientConfigId") {
+			result.push(separator);
+			result.push_str(item);
+			separator = '&';
+		}
+	}
+	result
 }
 
 async fn all_running_unhealthy(running: &HashMap<String, RunningTarget>) -> bool {

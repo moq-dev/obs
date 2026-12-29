@@ -10,6 +10,7 @@ fn unknown_keys_are_errors_at_every_level() {
 		("[failover]", "failover_after"),
 		("[moq]", "tls_disable_verification"),
 		("[webhook]", "route-url"),
+		("[multitrack]", "max_tracks"),
 		("[[routes]]", "streamkey"),
 		("[[routes]]\nstream_key = '*'\n[[routes.targets]]", "streamkey"),
 		("[[routes]]\nstream_key = '*'\n[[routes.targets]]", "required"),
@@ -17,6 +18,42 @@ fn unknown_keys_are_errors_at_every_level() {
 		let error = toml::from_str::<Config>(&format!("{section}\n{typo} = 'typo'")).unwrap_err();
 		assert!(error.message().contains(&format!("unknown field `{typo}`")), "{error}");
 	}
+}
+
+#[test]
+fn multitrack_validation_requires_matching_urls_and_limits() {
+	for entry in [
+		"max_video_tracks = 0",
+		"max_video_tracks = 11",
+		"max_aggregate_bitrate_kbps = 0",
+		"app = 'bad app'",
+		"app = 'live/extra'",
+		"app = ''",
+		"config_webhook_url = 'rtmp://host/live'",
+		"ingest_urls = ['rtmp:///live']",
+		"ingest_urls = ['rtmp://host/live/key']",
+		"ingest_urls = ['rtmp://host/live?password=x']",
+		"ingest_urls = ['rtmp://user@host/live']",
+		"ingest_urls = ['rtmp://host//live']",
+	] {
+		let config: Config = toml::from_str(&format!("[multitrack]\n{entry}")).unwrap();
+		assert!(config.validate().is_err(), "{entry}");
+	}
+	assert!(toml::from_str::<Config>("multitrack.ingest_urls = ['rtmp://example.org/live ']").is_err());
+	let mut config = Config::default();
+	config.multitrack.bind = Some("127.0.0.1:8081".parse().unwrap());
+	assert!(config.validate().unwrap_err().to_string().contains("ingest_urls"));
+	config.multitrack.ingest_urls = vec!["rtmps://example.test/live".parse().unwrap()];
+	config.validate().unwrap();
+	config
+		.multitrack
+		.ingest_urls
+		.push("rtmps://other.test/live".parse().unwrap());
+	assert!(config.validate().unwrap_err().to_string().contains("duplicate schemes"));
+	config.multitrack.ingest_urls = vec!["rtmps://example.test/other".parse().unwrap()];
+	assert!(config.validate().unwrap_err().to_string().contains("matching"));
+	config.multitrack.ingest_urls = vec!["https://example.test/live".parse().unwrap()];
+	assert!(config.validate().unwrap_err().to_string().contains("rtmp://"));
 }
 
 #[test]

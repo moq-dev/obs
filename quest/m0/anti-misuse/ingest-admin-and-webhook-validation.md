@@ -71,4 +71,3 @@ Public API: breaking (HTTP `POST /v1/break-glass` rejects unknown fields, `updat
 ## Related
 
 - [Enforce fail-closed moq-ingest static config, template interpolation, and target URL rules](/quest/m0/anti-misuse/ingest-config-and-url-validation.md) - parallel `ingest/` quest covering TOML static routes, interpolation, and URL credential validation
-- [Serve OBS Enhanced Broadcasting (Multitrack Video) config from moq-ingest](/quest/m1/ingest-enhanced-broadcasting.md) - active PR #200 calls `Router::resolve`; strict `RouteDecision` validation protects it automatically

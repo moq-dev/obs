@@ -70,4 +70,3 @@ Public API: breaking (stricter `Config::validate()`, `Destination::resolve_moq()
 ## Related
 
 - [Make moq-ingest admin API and routing webhook fail closed on invalid payloads](/quest/m0/anti-misuse/ingest-admin-and-webhook-validation.md) - parallel `ingest/` quest covering HTTP admin and webhook JSON validation
-- [Serve OBS Enhanced Broadcasting (Multitrack Video) config from moq-ingest](/quest/m1/ingest-enhanced-broadcasting.md) - active PR #200 touches `ingest/src/config.rs`, `lib.rs`, and `main.rs`

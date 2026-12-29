@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod config;
 pub mod metrics;
+mod multitrack;
 pub mod router;
 mod sink;
 pub mod stream;
@@ -28,6 +29,7 @@ use crate::target::TargetRole;
 pub struct RunningServer {
 	pub rtmp_addr: std::net::SocketAddr,
 	pub admin_addr: std::net::SocketAddr,
+	pub multitrack_addr: Option<std::net::SocketAddr>,
 	pub router: Arc<Router>,
 	pub registry: Arc<StreamRegistry>,
 	pub metrics: Arc<Metrics>,
@@ -43,7 +45,7 @@ impl RunningServer {
 	}
 }
 
-/// Bind listeners and start both the RTMP(S) ingest server and the HTTP Admin / Break-Glass API.
+/// Bind RTMP(S), the private admin API and the optional public OBS configuration listener.
 pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 	config.validate()?;
 	if config.webhook.route_url.is_none() && config.routes.is_empty() {
@@ -108,8 +110,8 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 	let metrics = Arc::new(Metrics::default());
 	let router = Router::configured(
 		config.routes,
-		config.webhook,
-		http,
+		config.webhook.clone(),
+		http.clone(),
 		config.rtmp.max_streams,
 		metrics.clone(),
 	);
@@ -127,6 +129,24 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 		metrics: metrics.clone(),
 		token: config.admin.token.clone(),
 	});
+	let multitrack = if let Some(bind) = config.multitrack.bind {
+		let listener = TcpListener::bind(bind)
+			.await
+			.with_context(|| format!("failed to bind multitrack listener on {bind}"))?;
+		let app = multitrack::router(router.clone(), config.multitrack, config.webhook, http);
+		Some((listener, app))
+	} else {
+		None
+	};
+	let multitrack_addr = multitrack
+		.as_ref()
+		.map(|(listener, _)| listener.local_addr())
+		.transpose()?;
+	if let Some(addr) = multitrack_addr
+		&& !addr.ip().is_loopback()
+	{
+		tracing::warn!(%addr, "multitrack listener outside loopback carries stream keys over plain HTTP, terminate HTTPS at a trusted proxy");
+	}
 
 	let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 	let runtime = Runtime {
@@ -140,8 +160,8 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 		origin_pool,
 	};
 	let mut admin_shutdown = shutdown_rx.clone();
-
-	tracing::info!(%rtmp_addr, %admin_addr, "moq-ingest listening");
+	let mut multitrack_shutdown = shutdown_rx.clone();
+	tracing::info!(%rtmp_addr, %admin_addr, ?multitrack_addr, "moq-ingest listening");
 
 	let join = tokio::spawn(async move {
 		let mut sessions = JoinSet::new();
@@ -152,6 +172,18 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 				})
 				.await;
 		});
+		if let Some((listener, app)) = multitrack {
+			sessions.spawn(async move {
+				let _ = axum::serve(
+					listener,
+					app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+				)
+				.with_graceful_shutdown(async move {
+					let _ = multitrack_shutdown.changed().await;
+				})
+				.await;
+			});
+		}
 
 		loop {
 			tokio::select! {
@@ -209,6 +241,7 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 	Ok(RunningServer {
 		rtmp_addr,
 		admin_addr,
+		multitrack_addr,
 		router,
 		registry,
 		metrics,

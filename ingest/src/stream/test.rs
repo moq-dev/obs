@@ -74,3 +74,20 @@ async fn disconnect_and_shutdown_abort_a_full_queue_without_waiting_for_the_writ
 		assert_eq!(start.elapsed(), Duration::ZERO);
 	}
 }
+
+#[test]
+fn strips_only_obs_config_id_without_reencoding_the_key() {
+	for (key, expected) in [
+		("key", "key"),
+		("key?", "key?"),
+		("key?clientConfigId=test-id", "key"),
+		("key?clientConfigId&priority=1&clientConfigId=2", "key?priority=1"),
+		("key?a=+%2F&clientConfigId=id&b=&a=2", "key?a=+%2F&b=&a=2"),
+		(
+			"key?x=clientConfigId&clientConfigId2=3",
+			"key?x=clientConfigId&clientConfigId2=3",
+		),
+	] {
+		assert_eq!(strip_client_config_id(key), expected);
+	}
+}

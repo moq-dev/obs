@@ -1,0 +1,342 @@
+use super::*;
+use crate::config::Config;
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Redirect};
+use std::io::Write;
+use tokio::net::TcpListener;
+
+struct SharedWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+impl Write for SharedWriter {
+	fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+		self.0.lock().unwrap().extend_from_slice(bytes);
+		Ok(bytes.len())
+	}
+	fn flush(&mut self) -> std::io::Result<()> {
+		Ok(())
+	}
+}
+
+fn config() -> Config {
+	toml::from_str(
+		r#"
+		rtmp.bind = "127.0.0.1:0"
+		admin.bind = "127.0.0.1:0"
+		admin.token = "private"
+		[multitrack]
+		bind = "127.0.0.1:0"
+		app = "studio"
+		ingest_urls = ["rtmps://example.org/studio", "rtmp://example.org/studio"]
+		[[routes]]
+		app = "studio"
+		stream_key = "input-secret"
+		targets = [{ id = "relay", kind = "moq", url = "https://example.org/show" }]
+	"#,
+	)
+	.unwrap()
+}
+
+fn request() -> Value {
+	json!({
+		"service": "IVS", "schema_version": "2025-01-25", "authentication": "input-secret",
+		"client": {"name": "obs-studio", "version": "33.0.3", "supported_codecs": ["h264", "av1"]},
+		"capabilities": {"cpu": {"physical_cores": 8}, "memory": {"free": 1234},
+			"system": {"name": "Windows", "armEmulation": false},
+			"gpu": [{"vendor_id": 32902}, {"vendor_id": 4318, "future": "field"}]},
+		"preferences": {
+			"maximum_aggregate_bitrate": 8000, "maximum_video_tracks": null, "composition_gpu_index": 1,
+			"audio_samples_per_sec": 48000, "audio_channels": 6, "vod_track_audio": false,
+			"canvases": [{"width": 1920, "height": 1080, "canvas_width": 3840, "canvas_height": 2160,
+				"framerate": {"numerator": 60000, "denominator": 1001}}]
+		},
+		"future": true
+	})
+}
+
+#[test]
+fn selects_encoders_for_obs_platforms() {
+	for (os, vendor, expected) in [
+		("Windows", 0x10de, "obs_nvenc_h264_tex"),
+		("Windows", 0x1002, "h264_texture_amf"),
+		("Windows", 0x8086, "obs_qsv11_v2"),
+		("macOS", 0x106b, "com.apple.videotoolbox.videoencoder.ave.avc"),
+		("Linux-based distribution", 0x10de, "obs_nvenc_h264_tex"),
+		("Linux", 0x1002, "ffmpeg_vaapi_tex"),
+		("Linux", 0x8086, "ffmpeg_vaapi_tex"),
+		("other", 0x8086, "ffmpeg_vaapi_tex"),
+		("Windows", 0xffff, "obs_x264"),
+	] {
+		let capabilities = Capabilities {
+			system: System { name: os.into() },
+			gpu: Some(vec![Gpu { vendor_id: vendor }]),
+			..Default::default()
+		};
+		assert_eq!(select_encoder(&capabilities, None), expected);
+		let encoder = settings(expected, 4000);
+		assert_eq!(encoder["rate_control"], "CBR");
+		assert_eq!(encoder["bf"], 0);
+		assert_eq!(encoder["keyint_sec"], 2);
+		assert_eq!(encoder["repeat_headers"], true);
+		match expected {
+			VIDEOTOOLBOX => assert_eq!(encoder["bframes"], false),
+			"obs_nvenc_h264_tex" => assert_eq!(encoder["tune"], "ull"),
+			"obs_qsv11_v2" => assert_eq!(encoder["latency"], "ultra-low"),
+			"obs_x264" => assert_eq!(encoder["tune"], "zerolatency"),
+			_ => {}
+		}
+	}
+	assert_eq!(select_encoder(&Capabilities::default(), None), "obs_x264");
+}
+
+#[test]
+fn budgets_even_sizes_and_all_audio_at_boundaries() {
+	let mut server = config().multitrack;
+	for vod in [false, true] {
+		for tracks in [0, 1, 2, 3, 10, u32::MAX] {
+			for limit in [0, 128, 129, 177, 178, 228, 306, 8000, 12000, u64::MAX] {
+				for server_limit in [7100, u64::MAX] {
+					server.max_aggregate_bitrate_kbps = server_limit;
+					let prefs = Preferences {
+						maximum_aggregate_bitrate: Some(limit),
+						maximum_video_tracks: Some(tracks),
+						vod_track_audio: vod,
+						audio_channels: 0,
+						..Default::default()
+					};
+					let result = builtin_config(
+						&server,
+						PostData {
+							preferences: prefs,
+							..Default::default()
+						},
+					);
+					let budget = limit.min(server_limit);
+					if tracks == 0 || budget < (if vod { 256 } else { 128 }) + 50 {
+						assert!(result.is_err());
+						continue;
+					}
+					let config = result.unwrap();
+					let videos = config.encoder_configurations;
+					assert_eq!(videos[0].height, 1080);
+					assert_eq!(videos[0].framerate.unwrap().numerator, 30);
+					assert!(videos.len() <= tracks.min(3) as usize);
+					assert!(videos.windows(2).all(|pair| pair[0].height > pair[1].height));
+					let audio = config.audio_configurations;
+					assert_eq!(audio.live[0].channels, 1);
+					assert_eq!(audio.vod.is_some(), vod);
+					let mut sum = 0;
+					for track in audio.live.into_iter().chain(audio.vod.into_iter().flatten()) {
+						sum += track.settings["bitrate"].as_u64().unwrap();
+					}
+					for video in videos {
+						let kbps = video.settings["bitrate"].as_u64().unwrap();
+						assert!(kbps >= 50);
+						sum += kbps;
+					}
+					assert!(sum <= budget);
+				}
+			}
+		}
+	}
+}
+
+async fn post_config(server: &crate::RunningServer, data: Value) -> Value {
+	let url = format!("http://{}/v1/multitrack-config", server.multitrack_addr.unwrap());
+	let response = reqwest::Client::new().post(url).json(&data).send().await.unwrap();
+	assert_eq!(response.status(), StatusCode::OK);
+	assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+	response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn public_listener_authenticates_and_limits_requests_separately_from_admin() {
+	let server = crate::start(config()).await.unwrap();
+	let base = format!("http://{}", server.multitrack_addr.unwrap());
+	let http = reqwest::Client::new();
+	assert_eq!(
+		http.get(format!("{base}/healthz")).send().await.unwrap().status(),
+		StatusCode::OK
+	);
+	assert_eq!(
+		http.get(format!("{base}/metrics")).send().await.unwrap().status(),
+		StatusCode::NOT_FOUND
+	);
+	assert_eq!(
+		http.post(format!("http://{}/v1/multitrack-config", server.admin_addr))
+			.json(&request())
+			.send()
+			.await
+			.unwrap()
+			.status(),
+		StatusCode::NOT_FOUND
+	);
+	let mut raw = request();
+	let config = post_config(&server, raw.clone()).await;
+	assert_eq!(config["status"]["result"], "success");
+	assert_eq!(
+		config["meta"],
+		json!({"service":"IVS","schema_version":"2025-01-25","config_id":""})
+	);
+	assert_eq!(
+		config["ingest_endpoints"],
+		json!([
+			{"protocol":"RTMPS","url_template":"rtmps://example.org/studio/{stream_key}"},
+			{"protocol":"RTMP","url_template":"rtmp://example.org/studio/{stream_key}"}
+		])
+	);
+	assert_eq!(
+		config["audio_configurations"],
+		json!({"live":[{"track_id":0,"codec":"aac","channels":2,"settings":{"bitrate":128}}]})
+	);
+	let videos = config["encoder_configurations"].as_array().unwrap();
+	assert_eq!(videos.len(), 3);
+	let mut sum = 128;
+	for (video, (width, height)) in videos.iter().zip([(1920, 1080), (1280, 720), (852, 480)]) {
+		assert_eq!(video["width"], width);
+		assert_eq!(video["height"], height);
+		assert_eq!(video["type"], "obs_nvenc_h264_tex");
+		assert_eq!(video["framerate"], raw["preferences"]["canvases"][0]["framerate"]);
+		sum += video["settings"]["bitrate"].as_u64().unwrap();
+	}
+	assert!((7998..=8000).contains(&sum)); // at most two Kbps lost by flooring three shares
+	assert!(!config.to_string().contains("input-secret"));
+	for key in ["", " ", "denied-secret"] {
+		raw["authentication"] = json!(key);
+		let error = post_config(&server, raw.clone()).await;
+		assert_eq!(error["status"]["result"], "error");
+		assert!(!error.to_string().contains("denied-secret"));
+	}
+	let oversized = http
+		.post(format!("{base}/v1/multitrack-config"))
+		.json(&json!({"extra":"x".repeat(65536)}))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+	server.shutdown().await;
+}
+
+#[tokio::test]
+async fn webhook_preserves_extensions_and_never_logs_credentials_or_follows_redirects() {
+	// Tracing caches callsite interest process-wide. Isolate registration from
+	// other tests that start the same server without a subscriber.
+	if std::env::var_os("INGEST_LOG_TEST_CHILD").is_none() {
+		let status = std::process::Command::new(std::env::current_exe().unwrap())
+			.args([
+				"--exact",
+				"multitrack::test::webhook_preserves_extensions_and_never_logs_credentials_or_follows_redirects",
+			])
+			.env("INGEST_LOG_TEST_CHILD", "1")
+			.status()
+			.unwrap();
+		assert!(status.success());
+		return;
+	}
+	let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+	let writer = logs.clone();
+	let subscriber = tracing_subscriber::fmt()
+		.with_max_level(tracing::Level::DEBUG)
+		.with_writer(move || SharedWriter(writer.clone()))
+		.finish();
+	let _guard = tracing::subscriber::set_default(subscriber);
+	let mut cfg = config();
+	let mut reply = json!(builtin_config(&cfg.multitrack, PostData::deserialize(request()).unwrap()).unwrap());
+	reply["meta"]["config_id"] = json!("test-id");
+	reply["ingest_endpoints"][0]["authentication"] = json!("output-secret");
+	reply["encoder_configurations"][0]["gpu_scale_type"] = json!("OBS_SCALE_AREA");
+	let expected = reply.clone();
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let app = AxumRouter::new()
+		.route(
+			"/route",
+			post(async |Json(body): Json<Value>| {
+				assert_eq!(body["app"], "studio");
+				assert!(body["peer"].as_str().unwrap().starts_with("127.0.0.1:"));
+				if body["stream_key"] == "input-secret" {
+					return (StatusCode::FORBIDDEN, Json(json!({})));
+				}
+				(StatusCode::OK, Json(json!({"allow":true})))
+			}),
+		)
+		.route(
+			"/config",
+			post(move |headers: HeaderMap, Json(body): Json<Value>| {
+				let mut reply = reply.clone();
+				async move {
+					assert_eq!(headers["authorization"], "Bearer hook-secret");
+					match body["authentication"].as_str().unwrap() {
+						"allowed-secret" => {
+							let mut expected = request();
+							expected["authentication"] = json!("allowed-secret");
+							assert_eq!(body, expected);
+						}
+						"redirect" => return Redirect::temporary("/leak").into_response(),
+						"upstream" => return StatusCode::BAD_GATEWAY.into_response(),
+						"bad" => reply["ingest_endpoints"][0]["url_template"] = json!("https://example.org/secret"),
+						"error" => reply = json!({"status":{"result":"error","html_en_us":"Service offline"}}),
+						_ => panic!("unexpected delegation"),
+					}
+					Json(reply).into_response()
+				}
+			}),
+		)
+		.route(
+			"/leak",
+			post(async || Json(json!({"status":{"result":"error","html_en_us":"redirect followed"}}))),
+		);
+	let webhook = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	cfg.webhook.route_url = Some(format!("{url}/route").parse().unwrap());
+	cfg.webhook.bearer_token = Some("hook-secret".into());
+	cfg.webhook.fallback_to_static = true;
+	cfg.multitrack.ingest_urls.clear();
+	cfg.multitrack.config_webhook_url = Some(format!("{url}/config").parse().unwrap());
+	let server = crate::start(cfg).await.unwrap();
+	for key in ["allowed-secret", "input-secret", "redirect", "upstream", "bad", "error"] {
+		let mut raw = request();
+		raw["authentication"] = json!(key);
+		let reply = post_config(&server, raw).await;
+		if key == "allowed-secret" {
+			assert_eq!(reply, expected);
+		} else {
+			assert_eq!(reply["status"]["result"], "error");
+			let message = reply["status"]["html_en_us"].as_str().unwrap();
+			assert_ne!(message, "redirect followed");
+			if key == "error" {
+				assert_eq!(message, "Service offline");
+			}
+			if key == "input-secret" {
+				assert!(message.contains("rejected"));
+			}
+		}
+	}
+	server.shutdown().await;
+	webhook.abort();
+	let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+	assert!(logs.contains("moq-ingest listening"));
+	for secret in ["input-secret", "allowed-secret", "output-secret", "hook-secret"] {
+		assert!(!logs.contains(secret));
+	}
+}
+
+#[tokio::test]
+async fn slow_config_webhook_respects_both_deadlines() {
+	for (timeout_ms, expected) in [(1000, 1000), (9000, 4000)] {
+		let mut cfg = config();
+		cfg.webhook.timeout_ms = timeout_ms;
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		cfg.multitrack.config_webhook_url =
+			Some(format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap());
+		let server = crate::start(cfg).await.unwrap();
+		let task = tokio::spawn(async move {
+			let (_socket, _) = listener.accept().await.unwrap();
+			tokio::time::pause();
+			tokio::time::advance(Duration::from_millis(expected)).await;
+			std::future::pending::<()>().await;
+		});
+		let reply = post_config(&server, request()).await;
+		assert_eq!(reply["status"]["result"], "error");
+		task.abort();
+		tokio::time::resume();
+		server.shutdown().await;
+	}
+}

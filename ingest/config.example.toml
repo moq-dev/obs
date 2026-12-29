@@ -19,6 +19,16 @@ max_streams = 10000
 bind = "127.0.0.1:8080"
 token = "replace-with-a-strong-random-token"
 
+# Optional OBS Studio 33 Enhanced Broadcasting / Multitrack Video configuration API.
+# Keep this listener on loopback or behind an HTTPS-terminating proxy. Requests carry stream keys.
+# [multitrack]
+# bind = "127.0.0.1:8081"
+# app = "live"
+# ingest_urls = ["rtmps://ingest.example.com/live", "rtmp://ingest.example.com/live"]
+# max_video_tracks = 3
+# max_aggregate_bitrate_kbps = 12000
+# config_webhook_url = "https://api.example.com/obs/multitrack-config"
+
 [failover]
 # Timeout for dialing and handshaking an outbound MoQ or RTMP target.
 dial_timeout_ms = 5000

@@ -48,6 +48,7 @@ Each one ends by [checking that viewers receive the stream](#check-playback). If
 | OBS plugin | [Install `obs-moq`](plugin/README.md#install), then [Go Live from the dock](plugin/README.md#publish) |
 | Your web page sets up OBS | [`@moq/obs`](js/README.md#set-up-obs) |
 | Self-hosted RTMP(S) ingest | [`moq-ingest`](ingest/README.md#quickstart) |
+| Multiple renditions from stock OBS 33+ | [Enhanced Broadcasting](#enhanced-broadcasting) |
 
 The two below need the [`moq` CLI](https://doc.moq.dev/bin/cli):
 
@@ -91,6 +92,13 @@ OBS 30 and newer ship a built-in **WHIP** output.
 3. [Check playback](#check-playback).
 
 WebRTC contribution sends no B-frames, so it starts low-latency without encoder tuning. This example stays on localhost. For remote publishers, the HTTP listener only carries WHIP signaling: put a TLS-terminating proxy in front of it and make the gateway's UDP media port reachable (`--udp-bind`, plus `--public-addr` behind NAT), as the [gateway docs](https://doc.moq.dev/bin/webrtc) describe.
+
+### Enhanced Broadcasting
+
+OBS 33+ can encode several resolutions and send them over one Enhanced-RTMP connection. [Enable the dedicated `moq-ingest` listener](ingest/README.md#obs-studio-33-enhanced-broadcasting) behind HTTPS. Keep the admin API private.
+
+- For a listed service (`rtmp_common`), launch OBS with `--config-url https://config.example.com/v1/multitrack-config` every time. Choose **Amazon IVS → Auto (RTMPS, Recommended)** for an advertised `rtmps://` endpoint, or **Auto (RTMP)** for `rtmp://`. Enable Multitrack Video. A specific regional server overrides the endpoint and receives your key. Cancel any prompt to fall back to ordinary streaming.
+- For **Service → Custom**, enter your ingest server and key, then [fetch the configuration once with curl](ingest/README.md#obs-studio-33-enhanced-broadcasting). Paste the key-free JSON under **Settings → Stream → Enable Multitrack Video → Config Override**. OBS skips the download for Custom.
 
 ### Check playback
 
