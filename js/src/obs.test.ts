@@ -763,6 +763,170 @@ function created() {
 	return fake.log.filter((entry) => entry.type === "CreateInput").map((entry) => entry.data);
 }
 
+const guest = {
+	kind: "browser",
+	page: "https://moq.watch",
+	url: "https://cdn.kixel.ai/my-project",
+	broadcast: "live/guest.hang",
+} as const;
+
+test("stock OBS stages a Browser Source hidden with mixer audio and shuts it down when hidden", async () => {
+	obs({ plugin: false });
+	const client = await connect();
+	await client.addSource(guest);
+	expect(created()).toEqual([
+		{
+			sceneName: "Scene",
+			inputName: "MoQ live/guest.hang",
+			inputKind: "browser_source",
+			inputSettings: {
+				url: "https://moq.watch/my-project/live/guest.hang?obs=1&relay=https%3A%2F%2Fcdn.kixel.ai",
+				width: 1920,
+				height: 1080,
+				reroute_audio: true,
+				shutdown: true,
+			},
+			sceneItemEnabled: false,
+		},
+	]);
+	await expect(client.addSource({ kind: "moq", url: guest.url })).rejects.toThrow("MoQ plugin");
+	client.close();
+});
+
+test("browser upsert replaces the settings including the fragment, preserving visibility", async () => {
+	obs({ plugin: false });
+	const client = await connect();
+	const source = {
+		...guest,
+		page: new URL("https://watch.example:8443/"),
+		url: new URL("https://relay.example.com/a/prefix/my%2Dproject///"),
+		broadcast: "live/café+cam",
+	};
+	await client.addSource({
+		...source,
+		token: "secret+&=#",
+		width: 8,
+		height: 4096,
+		rerouteAudio: false,
+		shutdown: false,
+		enabled: true,
+	});
+	const name = "MoQ live/café+cam";
+	const url =
+		"https://watch.example:8443/my-project/live/caf%C3%A9%2Bcam?obs=1&relay=https%3A%2F%2Frelay.example.com%2Fa%2Fprefix";
+	expect(fake.inputs.get(name)?.settings).toEqual({
+		url: `${url}#jwt=secret%2B%26%3D%23`,
+		width: 8,
+		height: 4096,
+		reroute_audio: false,
+		shutdown: false,
+	});
+	await client.addSource({ ...source, upsert: true });
+	expect(fake.inputs.get(name)?.settings.url).toBe(url);
+	expect(fake.sceneItems.get("Scene")?.get(name)?.enabled).toBe(true);
+	expect(fake.log.some((entry) => entry.type === "GetInputDefaultSettings")).toBe(false);
+	client.close();
+});
+
+test("browser pages and unauthenticated relays allow HTTP on loopback", async () => {
+	obs({ plugin: false });
+	const client = await connect();
+	for (const host of ["localhost", "127.0.0.1", "[::1]"]) {
+		const page = `http://${host}:8080`;
+		const relay = `http://${host}:4443`;
+		await client.addSource({ ...guest, name: host, page, url: `${relay}/anon` });
+		expect(fake.inputs.get(host)?.settings.url).toBe(
+			`${page}/anon/live/guest.hang?obs=1&relay=${encodeURIComponent(relay)}`,
+		);
+	}
+	client.close();
+});
+
+test("rejects invalid Browser Source settings before any OBS request", async () => {
+	obs({ plugin: false });
+	const client = await connect();
+	fake.log = [];
+	// @ts-expect-error Browser Sources require the caller to choose a page.
+	await expect(client.addSource({ kind: "browser", url: guest.url, broadcast: guest.broadcast })).rejects.toThrow(
+		RangeError,
+	);
+	// @ts-expect-error A project alone cannot identify a broadcast.
+	await expect(client.addSource({ kind: "browser", page: guest.page, url: guest.url })).rejects.toThrow(RangeError);
+	for (const page of [
+		"",
+		"watch.example",
+		"http://watch.example",
+		"wss://watch.example",
+		"https://user:pass@watch.example",
+		"https://@watch.example",
+		"https:watch.example",
+		"https://watch.example/path",
+		"https://watch.example?x=1",
+		"https://watch.example#jwt=bad",
+		"https://watch.example?",
+		" https://watch.example",
+		"https://watch.example ",
+		"https://wat\nch.example",
+	]) {
+		await expect(client.addSource({ ...guest, page })).rejects.toThrow(RangeError);
+	}
+	for (const url of [
+		...["ws", "wss", "tls", "tcp", "unix", "moqt", "moql", "http"].map(
+			(scheme) => `${scheme}://relay.example:443/project`,
+		),
+		"https://relay.example",
+		"https://relay.example///",
+		"https://relay.example//project",
+		"https://relay.example/a//project",
+		"https://relay.example/%ff",
+		"https://user@relay.example/project",
+		`${guest.url}?jwt=bad`,
+		`${guest.url}?x=bad`,
+		`${guest.url}#bad`,
+		`${guest.url}#`,
+		` ${guest.url}`,
+		`${guest.url} `,
+		`${guest.url}/a b`,
+	]) {
+		await expect(client.addSource({ ...guest, url })).rejects.toThrow(RangeError);
+	}
+	for (const broadcast of ["", " ", "live/bad name", "/guest", "live/", "a//b", "a/../b", "."]) {
+		await expect(client.addSource({ ...guest, broadcast })).rejects.toThrow(RangeError);
+	}
+	for (const token of ["", " ", " token", "token "]) {
+		await expect(client.addSource({ ...guest, token })).rejects.toThrow(RangeError);
+	}
+	await expect(client.addSource({ ...guest, url: "http://localhost/anon", token: "secret" })).rejects.toThrow(
+		RangeError,
+	);
+	for (const size of [7, 4097, 20.5, Number.NaN]) {
+		await expect(client.addSource({ ...guest, width: size })).rejects.toThrow(RangeError);
+		await expect(client.addSource({ ...guest, height: size })).rejects.toThrow(RangeError);
+	}
+	expect(fake.log).toEqual([]);
+	client.close();
+});
+
+test("OBS without CEF reports the missing Browser Source before touching the scene", async () => {
+	obs({ browser: false });
+	const client = await connect();
+	fake.log = [];
+	await expect(client.addSource(guest)).rejects.toThrow("browser_source");
+	expect(fake.log).toEqual([]);
+	client.close();
+});
+
+test("browser upsert refuses to replace native MoQ and other inputs", async () => {
+	obs();
+	const client = await connect();
+	for (const inputKind of ["moq_source", "v4l2_input"]) {
+		fake.inputs.set("Guest", { inputKind, settings: {} });
+		await expect(client.addSource({ ...guest, name: "Guest", upsert: true })).rejects.toThrow("non-Browser");
+	}
+	expect(fake.log.some((entry) => entry.type === "SetInputSettings")).toBe(false);
+	client.close();
+});
+
 test("stages a MoQ Source off-air in the program scene", async () => {
 	obs();
 	const client = await connect();

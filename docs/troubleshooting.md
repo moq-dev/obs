@@ -154,7 +154,8 @@ Once connected:
 | `token must not be blank or padded` | Pass a non-empty token without leading or trailing whitespace. Cleartext relay schemes cannot carry bearer tokens. |
 | `RTMP server URL` | Use an `rtmp:` or `rtmps:` URL with a hostname and no `#fragment`. |
 | `RequestError` with code 601 | A source with that name exists. Pass another `name`, or `upsert: true`. |
-| `refusing to overwrite non-MoQ source` | `upsert: true` matched an existing source that is not a `moq_source`. Pass another `name`. |
+| `OBS Browser Source (browser_source) is unavailable` | Install an OBS build with browser support (CEF). Some Linux packages omit it. See [guest setup](../README.md#bring-in-a-guest). |
+| `refusing to overwrite non-MoQ source` or `refusing to overwrite non-Browser source` | `upsert: true` matched a different input kind. Pass another `name`. |
 | `Turn on Studio Mode in OBS to add a source to the preview scene` | Turn on Studio Mode, or add the source to the program scene. |
 | `OBS stopped the stream before it went live`, `OBS did not go live within 30 s` | The stream failed inside OBS. Check **Help → Log Files** and [connection problems](#the-connection-fails-or-keeps-reconnecting). |
 

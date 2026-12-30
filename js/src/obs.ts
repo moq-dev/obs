@@ -130,14 +130,10 @@ export interface Stats {
 	};
 }
 
-/** A MoQ Source to add to a scene. */
-export interface Source {
-	/** The relay URL. */
-	url: string | URL;
-	/** The broadcast path to play. Defaults to empty, the relay URL's own broadcast. */
-	broadcast?: string;
-	/** Optional bearer token for the relay, stored separately from the source URL. */
-	token?: string;
+/** A native MoQ Source (the default) or a stock OBS Browser Source. */
+export type Source = MoqSource | BrowserSource;
+
+interface SourceOptions {
 	/**
 	 * The source's name in OBS. Defaults to `MoQ <broadcast>`, or `MoQ <host>` without a broadcast,
 	 * never including the URL's path or query, which may carry credentials.
@@ -150,8 +146,38 @@ export interface Source {
 	scene?: SceneTarget;
 	/** New scene items default to hidden. Existing items keep their visibility if omitted. */
 	enabled?: boolean;
-	/** Replace a same-named MoQ source's settings across all scenes and add it to this scene if missing. */
+	/** Replace a same-named source's settings across all scenes if its kind matches and add it to this scene if missing. */
 	upsert?: boolean;
+}
+
+interface MoqSource extends SourceOptions {
+	kind?: "moq";
+	/** The relay URL. */
+	url: string | URL;
+	/** The broadcast path to play. Defaults to empty, the relay URL's own broadcast. */
+	broadcast?: string;
+	/** Optional bearer token for the relay, stored separately from the source URL. */
+	token?: string;
+}
+
+interface BrowserSource extends SourceOptions {
+	kind: "browser";
+	/** The watch page origin. It is required so callers choose which origin receives the URL fragment. */
+	page: string | URL;
+	/** The HTTP(S) relay URL, including its project path segment. */
+	url: string | URL;
+	/** The broadcast path to play. */
+	broadcast: string;
+	/** Watch JWT. The page can read it from the Browser Source URL fragment. */
+	token?: string;
+	/** Browser viewport width. Defaults to 1920. */
+	width?: number;
+	/** Browser viewport height. Defaults to 1080. */
+	height?: number;
+	/** Route page audio to the OBS mixer. Defaults to true. */
+	rerouteAudio?: boolean;
+	/** Stop pulling while hidden. Defaults to true. */
+	shutdown?: boolean;
 }
 
 /** The scene an added source targets. Objects address literal scene names. */
@@ -227,7 +253,7 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 		return makeObs(
 			session,
 			{ obs: version.obsVersion, websocket: version.obsWebSocketVersion },
-			kinds.inputKinds.includes("moq_source"),
+			kinds.inputKinds,
 			status.outputActive ? (status.outputReconnecting ? "reconnecting" : "live") : "stopped",
 		);
 	} catch (error) {
@@ -240,7 +266,7 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 }
 
 // Builds an `Obs` for `connect`, which the private constructor otherwise keeps out of reach.
-let makeObs: (session: Session, version: Version, plugin: boolean, stream: StreamState) => Obs;
+let makeObs: (session: Session, version: Version, inputKinds: string[], stream: StreamState) => Obs;
 
 /** A connection to the OBS on this machine. */
 export class Obs {
@@ -256,8 +282,9 @@ export class Obs {
 
 	/** The OBS and obs-websocket versions. */
 	readonly version: Version;
-	/** Whether OBS loaded the MoQ plugin, which `moq` destinations and {@link addSource} need. */
+	/** Whether OBS loaded the MoQ plugin, required for native MoQ sources and destinations. */
 	readonly plugin: boolean;
+	readonly #browser: boolean;
 	/** The stream output's state, following OBS as it changes. */
 	readonly stream: Getter<StreamState>;
 	/** The stream's counters, refreshed every second while it runs, `undefined` otherwise. */
@@ -266,13 +293,14 @@ export class Obs {
 	readonly closed: GetPromise<Error | null>;
 
 	static {
-		makeObs = (session, version, plugin, stream) => new Obs(session, version, plugin, stream);
+		makeObs = (session, version, inputKinds, stream) => new Obs(session, version, inputKinds, stream);
 	}
 
-	private constructor(session: Session, version: Version, plugin: boolean, stream: StreamState) {
+	private constructor(session: Session, version: Version, inputKinds: string[], stream: StreamState) {
 		this.#session = session;
 		this.version = version;
-		this.plugin = plugin;
+		this.plugin = inputKinds.includes("moq_source");
+		this.#browser = inputKinds.includes("browser_source");
 		this.#stream = new Signal(stream);
 		this.stream = this.#stream;
 		this.stats = this.#stats;
@@ -491,29 +519,39 @@ export class Obs {
 		await this.#transition("StopStream", "STOPPED");
 	}
 
-	/** Adds a MoQ Source playing `source.broadcast` to a scene. New items default to hidden. */
+	/** Adds a native MoQ or Browser Source to a scene. New items default to hidden. */
 	async addSource(source: Source): Promise<void> {
 		validateSource(source);
-		this.#requirePlugin();
-		if (source.token !== undefined) {
-			const defaults = SourceDefaults.parse(
-				await this.#session.request("GetInputDefaultSettings", { inputKind: "moq_source" }),
-			);
-			if (defaults.defaultInputSettings.bearer_token === undefined)
-				throw new Error("Update the MoQ Source plugin to use a bearer token");
-		}
 		const broadcast = source.broadcast ?? "";
+		const browser = source.kind === "browser";
+		const inputKind = browser ? "browser_source" : "moq_source";
+		const inputSettings = browser
+			? browserSettings(source)
+			: { url: String(source.url), broadcast, bearer_token: source.token ?? "" };
+		if (browser) {
+			if (!this.#browser)
+				throw new Error(
+					"OBS Browser Source (browser_source) is unavailable. Install OBS with browser support.",
+				);
+		} else {
+			this.#requirePlugin();
+			if (source.token !== undefined) {
+				const defaults = SourceDefaults.parse(
+					await this.#session.request("GetInputDefaultSettings", { inputKind }),
+				);
+				if (defaults.defaultInputSettings.bearer_token === undefined)
+					throw new Error("Update the MoQ Source plugin to use a bearer token");
+			}
+		}
 		const sceneName = await this.#scene(source.scene);
 		// The host alone: a relay URL's path or query may carry a token, and names show in screenshots.
-		// Parsed only when needed for the default name. Validation above rejects unparseable URLs.
 		const inputName =
 			source.name ?? (broadcast ? `MoQ ${broadcast}` : `MoQ ${URL.parse(source.url)?.host ?? ""}`.trimEnd());
-		const inputSettings = { url: String(source.url), broadcast, bearer_token: source.token ?? "" };
 		try {
 			await this.#session.request("CreateInput", {
 				sceneName,
 				inputName,
-				inputKind: "moq_source",
+				inputKind,
 				inputSettings,
 				sceneItemEnabled: source.enabled ?? false,
 			});
@@ -523,8 +561,9 @@ export class Obs {
 		}
 
 		// Names and settings are shared across scenes. Visibility belongs to the scene item.
-		const { inputKind } = InputSettings.parse(await this.#session.request("GetInputSettings", { inputName }));
-		if (inputKind !== "moq_source") throw new Error(`refusing to overwrite non-MoQ source "${inputName}"`);
+		const existing = InputSettings.parse(await this.#session.request("GetInputSettings", { inputName }));
+		if (existing.inputKind !== inputKind)
+			throw new Error(`refusing to overwrite non-${browser ? "Browser" : "MoQ"} source "${inputName}"`);
 		await this.#session.request("SetInputSettings", { inputName, inputSettings, overlay: false });
 
 		const item = { sceneName, sourceName: inputName };
@@ -793,12 +832,65 @@ function validateConfig(config: Config) {
 }
 
 function validateSource(source: Source) {
-	validateRelayUrl(source.url, source.token);
+	if (source.kind !== "browser") {
+		if (source.kind !== undefined && source.kind !== "moq") throw new RangeError("unsupported source kind");
+		validateRelayUrl(source.url, source.token);
+	}
 	validateBroadcast(source.broadcast ?? "");
 	if (source.name !== undefined && source.name.trim() === "") throw new RangeError("source name must not be blank");
 	if (source.scene && typeof source.scene === "object" && source.scene.name.trim() === "") {
 		throw new RangeError("scene name must not be blank");
 	}
+}
+
+function browserEndpoint(value: string | URL, field: "page" | "relay"): URL {
+	// URL parsing can silently strip whitespace and empty userinfo.
+	if (typeof value === "string" && (/[\s\\]/.test(value) || !/^https?:\/\/[^/@?#]+(?:\/|$)/i.test(value)))
+		throw new RangeError(`${field} URL requires an HTTP(S) origin without credentials or whitespace`);
+	const url = URL.parse(value);
+	const loopback = url?.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+	if (!url || (url.protocol !== "https:" && !loopback))
+		throw new RangeError(`${field} URL must use HTTPS or loopback HTTP`);
+	// search and hash alone miss empty delimiters.
+	if (url.username || url.password || /[?#]/.test(url.href))
+		throw new RangeError(`${field} URL must not contain credentials, query or fragment`);
+	return url;
+}
+
+function browserSettings(source: BrowserSource) {
+	const { broadcast, token, width = 1920, height = 1080, rerouteAudio = true, shutdown = true } = source;
+	const page = browserEndpoint(source.page, "page");
+	if (page.pathname !== "/") throw new RangeError("page must be a watch page origin without a path");
+	const relay = browserEndpoint(source.url, "relay");
+	if (token !== undefined) {
+		if (typeof token !== "string" || !token || token.trim() !== token)
+			throw new RangeError("token must not be blank or padded");
+		if (relay.protocol !== "https:") throw new RangeError("Bearer token requires a secure relay URL");
+	}
+	if (!broadcast || /\s/.test(broadcast) || broadcast.split("/").some((part) => part === "." || part === ".."))
+		throw new RangeError("browser broadcast requires a path without whitespace or dot segments");
+	if (!fits(width) || !fits(height))
+		throw new RangeError(`invalid browser size: each side must be ${MIN_SIDE} to ${MAX_SIDE}`);
+	if (typeof rerouteAudio !== "boolean" || typeof shutdown !== "boolean")
+		throw new RangeError("rerouteAudio and shutdown must be booleans");
+
+	// The watch page appends the project to ?relay= after decoding the first path segment.
+	const prefix = relay.pathname.slice(1).split("/");
+	while (prefix.at(-1) === "") prefix.pop();
+	const rawProject = prefix.pop();
+	if (!rawProject || prefix.includes(""))
+		throw new RangeError("relay URL requires a project and no empty path segments");
+	let project: string;
+	try {
+		project = decodeURIComponent(rawProject);
+	} catch {
+		throw new RangeError("invalid percent encoding in relay project");
+	}
+	const relayBase = prefix.length ? `${relay.origin}/${prefix.join("/")}` : relay.origin;
+	const path = [project, ...broadcast.split("/")].map(encodeURIComponent).join("/");
+	const fragment = token === undefined ? "" : `#jwt=${encodeURIComponent(token)}`;
+	const url = `${page.origin}/${path}?obs=1&relay=${encodeURIComponent(relayBase)}${fragment}`;
+	return { url, width, height, reroute_audio: rerouteAudio, shutdown };
 }
 
 function validateRelayUrl(relay: string | URL, token: string | undefined) {

@@ -8,6 +8,7 @@ export interface FakeOptions {
 	password?: string;
 	obsVersion?: string;
 	plugin?: boolean;
+	browser?: boolean;
 	sourceToken?: boolean;
 	encoder?: string | null;
 	// How the socket fails before it opens: nothing listening, or the constructor refusing.
@@ -145,7 +146,13 @@ export class FakeObs {
 			case "GetInputDefaultSettings":
 				return { defaultInputSettings: this.options.sourceToken === false ? {} : { bearer_token: "" } };
 			case "GetInputKindList":
-				return { inputKinds: ["ffmpeg_source", ...(this.options.plugin === false ? [] : ["moq_source"])] };
+				return {
+					inputKinds: [
+						"ffmpeg_source",
+						...(this.options.plugin === false ? [] : ["moq_source"]),
+						...(this.options.browser === false ? [] : ["browser_source"]),
+					],
+				};
 			case "GetStreamStatus":
 				return {
 					outputActive: this.streaming,

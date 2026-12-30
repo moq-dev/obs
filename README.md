@@ -10,16 +10,14 @@ This repository ships the client-side and server-side pieces that let broadcaste
 
 | I want to… | How |
 | --- | --- |
-| Bring remote guests into my scene with sub-second latency | Install the [`obs-moq` plugin](plugin/README.md#install) and add a [**MoQ Source**](plugin/README.md#watch). |
-| Try MoQ today with stock OBS and no plugin | Run a local [RTMP-to-MoQ bridge](#local-rtmp-to-moq-bridge) or point OBS's [WHIP output at the MoQ WebRTC gateway](#whip-to-the-moq-webrtc-gateway). |
+| Bring a remote guest into stock OBS | Paste a [Browser Source URL](#bring-in-a-guest) into OBS. No MoQ plugin required. |
+| Publish from stock OBS without a plugin | Run a local [RTMP-to-MoQ bridge](#local-rtmp-to-moq-bridge) or point OBS's [WHIP output at the MoQ WebRTC gateway](#whip-to-the-moq-webrtc-gateway). |
 | Convert my existing RTMP ingest to MoQ at the edge, with no broadcaster software changes | Run [`moq-ingest`](ingest/README.md) as an edge RTMP(S)-to-MoQ gateway. |
 | Evaluate MoQ side by side with my current provider | Route streams to both MoQ and RTMP(S) at once with [`moq-ingest`](ingest/README.md)'s per-stream routing, and watch both legs in the local [comparison demo](ingest/demo/README.md). |
 | Publish directly over MoQ from OBS | Install the [`obs-moq` plugin](plugin/README.md#install) and [Go Live from its **MoQ** dock](plugin/README.md#publish). |
 | Keep feeding RTMP-only platforms | Send RTMP(S) legs or standby targets from [`moq-ingest`](ingest/README.md), or restream a MoQ broadcast with [`moq export rtmp`](https://doc.moq.dev/bin/rtmp). |
 | Configure a broadcaster's OBS in one click from my web page | Use [`@moq/obs`](js/README.md) over OBS's built-in `obs-websocket`, for MoQ or RTMP(S). |
 | Move to a MoQ-native studio | Use [`moq-studio`](https://github.com/moq-dev/studio) once you no longer need OBS. |
-
-For guest playback without a plugin, see the [Windows Browser Source benchmark](docs/browser-source-cef-benchmark.md) and track the [proposed hosted page](https://github.com/moq-dev/demos/issues/39).
 
 ## Migration path
 
@@ -42,17 +40,30 @@ Each stage solves a different hop:
 
 ## Quickstarts
 
-Each one ends by [checking that viewers receive the stream](#check-playback). If a step fails, look up the symptom in [Troubleshooting](docs/troubleshooting.md). Coding agents: start at [`llms.txt`](llms.txt).
+Finish a publishing quickstart by [checking that viewers receive the stream](#check-playback). If a step fails, look up the symptom in [Troubleshooting](docs/troubleshooting.md). Coding agents: start at [`llms.txt`](llms.txt).
 
 | Path | Start here |
 | --- | --- |
-| Stock OBS, no plugin | [Local RTMP-to-MoQ bridge](#local-rtmp-to-moq-bridge) or [WHIP](#whip-to-the-moq-webrtc-gateway), below |
+| Guest playback | [Add a Browser Source](#bring-in-a-guest) |
+| Publish from stock OBS | [Local RTMP-to-MoQ bridge](#local-rtmp-to-moq-bridge) or [WHIP](#whip-to-the-moq-webrtc-gateway), below |
 | OBS plugin | [Install `obs-moq`](plugin/README.md#install), then [Go Live from the dock](plugin/README.md#publish) |
 | Your web page sets up OBS | [`@moq/obs`](js/README.md#set-up-obs) |
 | Self-hosted RTMP(S) ingest | [`moq-ingest`](ingest/README.md#quickstart) |
 | Multiple renditions from stock OBS 33+ | [Enhanced Broadcasting](#enhanced-broadcasting) |
 
-The two below need the [`moq` CLI](https://doc.moq.dev/bin/cli):
+### Bring in a guest
+
+1. In **Sources → + → Browser**, paste `https://moq.watch/<project>/<broadcast>?obs=1`. For a guest publishing `live/guest.hang` on `https://cdn.moq.dev/anon`, use `https://moq.watch/anon/live/guest.hang?obs=1`. The page is transparent and hides playback controls.
+2. Set **Width** and **Height** to match the guest. For drag-and-drop, drag [this example link](https://moq.watch/anon/live/guest.hang?obs=1&layer-name=Guest&layer-width=1920&layer-height=1080) onto the OBS canvas. Change `layer-name`, `layer-width` and `layer-height` in your own link.
+3. For both pasted and dropped sources, open **Properties** and tick **Control audio via OBS**. Show the source and check the guest's picture and **Audio Mixer** meter. Tick **Shutdown source when not visible** to stop pulling while hidden.
+
+For a custom relay, append `&relay=https%3A%2F%2Frelay.example.com` (the URL-encoded base without the project). If authentication is required, append `#jwt=<URL-encoded-watch-token>` last. The fragment stays out of the HTTP request to the page server, but page scripts can read it and OBS saves the URL. Only use a page you trust and keep authenticated links private.
+
+See the [Windows Browser Source benchmark](docs/browser-source-cef-benchmark.md). Already running `obs-moq`, or working with several guests on a tight CPU budget? Try the native [MoQ Source](plugin/README.md#watch).
+
+### Publish from stock OBS
+
+The two paths below need the [`moq` CLI](https://doc.moq.dev/bin/cli):
 
 ```sh
 curl -fsSL https://moq.sh | sh    # macOS (Apple silicon) and Linux

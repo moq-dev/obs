@@ -4,7 +4,7 @@
 
 Bump `@moq/obs` to `0.24.0` (pre-1.0 minor bump for the breaking `Source.scene: SceneTarget` and fail-closed validation changes in `#209` and `m0/obs-plugin-url-and-cache-fixes.md`) and publish `js-v0.24.0` to npm via `.github/workflows/release-js.yml` with provenance.
 
-Non-goals: waiting on zero-install Browser Source support ([Add zero-install Browser Source guest support to @moq/obs and docs](/quest/m1/js-zero-install-browser-source.md), which is additive and ships in a later release) or adding new `@moq/obs` API surface.
+Non-goals: waiting on zero-install Browser Source support (which is additive and ships in a later release) or adding new `@moq/obs` API surface.
 
 ## Plan
 
@@ -26,7 +26,3 @@ Public API: none (version bump and npm publication of changes already landed on 
 ## Required
 
 - [Close @moq/obs and obs-moq URL/scene edge cases and bound release/cache temp artifacts](/quest/m0/obs-plugin-url-and-cache-fixes.md) - closes the remaining `@moq/obs` runtime fail-closed edge cases and `js/release.sh` staging hygiene before publishing `0.24.0`
-
-## Related
-
-- [Add zero-install Browser Source guest support to @moq/obs and docs](/quest/m1/js-zero-install-browser-source.md) - additive follow-up for a subsequent release

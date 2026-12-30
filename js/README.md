@@ -22,7 +22,7 @@ The user does this once:
 
 1. In OBS, open **Tools → WebSocket Server Settings** and check **Enable WebSocket server**. Keep **Server Port** at 4455, or pass `port` to `connect`.
 2. Keep **Enable Authentication** on. Click **Show Connect Info** and copy **Server Password** into your page.
-3. For MoQ destinations and sources, [install the MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install). RTMP(S) destinations work with a stock OBS.
+3. For MoQ destinations and native MoQ sources, [install the MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install). Browser Sources and RTMP(S) destinations work with stock OBS.
 
 ## Use it
 
@@ -85,15 +85,42 @@ encoder. With only one profile, OBS reloads it through a temporary profile. A no
 path must have a name between each pair of slashes and cannot start or end with a slash.
 
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
-and `addSource` need the [MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install).
+and native MoQ sources need the [MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install).
 
 ### Sources
+
+To stage a remote guest in stock OBS, use a Browser Source. The equivalent manual URL is
+`https://moq.watch/anon/live/guest.hang?obs=1`. Tick **Control audio via OBS** when adding it manually.
+
+```ts
+await obs.addSource({
+	kind: "browser",
+	page: "https://moq.watch",
+	url: "https://cdn.moq.dev/anon",
+	broadcast: "live/guest.hang",
+});
+```
+
+Choose the trusted watch page origin explicitly. Its JavaScript can read the relay URL and the
+optional watch `token`. OBS saves the full URL, including the token. The SDK builds
+`<page>/<project>/<broadcast>?obs=1&relay=<encoded-base>#jwt=<encoded-token>`, omitting the
+fragment without a token. The fragment stays out of the page server's HTTP request. The last
+segment of `url` supplies the project, and any preceding path stays in the relay base.
+
+Use HTTPS for both URLs. Loopback HTTP is allowed on `localhost`, `127.0.0.1` and `[::1]`,
+but a token always requires an HTTPS relay. Omit userinfo, query strings and fragments from both
+URLs. Supply a nonempty broadcast path without whitespace, empty segments, `.` or `..`.
+
+Browser Sources default to `width: 1920`, `height: 1080` (each an integer from 8 to 4096),
+`rerouteAudio: true` for mixer audio and `shutdown: true` to stop playback when hidden.
+OBS must include Browser Source support. Omitting `kind` or passing `kind: "moq"` always
+selects the native plugin, even when it is missing.
 
 `Source.scene` accepts the `"program"` and `"preview"` targets, or `{ name: string }` for a literal
 scene name. The object form lets a scene literally named `program` or `preview` be addressed and
 rejects blank names. `scene: "preview"` fails unless Studio Mode is on.
 
-`addSource` passes `token` through the source's bearer-token setting, so it stays out of the visible
+For native sources, `addSource` passes `token` through the source's bearer-token setting, so it stays out of the visible
 source URL. Relay URLs must use `http`, `https`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, or `unix`,
 with the required host, port, or path. The SDK rejects `?jwt=` in every URL, even without `token`.
 Pass a non-empty, unpadded `token` separately for authenticated sources, and use a secure relay scheme.
@@ -101,8 +128,8 @@ Broadcast paths and explicit source names must not be blank or contain empty pat
 `name` or `broadcast`, the source is named after the relay host alone, never its path or query, so pass
 `name` when several sources share a relay (OBS rejects a duplicate name).
 
-Pass `upsert: true` to replace a same-named MoQ source's settings across all scenes, including any
-scene already live; non-MoQ inputs are left alone and throw an error. A new scene item starts hidden,
+Pass `upsert: true` to replace a same-named source's settings across all scenes, including any
+scene already live; a different input kind is left alone and throws an error. A new scene item starts hidden,
 and an existing item keeps its visibility unless you pass `enabled`.
 
 Whoever holds the obs-websocket password controls that OBS, so keep it only as long as the page needs it.
