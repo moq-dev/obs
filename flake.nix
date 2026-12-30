@@ -122,7 +122,6 @@
             ];
             postInstall = ''
               ln -sf ${moq-ffi-prebuilt}/lib/libmoq_ffi.a "$out/lib/libmoq_ffi.a"
-              cmake -DBINDINGS="$out/include/moq/ffi/moq.cpp" -P ${./plugin/cmake/patch-moq-bindings.cmake}
             '';
             dontStrip = true;
           };

@@ -513,22 +513,21 @@ else()
   set(_moq_include "${moq-cpp_SOURCE_DIR}/include")
 endif()
 
-# Both packages compile a wrapper that includes <moq/ffi/moq.cpp>. Shadow only
-# that file, keeping the generator's copy_if_different and the archive intact.
-set(_patched "${CMAKE_CURRENT_BINARY_DIR}/patched/moq/ffi/moq.cpp")
-set(_patch "${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch-moq-bindings.cmake")
-add_custom_command(
-  OUTPUT "${_patched}"
-  COMMAND ${CMAKE_COMMAND} "-DBINDINGS=${_moq_include}/moq/ffi/moq.cpp" "-DOUTPUT=${_patched}" -P "${_patch}"
-  DEPENDS "${_moq_include}/moq/ffi/moq.cpp" "${_patch}"
-  VERBATIM
-)
-add_custom_target(obs-moq-bindings DEPENDS "${_patched}")
 if(_moq_local_build)
-  add_dependencies(obs-moq-bindings moq_ffi)
+  set(_bindings_check "${CMAKE_CURRENT_BINARY_DIR}/moq-bindings-check.stamp")
+  add_custom_command(
+    OUTPUT "${_bindings_check}"
+    COMMAND
+      ${CMAKE_COMMAND} "-DBINDINGS=${_moq_include}/moq/ffi/moq.cpp" -P
+      "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check-moq-bindings.cmake"
+    COMMAND ${CMAKE_COMMAND} -E touch "${_bindings_check}"
+    DEPENDS "${_moq_include}/moq/ffi/moq.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check-moq-bindings.cmake"
+    VERBATIM
+  )
+  add_custom_target(obs-moq-bindings-check DEPENDS "${_bindings_check}")
+  add_dependencies(obs-moq-bindings-check moq_ffi)
+  add_dependencies(moq-cpp obs-moq-bindings-check)
 endif()
-add_dependencies(moq-cpp obs-moq-bindings)
-target_include_directories(moq-cpp BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/patched" "${_moq_include}/moq/ffi")
 target_link_libraries(obs-moq PRIVATE moq::cpp)
 
 if(ENABLE_FRONTEND_API)

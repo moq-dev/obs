@@ -4,8 +4,13 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
-#include <stdexcept>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using moq::uniffi::FfiConverterBytes;
 using moq::uniffi::RustStream;
@@ -27,13 +32,25 @@ static void round_trip(const std::vector<uint8_t> &bytes)
 
 static void invalid(std::vector<uint8_t> wire)
 {
-	RustBuffer buffer{wire.size(), wire.size(), wire.data()};
-	RustStream stream(&buffer);
-	try {
+	// error_style = "expected" reports malformed buffers through fatal(), so
+	// exercise each invariant in a child process and require the fail-closed
+	// abort without taking down the rest of this test binary.
+#if defined(_WIN32)
+	(void)wire;
+#else
+	pid_t child = fork();
+	assert(child >= 0);
+	if (child == 0) {
+		RustBuffer buffer{wire.size(), wire.size(), wire.data()};
+		RustStream stream(&buffer);
 		(void)FfiConverterBytes::read(stream);
-		assert(false);
-	} catch (const std::runtime_error &) {
+		_exit(0);
 	}
+	int status = 0;
+	assert(waitpid(child, &status, 0) == child);
+	assert(WIFSIGNALED(status));
+	assert(WTERMSIG(status) == SIGABRT);
+#endif
 }
 
 int main()

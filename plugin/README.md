@@ -130,7 +130,7 @@ Run all commands from the repository root. On Linux, Nix provides everything. ma
 
 - Xcode 26.5 or newer on macOS, or Visual Studio 2022 with Windows SDK 10.0.26100.0 and Git Bash on Windows
 - CMake, [just](https://just.systems), and a Rust toolchain
-- [`uniffi-bindgen-cpp`](https://github.com/moq-dev/moq/tree/main/cpp/moq#readme), the pinned fork that `moq-dev/moq` describes how to install
+- [`uniffi-bindgen-cpp`](https://github.com/moq-dev/moq/tree/main/cpp/moq#readme), version `v0.11.0-kixelated.9+v0.32.2` or newer from the pinned fork that `moq-dev/moq` describes how to install
 - a [`moq-dev/moq`](https://github.com/moq-dev/moq) checkout at the revision [`flake.nix`](../flake.nix) pins
 
 ```bash

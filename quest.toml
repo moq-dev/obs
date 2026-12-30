@@ -13,7 +13,7 @@ cache = [
 task_cache = "public"
 # Share task keys across hosts. Bun tests explicitly enable CI safeguards below.
 ci = false
-shell = ["rust-toolchain.toml", "nix/moq-deps.nix", "plugin/cmake/patch-moq-bindings.cmake"]
+shell = ["rust-toolchain.toml", "nix/moq-deps.nix"]
 
 # Read-only formatter checks so concurrent gate tasks never read mutated files.
 [tests.format]

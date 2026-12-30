@@ -30,7 +30,6 @@ fingerprint() {
     command -v "${CXX:-c++}"
     printf '%s\0' "${CXXFLAGS:-}" "${RUSTFLAGS:-}"
     sha256sum <"$bindgen"
-    sha256sum <"$repo_root/plugin/cmake/patch-moq-bindings.cmake"
     sha256sum <"$repo_root/plugin/cmake/moq-inputs.cmake"
     (
         cd "$local_repo"
@@ -90,7 +89,6 @@ stamp="$cache/stamp"
     cmake --build "$build" --config Release
 
     cmake --install "$build" --config Release --prefix "$prefix"
-    cmake -DBINDINGS="$prefix/include/moq/ffi/moq.cpp" -P "$repo_root/plugin/cmake/patch-moq-bindings.cmake"
     rm -rf "$build"
     # The lock protects this cache entry, not the developer's checkout.
     built=$(fingerprint "$MOQ_LOCAL" "$ffi_dir" | sha256sum)
