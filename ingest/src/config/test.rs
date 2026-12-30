@@ -311,3 +311,27 @@ fn unknown_target_key_in_later_entry_reports_its_line() {
 	assert_eq!(&text[span], "streamkey", "{error}");
 	assert!(error.message().contains("unknown field `streamkey`"), "{error}");
 }
+
+#[test]
+fn all_webhook_urls_reject_whitespace_credentials_and_fragments() {
+	for field in [
+		"webhook.route_url",
+		"webhook.event_url",
+		"multitrack.config_webhook_url",
+	] {
+		for (url, reason) in [
+			("https://host/path ", "whitespace"),
+			("https://host/path with spaces", "whitespace"),
+			("https://user@host", "webhook.bearer_token"),
+			("http://:password@host", "webhook.bearer_token"),
+			("https://host/#fragment", "fragment"),
+			("rtmp://host", "HTTP(S)"),
+		] {
+			let error = match toml::from_str::<Config>(&format!("{field} = '{url}'")) {
+				Ok(config) => config.validate().unwrap_err().to_string(),
+				Err(err) => err.message().to_owned(),
+			};
+			assert!(error.contains(reason), "{field}: {error}");
+		}
+	}
+}

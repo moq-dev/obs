@@ -12,13 +12,11 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::config::{MultitrackConfig, WebhookConfig};
-use crate::router::Router;
+use crate::router::{BODY_LIMIT, Router, webhook_json};
 
 const SCHEMA_VERSION: &str = "2025-01-25";
-// Bound both sides of this exchange of small JSON documents (OBS capabilities and up to ten encoders).
-const BODY_LIMIT: usize = 64 * 1024;
 // GetRemoteFile times out in five seconds. Leave one second for delivery to OBS.
-const DEADLINE: Duration = Duration::from_secs(4);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(4);
 
 struct Service {
 	router: Arc<Router>,
@@ -222,7 +220,10 @@ async fn configure(
 	// routing denial reason or a parser/transport error into it or into logs.
 	let result = tokio::time::timeout(DEADLINE, state.generate(peer, raw))
 		.await
-		.unwrap_or(Err("Configuration request timed out."));
+		.unwrap_or_else(|_| {
+			tracing::warn!("multitrack configuration request timed out");
+			Err("Configuration request timed out.")
+		});
 	let config = result.unwrap_or_else(|message| {
 		json!({
 			"meta": {"service": "moq-ingest", "schema_version": SCHEMA_VERSION, "config_id": ""},
@@ -245,7 +246,10 @@ impl Service {
 			.router
 			.authorize(&self.config.app, &data.authentication, peer)
 			.await
-			.map_err(|_| "Routing service unavailable.")?;
+			.map_err(|err| {
+				tracing::warn!(err = %format!("{err:#}"), "multitrack authorization failed");
+				"Routing service unavailable."
+			})?;
 		if !decision.allow {
 			return Err("Stream key rejected. Check the key and ingest route.");
 		}
@@ -256,7 +260,10 @@ impl Service {
 				.delegate(url, &raw)
 				.await
 				.ok_or("Configuration service unavailable.")?;
-			let config = GoLiveConfig::deserialize(&response).map_err(|_| "Invalid configuration from service.")?;
+			let config = GoLiveConfig::deserialize(&response).map_err(|_| {
+				tracing::warn!("configuration webhook returned invalid GoLiveConfig schema");
+				"Invalid configuration from service."
+			})?;
 			if !config.valid(&data.preferences) {
 				return Err("Invalid configuration from service.");
 			}
@@ -274,18 +281,13 @@ impl Service {
 		if let Some(token) = &self.webhook.bearer_token {
 			request = request.bearer_auth(token);
 		}
-		let mut response = request.send().await.ok()?;
-		if !response.status().is_success() {
-			return None;
-		}
-		let mut bytes = Vec::new();
-		while let Some(chunk) = response.chunk().await.ok()? {
-			if chunk.len() > BODY_LIMIT - bytes.len() {
-				return None;
-			}
-			bytes.extend_from_slice(&chunk);
-		}
-		serde_json::from_slice(&bytes).ok()
+		let result = match request.send().await {
+			Ok(response) => webhook_json(response).await,
+			Err(err) => Err(err.without_url().into()),
+		};
+		result
+			.inspect_err(|err| tracing::warn!(%err, "configuration webhook failed"))
+			.ok()
 	}
 }
 
@@ -301,19 +303,48 @@ impl GoLiveConfig {
 		}
 		let audio = &self.audio_configurations;
 		let vod = audio.vod.as_deref().unwrap_or_default();
-		self.meta.schema_version == SCHEMA_VERSION && !self.meta.service.trim().is_empty()
-			&& !self.ingest_endpoints.is_empty() && self.ingest_endpoints.iter().all(IngestEndpoint::valid)
-			&& (1..=10).contains(&self.encoder_configurations.len())
-			&& self.encoder_configurations.iter().all(|encoder| {
-				!encoder.encoder_type.trim().is_empty() && valid_size(encoder.width, encoder.height)
-					&& (encoder.canvas_index as usize) < prefs.canvases.len().max(1)
-					&& encoder.framerate.is_none_or(|fps| fps.numerator > 0 && fps.denominator > 0)
-					&& encoder.settings.is_object()
-			})
-			&& !audio.live.is_empty() && (!prefs.vod_track_audio || !vod.is_empty())
-			// libobs defines MAX_AUDIO_MIXES as six.
-			&& audio.live.len() + vod.len() <= 6
-			&& audio.live.iter().chain(vod).all(|track| !track.codec.trim().is_empty() && track.channels > 0 && track.settings.is_object())
+		let reject = |check: &'static str| {
+			tracing::warn!(check, "configuration webhook returned invalid GoLiveConfig");
+			false
+		};
+		if self.meta.schema_version != SCHEMA_VERSION || self.meta.service.trim().is_empty() {
+			return reject("meta.schema_version or meta.service");
+		}
+		if self.ingest_endpoints.is_empty() || !self.ingest_endpoints.iter().all(IngestEndpoint::valid) {
+			return reject("ingest_endpoints");
+		}
+		if !(1..=10).contains(&self.encoder_configurations.len()) {
+			return reject("encoder_configurations count");
+		}
+		for encoder in &self.encoder_configurations {
+			if encoder.encoder_type.trim().is_empty() || !encoder.settings.is_object() {
+				return reject("encoder type or settings");
+			}
+			if !valid_size(encoder.width, encoder.height)
+				|| encoder.canvas_index as usize >= prefs.canvases.len().max(1)
+			{
+				return reject("encoder dimensions or canvas_index");
+			}
+			if encoder
+				.framerate
+				.is_some_and(|fps| fps.numerator == 0 || fps.denominator == 0)
+			{
+				return reject("encoder framerate");
+			}
+		}
+		// libobs defines MAX_AUDIO_MIXES as six.
+		if audio.live.is_empty() || (prefs.vod_track_audio && vod.is_empty()) || audio.live.len() + vod.len() > 6 {
+			return reject("audio_configurations track count");
+		}
+		if audio
+			.live
+			.iter()
+			.chain(vod)
+			.any(|track| track.codec.trim().is_empty() || track.channels == 0 || !track.settings.is_object())
+		{
+			return reject("audio codec, channels or settings");
+		}
+		true
 	}
 }
 

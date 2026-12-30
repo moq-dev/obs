@@ -28,5 +28,4 @@ Public API: none (version bump and release publication of changes already landed
 
 ## Required
 
-- [Fix moq-ingest multitrack priming, routing-outage handling, and typed admin validation](/quest/m0/ingest-multitrack-priming-and-validation-fixes.md) - fixes multitrack standby priming, routing outage handling, and admin validation before release
 - [Verify OBS Studio 33 Enhanced Broadcasting end-to-end against moq-ingest](/quest/m1/ingest-enhanced-broadcasting-obs33-verification.md) - verifies Enhanced Broadcasting against stock OBS 33 before cutting `v0.2.0`

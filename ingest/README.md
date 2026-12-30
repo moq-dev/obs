@@ -141,7 +141,7 @@ max_aggregate_bitrate_kbps = 12000
 
 **Terminate HTTPS before this listener.** Bind to loopback or a private interface behind the proxy. Expose only this listener's `POST /v1/multitrack-config` and `GET /healthz`. Keep the admin API private and disable request and response body logging. Both the configuration POST and the subsequent RTMP publish carry a stream key. Use RTMPS for the media connection over the internet.
 
-The endpoint accepts up to 64 KiB of [GoLiveAPI](https://github.com/obsproject/obs-studio/blob/33.0.3/frontend/utility/models/multitrack-video.hpp) JSON. It resolves `authentication` against the configured `app` (default `live`) using the normal routes or routing webhook. Expect two authorizations per stream. The configuration request has `tc_url: null` and the HTTP peer address, often the reverse proxy. A routing webhook may answer this authorization-only request with `{"allow": true}` and no targets because the later RTMP publish supplies the destinations. The RTMP publish still requires the full strict `allow: true` response with at least one usable target. A denial returns HTTP 200 with `status.result = "error"` so OBS can display the message.
+The endpoint accepts up to 64 KiB of [GoLiveAPI](https://github.com/obsproject/obs-studio/blob/33.0.3/frontend/utility/models/multitrack-video.hpp) JSON. It resolves `authentication` against the configured `app` (default `live`) using the normal routes or routing webhook. Expect two authorizations per stream. The configuration request has `tc_url: null` and the HTTP peer address, often the reverse proxy. A routing webhook may answer this authorization-only request with `{"allow": true}` and no targets because the later RTMP publish supplies the destinations. The RTMP publish still requires a full strict `allow: true` response with at least one target, all of them usable. A denial returns HTTP 200 with `status.result = "error"` so OBS can display the message.
 
 - Set `ingest_urls` to one public base URL per supported scheme, each ending in exactly `/<app>`. OBS supplies the key for `/{stream_key}`. Advertise both `rtmps://` and `rtmp://` only if both are available.
 - The built-in generator picks an H.264 encoder from the reported OS and GPU, falling back to x264 for unknown hardware. It uses CBR, a two-second GOP and no B-frames. It scales down from the first output canvas (default 1920×1080 at 30 fps). The limits above are the defaults. OBS can request fewer video tracks (server range 1–10) or a lower total bitrate in Kbps. Each live or requested VOD AAC track reserves 128 Kbps before video allocation.
@@ -208,7 +208,7 @@ Startup and `--check-config` require a nonblank, unique `id` for every target wi
 
 ## Routing Webhook Contract
 
-Use HTTP(S) URLs with a host for `route_url` and `event_url`. A nonblank `bearer_token` requires one of these URLs or `[multitrack].config_webhook_url`. Enabling `fallback_to_static` requires `route_url`.
+Use HTTP(S) URLs with a host for `route_url` and `event_url`. URLs reject whitespace, fragments, and userinfo. Put credentials in `webhook.bearer_token` instead of URL userinfo. A nonblank `bearer_token` requires one of these URLs or `[multitrack].config_webhook_url`. Enabling `fallback_to_static` requires `route_url`.
 
 Set `[webhook].route_url` to authenticate stream keys and pick per-broadcaster destinations dynamically.
 
@@ -263,7 +263,7 @@ Each target takes these fields, here and in `PUT /v1/streams/{id}/targets`:
 | `broadcast` | no | MoQ only: broadcast name under `url` |
 | `stream_key` | no | RTMP only: nonblank key to publish with. Omit it to embed the key in `url`; when set, `url` must end at the app |
 
-Webhook and admin target payloads reject unknown fields, blank IDs or groups, duplicate IDs, empty target lists, and fields belonging to the other protocol. A routing webhook `allow: true` response must include at least one usable destination, and every target must have a parseable URL. Invalid backup legs that pass the strict schema are isolated when another destination is usable. The optional `stream_id` must be a nonblank single path segment without whitespace or control characters.
+Webhook and admin target payloads reject unknown fields, blank IDs or groups, duplicate IDs, empty target lists, and fields belonging to the other protocol. A routing webhook `allow: true` response must contain only usable destinations. A malformed standby target fails the whole approval. The optional `stream_id` must be a nonblank single path segment without whitespace or control characters.
 
 ## Provider RTMP(S) Tee Examples
 
@@ -382,7 +382,7 @@ curl -X DELETE http://127.0.0.1:8080/v1/break-glass \
 }
 ```
 
-It answers `202` with an empty body after synchronous validation. Invalid JSON shapes are `422`; invalid target sets or destinations are `400`, and the live stream is left unchanged. `DELETE /v1/streams/{id}` also answers `202` with an empty body.
+It answers `202` with an empty body after synchronous validation. Invalid JSON shapes are `422`, malformed JSON is `400`, wrong content types are `415`, and invalid target sets or destinations are `400`. The live stream is left unchanged. `DELETE /v1/streams/{id}` also answers `202` with an empty body.
 
 `POST` and `DELETE /v1/break-glass` return the new state and how many streams it reached. `GET` returns only the inner `state` object:
 

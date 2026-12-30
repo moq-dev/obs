@@ -8,6 +8,62 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetJsonError {
+	Schema(&'static str),
+	Url,
+}
+
+/// API errors can include known field names, never user-supplied keys or values.
+pub(crate) fn parse_target_json(value: &serde_json::Value) -> Result<TargetSpec, TargetJsonError> {
+	use TargetJsonError::{Schema, Url as InvalidUrl};
+	let object = value.as_object().ok_or(Schema("expected an object"))?;
+	let allowed = ["id", "group", "role", "kind", "url", "broadcast", "stream_key"];
+	if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+		return Err(Schema("unknown field"));
+	}
+	let string = |name: &'static str| object.get(name).and_then(|v| v.as_str()).ok_or(Schema(name));
+	let optional = |name: &'static str| match object.get(name) {
+		None | Some(serde_json::Value::Null) => Ok(None),
+		Some(_) => string(name).map(|s| Some(s.to_owned())),
+	};
+	let id = string("id")?.to_owned();
+	let group = optional("group")?;
+	let role = match object.get("role") {
+		None => TargetRole::default(),
+		Some(v) => TargetRole::deserialize(v).map_err(|_| Schema("role (expected active or standby)"))?,
+	};
+	// Check the schema before parsing the URL, even when both are wrong.
+	let url = || Url::parse(string("url")?).map_err(|_| InvalidUrl);
+	let destination = match string("kind")? {
+		"moq" => {
+			if object.get("stream_key").is_some_and(|value| !value.is_null()) {
+				return Err(Schema("stream_key is only valid for rtmp"));
+			}
+			Destination::Moq {
+				broadcast: optional("broadcast")?.unwrap_or_default(),
+				url: url()?,
+			}
+		}
+		"rtmp" => {
+			if object.get("broadcast").is_some_and(|value| !value.is_null()) {
+				return Err(Schema("broadcast is only valid for moq"));
+			}
+			Destination::Rtmp {
+				stream_key: optional("stream_key")?,
+				url: url()?,
+			}
+		}
+		_ => return Err(Schema("kind (expected moq or rtmp)")),
+	};
+	Ok(TargetSpec {
+		id,
+		group,
+		role,
+		destination,
+	})
+}
+
 /// Role of a destination target within a stream's routing plan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -160,8 +216,7 @@ impl Destination {
 		};
 		anyhow::ensure!(
 			matches!(url.scheme(), "rtmp" | "rtmps"),
-			"RTMP target URL must use rtmp:// or rtmps:// (got {})",
-			url.scheme()
+			"RTMP target URL must use rtmp:// or rtmps://"
 		);
 		anyhow::ensure!(url.has_host(), "RTMP target URL must include a host");
 		anyhow::ensure!(url.fragment().is_none(), "RTMP target URL must not include a fragment");

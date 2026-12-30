@@ -70,6 +70,34 @@ fn enhanced_rtmp_headers_and_keyframes_use_upstream_parser() {
 	assert_eq!(cache.snapshot(), vec![hevc_seq, opus_seq]);
 }
 
+#[test]
+fn extracts_enhanced_multitrack_ids_for_all_layouts() {
+	for (data, expected) in [
+		(&b"\x17\0\0\0\0"[..], vec![0]),
+		(b"\x90avc1", vec![0]),
+		(b"\x96\x00avc1\x07x", vec![7]),
+		(b"\x96\x10avc1\x02\0\0\x01x\x03\0\0\x02yz", vec![2, 3]),
+		(b"\x96\x20avc1\x02\0\0\x01xhvc1\x03\0\0\x02yz", vec![2, 3]),
+	] {
+		let ids = video_track_ids(data).unwrap();
+		assert_eq!(ids, expected.into_iter().collect());
+		let mut cache = HeaderCache::default();
+		cache.observe(&Message::new(MessageKind::Video, Bytes::copy_from_slice(data), 0));
+		let replayed = cache
+			.snapshot()
+			.into_iter()
+			.map(|msg| msg.data.get(6).copied().unwrap_or(0));
+		assert_eq!(ids, replayed.collect());
+	}
+	for malformed in [
+		&b"\x96"[..],
+		b"\x96\x30avc1\x07",
+		b"\x96\x10avc1\x02\0\0\x01x\x03\0\0\x02y",
+	] {
+		assert_eq!(video_track_ids(malformed), None);
+	}
+}
+
 #[tokio::test]
 async fn failures_are_visible_before_close_and_shutdown_interrupts_close() {
 	for (error, expected) in [

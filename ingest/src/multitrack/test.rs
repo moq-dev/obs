@@ -272,6 +272,9 @@ async fn webhook_preserves_extensions_and_never_logs_credentials_or_follows_redi
 						}
 						"redirect" => return Redirect::temporary("/leak").into_response(),
 						"upstream" => return StatusCode::BAD_GATEWAY.into_response(),
+						"syntax" => return "body-secret".into_response(),
+						"size" => return "body-secret".repeat(BODY_LIMIT / 10).into_response(),
+						"schema" => reply["status"]["result"] = json!("body-secret"),
 						"bad" => reply["ingest_endpoints"][0]["url_template"] = json!("https://example.org/secret"),
 						"error" => reply = json!({"status":{"result":"error","html_en_us":"Service offline"}}),
 						_ => panic!("unexpected delegation"),
@@ -289,9 +292,19 @@ async fn webhook_preserves_extensions_and_never_logs_credentials_or_follows_redi
 	cfg.webhook.bearer_token = Some("hook-secret".into());
 	cfg.webhook.fallback_to_static = true;
 	cfg.multitrack.ingest_urls.clear();
-	cfg.multitrack.config_webhook_url = Some(format!("{url}/config").parse().unwrap());
+	cfg.multitrack.config_webhook_url = Some(format!("{url}/config?key=url-secret").parse().unwrap());
 	let server = crate::start(cfg).await.unwrap();
-	for key in ["allowed-secret", "input-secret", "redirect", "upstream", "bad", "error"] {
+	for key in [
+		"allowed-secret",
+		"input-secret",
+		"redirect",
+		"upstream",
+		"syntax",
+		"size",
+		"schema",
+		"bad",
+		"error",
+	] {
 		let mut raw = request();
 		raw["authentication"] = json!(key);
 		let reply = post_config(&server, raw).await;
@@ -313,7 +326,28 @@ async fn webhook_preserves_extensions_and_never_logs_credentials_or_follows_redi
 	webhook.abort();
 	let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
 	assert!(logs.contains("moq-ingest listening"));
-	for secret in ["input-secret", "allowed-secret", "output-secret", "hook-secret"] {
+	for hint in [
+		"HTTP 307",
+		"HTTP 502",
+		"invalid JSON",
+		"exceeds 64 KiB",
+		"invalid GoLiveConfig schema",
+		"ingest_endpoints",
+	] {
+		assert!(
+			logs.lines().any(|line| line.contains("WARN") && line.contains(hint)),
+			"missing {hint}"
+		);
+	}
+	for secret in [
+		"input-secret",
+		"allowed-secret",
+		"output-secret",
+		"hook-secret",
+		"body-secret",
+		"url-secret",
+		"example.org/secret",
+	] {
 		assert!(!logs.contains(secret));
 	}
 }
@@ -337,6 +371,110 @@ async fn slow_config_webhook_respects_both_deadlines() {
 		assert_eq!(reply["status"]["result"], "error");
 		task.abort();
 		tokio::time::resume();
+		server.shutdown().await;
+	}
+}
+
+#[tokio::test]
+async fn routing_outages_are_distinct_from_invalid_approvals_and_denials() {
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let addr = listener.local_addr().unwrap();
+	let app = AxumRouter::new().route(
+		"/",
+		post(
+			async |Json(body): Json<Value>| match body["stream_key"].as_str().unwrap() {
+				"status" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+				"html" => "<html>maintenance</html>".into_response(),
+				"array" => Json(json!([])).into_response(),
+				"missing" => Json(json!({})).into_response(),
+				"wrong" => Json(json!({"allow":"yes"})).into_response(),
+				"oversize" | "limit" => {
+					let mut reply = r#"{"allow":false}"#.to_owned();
+					let size = BODY_LIMIT + usize::from(body["stream_key"] == "oversize");
+					reply.push_str(&" ".repeat(size - reply.len()));
+					reply.into_response()
+				}
+				"bad-id" => Json(json!({"allow":true,"stream_id":"a/b"})).into_response(),
+				"bad-reason" => Json(json!({"allow":true,"reason":123})).into_response(),
+				"bad-list" => Json(json!({"allow":true,"targets":false})).into_response(),
+				"bad-target" => Json(json!({"allow":true,"targets":[{}]})).into_response(),
+				_ => unreachable!(),
+			},
+		),
+	);
+	let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	for fallback in [false, true] {
+		let mut cfg = config();
+		cfg.routes[0].stream_key = "*".into();
+		cfg.webhook.route_url = Some(format!("http://{addr}/").parse().unwrap());
+		cfg.webhook.fallback_to_static = fallback;
+		let server = crate::start(cfg).await.unwrap();
+		for key in [
+			"status",
+			"html",
+			"array",
+			"missing",
+			"wrong",
+			"oversize",
+			"limit",
+			"bad-id",
+			"bad-reason",
+			"bad-list",
+			"bad-target",
+		] {
+			let mut raw = request();
+			raw["authentication"] = json!(key);
+			let reply = post_config(&server, raw).await;
+			let decision = server.router.resolve("studio", key, None, addr).await;
+			if key == "limit" {
+				assert!(!decision.unwrap().allow);
+				assert!(
+					reply["status"]["html_en_us"]
+						.as_str()
+						.unwrap()
+						.starts_with("Stream key rejected.")
+				);
+				continue;
+			}
+			if key.starts_with("bad-") {
+				assert!(decision.is_err(), "{key}");
+			} else if fallback {
+				assert_eq!(decision.unwrap().targets[0].id, "relay");
+				assert_eq!(reply["status"]["result"], "success", "{key}");
+				continue;
+			} else {
+				assert_eq!(decision.unwrap().reason.as_deref(), Some("routing service unavailable"));
+			}
+			assert_eq!(reply["status"]["html_en_us"], "Routing service unavailable.", "{key}");
+		}
+		server.shutdown().await;
+	}
+	task.abort();
+}
+
+#[tokio::test]
+async fn slow_routing_allows_fallback_before_the_obs_deadline() {
+	for fallback in [false, true] {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut cfg = config();
+		cfg.webhook.timeout_ms = 5000;
+		cfg.webhook.route_url = Some(format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap());
+		cfg.webhook.fallback_to_static = fallback;
+		let server = crate::start(cfg).await.unwrap();
+		let task = tokio::spawn(async move {
+			let (_socket, _) = listener.accept().await.unwrap();
+			tokio::time::pause();
+			tokio::time::advance(Duration::from_millis(3500)).await;
+			std::future::pending::<()>().await;
+		});
+		let reply = post_config(&server, request()).await;
+		task.abort();
+		tokio::time::resume();
+		if fallback {
+			assert_eq!(reply["status"]["result"], "success");
+		} else {
+			assert_eq!(reply["status"]["html_en_us"], "Routing service unavailable.");
+		}
 		server.shutdown().await;
 	}
 }

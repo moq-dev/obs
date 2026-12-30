@@ -26,7 +26,7 @@ Steps:
 
 3. **Verify MoQ playback and live failover/cutover.**
    - Inspect the published MoQ broadcast with `moq fetch catalog.json` and confirm all video renditions (expected dimensions, CBR bitrates, 2 s keyframes, zero B-frames) and AAC audio are present and decodable (`moq export ts | ffmpeg -v error -i - -frames:v 60 -f null -`).
-   - Configure a multitrack-capable Enhanced-RTMP standby target (for example, a second local `moq-ingest` instance forwarding to a separate MoQ broadcast) so the verbatim E-RTMP standby priming path fixed in `/quest/m0/ingest-multitrack-priming-and-validation-fixes.md` is exercised end-to-end; trigger live break-glass promotion (`POST /v1/break-glass`) while OBS 33 is actively publishing multiple renditions and confirm every rendition recovers cleanly with zero orphan inter-frame decode errors on the promoted target. (Optionally also verify promoting a MoQ standby target.)
+   - Configure a multitrack-capable Enhanced-RTMP standby target (for example, a second local `moq-ingest` instance forwarding to a separate MoQ broadcast) so the verbatim E-RTMP standby priming path is exercised end-to-end; trigger live break-glass promotion (`POST /v1/break-glass`) while OBS 33 is actively publishing multiple renditions and confirm every rendition recovers cleanly with zero orphan inter-frame decode errors on the promoted target. (Optionally also verify promoting a MoQ standby target.)
 
 4. **Fix any verified interop or doc mismatches and record results.**
    - Fix any concrete OBS 33 encoder setting, schema, or documentation discrepancy discovered during live testing in `ingest/src/multitrack.rs`, `README.md`, `ingest/README.md`, or `docs/troubleshooting.md`, adding a matching regression test where applicable.
@@ -34,7 +34,3 @@ Steps:
    - Run `just ci` on any code or doc edits.
 
 Public API: none (unless live OBS 33 verification uncovers a concrete bug in `ingest/src/multitrack.rs`). Wire: none.
-
-## Required
-
-- [Fix moq-ingest multitrack priming, routing-outage handling, and typed admin validation](/quest/m0/ingest-multitrack-priming-and-validation-fixes.md) - fixes per-track multitrack priming and routing-outage handling exercised during live failover

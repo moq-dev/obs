@@ -2,7 +2,7 @@
 
 ## Goal
 
-Delete the local FLV / Enhanced-RTMP video track-ID framing parser planned in `ingest/src/sink.rs` (`quest/m0/ingest-multitrack-priming-and-validation-fixes.md`) once `moq-rtmp` exposes video track IDs publicly on `Message` and `HeaderCache` ([moq-dev/moq#14955](https://github.com/moq-dev/moq/issues/14955)), keeping FLV/E-RTMP wire parsing owned in one place upstream so `moq-ingest` and `moq-rtmp` cannot drift on multitrack packets.
+Delete the local FLV / Enhanced-RTMP video track-ID framing parser in `ingest/src/sink.rs` once `moq-rtmp` exposes video track IDs publicly on `Message` and `HeaderCache` ([moq-dev/moq#14955](https://github.com/moq-dev/moq/issues/14955)), keeping FLV/E-RTMP wire parsing owned in one place upstream so `moq-ingest` and `moq-rtmp` cannot drift on multitrack packets.
 
 Non-goals: delaying `m0` multitrack priming fixes for upstream, or changing `moq-ingest`'s multitrack priming/cutover behavior.
 
@@ -28,10 +28,6 @@ Public API: none. Wire: none.
 ## Waiting
 
 - moq-dev/moq: land [moq-dev/moq#14955](https://github.com/moq-dev/moq/issues/14955) exposing video track IDs on `moq_rtmp::Message` and `HeaderCache` (check with `gh issue view 14955 --repo moq-dev/moq --json state`).
-
-## Required
-
-- [Fix moq-ingest multitrack priming, routing-outage handling, and typed admin validation](/quest/m0/ingest-multitrack-priming-and-validation-fixes.md) - introduces the temporary local E-RTMP track-ID helper that this quest deletes
 
 ## Related
 

@@ -614,6 +614,64 @@ async fn admin_payload_validation_does_not_mutate_break_glass_or_streams() {
 	let ingest = moq_ingest::start(config).await.unwrap();
 	let http = reqwest::Client::new();
 	let base = format!("http://{}", ingest.admin_addr);
+	let check = async |response: reqwest::Response, status, hint: &str| {
+		assert_eq!(response.status(), status);
+		assert_eq!(response.headers()["content-type"], "application/json");
+		let body: serde_json::Value = response.json().await.unwrap();
+		assert_eq!(body.as_object().unwrap().len(), 1);
+		assert!(body["error"].as_str().unwrap().contains(hint), "{body}");
+		assert!(!body.to_string().contains("SECRET"));
+	};
+	let put = || http.put(format!("{base}/v1/streams/missing/targets"));
+	let post = || http.post(format!("{base}/v1/break-glass"));
+	for req in [put(), post()] {
+		let syntax = req
+			.try_clone()
+			.unwrap()
+			.header("content-type", "application/json")
+			.body(r#"{"SECRET":"#);
+		check(syntax.send().await.unwrap(), StatusCode::BAD_REQUEST, "JSON").await;
+		check(
+			req.body("SECRET").send().await.unwrap(),
+			StatusCode::UNSUPPORTED_MEDIA_TYPE,
+			"application/json",
+		)
+		.await;
+	}
+	for (req, hint) in [
+		(
+			put().json(
+				&serde_json::json!({"targets":[{"id":"x","kind":"rtmp","role":"SECRET","url":"rtmp://host/app/key"}]}),
+			),
+			"role",
+		),
+		(
+			put().json(
+				&serde_json::json!({"targets":[{"id":"x","kind":"moq","stream_key":"SECRET","url":"https://host"}]}),
+			),
+			"rtmp",
+		),
+		(
+			post().json(&serde_json::json!({"disabled_groups":"SECRET"})),
+			"disabled_groups",
+		),
+		(post().json(&serde_json::json!({"reason":["SECRET"]})), "reason"),
+		(post().json(&serde_json::json!({"SECRET":true})), "unknown"),
+	] {
+		check(req.send().await.unwrap(), StatusCode::UNPROCESSABLE_ENTITY, hint).await;
+	}
+	let invalid = put().json(&serde_json::json!({"targets":[{"id":"x","kind":"rtmp","url":"SECRET://host/app/key"}]}));
+	check(invalid.send().await.unwrap(), StatusCode::BAD_REQUEST, "RTMP").await;
+	check(
+		post()
+			.json(&serde_json::json!({"reason":"SECRET"}))
+			.send()
+			.await
+			.unwrap(),
+		StatusCode::BAD_REQUEST,
+		"groups",
+	)
+	.await;
 
 	let response = http
 		.post(format!("{base}/v1/break-glass"))
@@ -680,7 +738,7 @@ async fn admin_payload_validation_does_not_mutate_break_glass_or_streams() {
 }
 
 #[tokio::test]
-async fn routing_webhook_validation_is_strict_and_isolates_bad_backups() {
+async fn routing_webhook_validation_is_strict_and_fails_closed() {
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let addr = listener.local_addr().unwrap();
 	let app = AxumRouter::new().route(
@@ -695,8 +753,10 @@ async fn routing_webhook_validation_is_strict_and_isolates_bad_backups() {
 				"healthy" => serde_json::json!({
 					"allow": true,
 					"stream_id": "camera-1",
-					"targets": [target, {"id": "backup", "role": "standby", "kind": "rtmp", "url": "rtmp://host/app"}]
+					"targets": [target, {"id": "backup", "role": "standby", "kind": "rtmp", "url": "rtmp://host/app/key"}]
 				}),
+				"bad-backup" => serde_json::json!({"allow":true, "targets":[target, {"id":"backup","role":"standby","kind":"rtmp","url":"rtmp://host/app"}]}),
+				"empty" => serde_json::json!({"allow":true,"targets":[]}),
 				"metadata" => serde_json::json!({"allow": true, "request_id": "opaque", "targets": [target]}),
 				"deny" => serde_json::json!({
 					"allow": false,
@@ -716,6 +776,20 @@ async fn routing_webhook_validation_is_strict_and_isolates_bad_backups() {
 	config.rtmp.bind = "127.0.0.1:0".parse().unwrap();
 	config.admin.bind = config.rtmp.bind;
 	config.webhook.route_url = Some(format!("http://{addr}/").parse().unwrap());
+	config.webhook.fallback_to_static = true;
+	config.routes = vec![StaticRoute {
+		app: None,
+		stream_key: "*".into(),
+		targets: vec![StaticTarget {
+			id: "fallback".into(),
+			group: None,
+			role: TargetRole::Active,
+			kind: "rtmp".into(),
+			url: "rtmp://host/app/key".into(),
+			broadcast: None,
+			stream_key: None,
+		}],
+	}];
 	let ingest = moq_ingest::start(config).await.unwrap();
 
 	let decision = ingest.router.resolve("live", "healthy", None, addr).await.unwrap();
@@ -728,9 +802,18 @@ async fn routing_webhook_validation_is_strict_and_isolates_bad_backups() {
 	assert!(!decision.allow);
 	assert_eq!(decision.reason.as_deref(), Some("denied"));
 	assert!(decision.targets.is_empty());
-	let decision = ingest.router.resolve("live", "secret", None, addr).await.unwrap();
-	assert!(!decision.allow);
-	assert!(!decision.reason.unwrap_or_default().contains("SECRET_TOKEN"));
+	let error = ingest.router.resolve("live", "secret", None, addr).await.unwrap_err();
+	assert!(!format!("{error:#}").contains("SECRET_TOKEN"));
+	for key in ["secret", "empty", "bad-backup"] {
+		let err = publish(ingest.rtmp_addr, "live", key)
+			.await
+			.err()
+			.expect("malformed approval");
+		assert!(
+			err.to_string().ends_with("NetStream.Publish.Denied: routing error"),
+			"{err}"
+		);
+	}
 
 	ingest.shutdown().await;
 	webhook.abort();
@@ -1716,7 +1799,14 @@ async fn multitrack_standby_replays_each_header_and_publishes_both_keyframes() {
 		video(0, 1, &avc_keyframe(1)[2..], 2000),
 		Message::new(MessageKind::Audio, Bytes::from_static(&[0xaf, 1, 0xde, 0xad]), 2000),
 	];
-	for msg in &frames {
+	let orphan = Message::new(
+		MessageKind::Video,
+		[&[0xa6, 1][..], b"avc1", &[0], &avc_interframe(3)[2..]].concat().into(),
+		2000,
+	);
+	send(&mut encoder, &frames[0]).await;
+	send(&mut encoder, &orphan).await;
+	for msg in &frames[1..] {
 		send(&mut encoder, msg).await;
 	}
 	for mut expected in headers.into_iter().chain(frames) {
@@ -1755,5 +1845,70 @@ async fn multitrack_standby_replays_each_header_and_publishes_both_keyframes() {
 	})
 	.await
 	.expect("waiting for both MoQ renditions and AAC");
+	ingest.shutdown().await;
+}
+
+#[tokio::test]
+async fn multitrack_cutover_waits_for_both_cached_video_tracks() {
+	let (old_addr, mut old) = spawn_rtmp_receiver().await;
+	let (new_addr, mut new) = spawn_rtmp_receiver().await;
+	let (ingest, mut enc, id) = rtmp_stream(old_addr, FailoverConfig::default()).await;
+	let tag = |first, packet, track, timestamp, payload: &[u8]| {
+		let data = [&[first, packet][..], b"avc1", &[track], payload].concat();
+		Message::new(MessageKind::Video, data.into(), timestamp)
+	};
+	let headers = [0, 1].map(|track| tag(0x96, 0, track, 0, &avc_seq_header()[5..]));
+	timeout(IO_WAIT, async {
+		for header in &headers {
+			send(&mut enc, header).await;
+			assert_eq!(old.recv().await.unwrap().1, *header);
+		}
+		assert!(
+			ingest
+				.registry
+				.update_targets(&id, vec![replacement(new_addr, "new")])
+				.await
+		);
+		wait_targets(&ingest, |targets| {
+			targets
+				.iter()
+				.any(|t| t.id == "new" && t.state == moq_ingest::target::TargetState::Connected)
+		})
+		.await;
+		let first = tag(0x96, 1, 1, 100, &avc_keyframe(1)[2..]);
+		send(&mut enc, &first).await;
+		for mut header in headers {
+			header.timestamp = 100;
+			assert_eq!(new.recv().await.unwrap().1, header);
+		}
+		assert_eq!(new.recv().await.unwrap().1, first);
+		assert_eq!(old.recv().await.unwrap().1, first);
+
+		// Only the outgoing publisher should get track 0 deltas. Later delivered
+		// packets serve as barriers so the negative assertion needs no timer.
+		for ts in [110, 120] {
+			let delta = tag(0xa6, 1, 0, ts, &avc_interframe(2)[2..]);
+			send(&mut enc, &delta).await;
+			assert_eq!(old.recv().await.unwrap().1, delta);
+		}
+		for msg in [
+			tag(0x96, 4, 0, 130, b"metadata"),
+			tag(0xa6, 1, 1, 140, &avc_interframe(3)[2..]),
+			Message::new(MessageKind::Audio, aac_seq_header(), 150),
+			tag(0x96, 0, 0, 160, &avc_seq_header()[5..]),
+		] {
+			send(&mut enc, &msg).await;
+			assert_eq!(new.recv().await.unwrap().1, msg);
+			assert_eq!(old.recv().await.unwrap().1, msg);
+		}
+		assert_eq!(ingest.registry.list().await[0].targets.len(), 2);
+		let last = tag(0x96, 1, 0, 170, &avc_keyframe(4)[2..]);
+		send(&mut enc, &last).await;
+		assert_eq!(new.recv().await.unwrap().1, last);
+		wait_targets(&ingest, |targets| targets.len() == 1 && targets[0].id == "new").await;
+	})
+	.await
+	.unwrap();
+	enc.finish().await.unwrap();
 	ingest.shutdown().await;
 }

@@ -349,7 +349,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	let decision = match route {
 		Ok(decision) => decision,
 		Err(err) => {
-			tracing::warn!(%peer, %app, %err, "routing error; rejecting publish");
+			tracing::warn!(%peer, %app, err = %format!("{err:#}"), "routing error; rejecting publish");
 			rt.metrics.streams_rejected_total.fetch_add(1, Ordering::Relaxed);
 			crate::reject(publish.reject("routing error")).await;
 			return;

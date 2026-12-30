@@ -211,3 +211,41 @@ fn target_structure_and_destinations_are_validated() {
 	assert!(validate_targets_strict(&[target.clone(), target.clone()]).is_err());
 	assert!(validate_targets_strict(&[target]).is_ok());
 }
+
+#[test]
+fn api_targets_classify_schema_before_url_and_round_trip_both_protocols() {
+	use serde_json::json;
+	for value in [
+		json!({"id":"out","kind":"rtmp","url":"rtmp://host/app/key"}),
+		json!({"id":"out","kind":"moq","url":"https://host","broadcast":"path","role":"standby"}),
+	] {
+		let spec = parse_target_json(&value).unwrap();
+		let mut nullable = value.clone();
+		nullable[if value["kind"] == "moq" {
+			"stream_key"
+		} else {
+			"broadcast"
+		}] = json!(null);
+		assert_eq!(parse_target_json(&nullable).unwrap(), spec);
+		assert_eq!(parse_target_json(&json!(spec)).unwrap(), spec);
+	}
+	let mut target = json!({"id":"x","kind":"rtmp","url":"SECRET"});
+	assert_eq!(parse_target_json(&target), Err(TargetJsonError::Url));
+	for (field, value) in [
+		("role", json!("SECRET")),
+		("kind", json!("SECRET")),
+		("group", json!([])),
+		("stream_key", json!(false)),
+		("url", json!(42)),
+		("id", json!(null)),
+	] {
+		let mut invalid = target.clone();
+		invalid[field] = value;
+		let Err(TargetJsonError::Schema(message)) = parse_target_json(&invalid) else {
+			panic!("{field}")
+		};
+		assert!(message.contains(field) && !message.contains("SECRET"));
+	}
+	target.as_object_mut().unwrap().remove("id");
+	assert_eq!(parse_target_json(&target), Err(TargetJsonError::Schema("id")));
+}

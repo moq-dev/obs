@@ -117,14 +117,14 @@ pub struct MultitrackConfig {
 	pub max_video_tracks: u32,
 	pub max_aggregate_bitrate_kbps: u64,
 	/// Optional replacement for the built-in ladder generator.
-	#[serde(deserialize_with = "config_webhook_url")]
+	#[serde(deserialize_with = "parse_http_webhook_url")]
 	pub config_webhook_url: Option<Url>,
 }
 
 // Url::parse silently strips whitespace such as tabs and trailing spaces.
 fn parse_url<E: serde::de::Error>(raw: String) -> Result<Url, E> {
 	if raw.chars().any(char::is_whitespace) {
-		return Err(E::custom("multitrack URLs must not contain whitespace"));
+		return Err(E::custom("URLs must not contain whitespace"));
 	}
 	Url::parse(&raw).map_err(E::custom)
 }
@@ -133,8 +133,21 @@ fn ingest_urls<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Url>, D::E
 	Vec::<String>::deserialize(de)?.into_iter().map(parse_url).collect()
 }
 
-fn config_webhook_url<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Url>, D::Error> {
+fn parse_http_webhook_url<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Url>, D::Error> {
 	Option::<String>::deserialize(de)?.map(parse_url).transpose()
+}
+
+fn validate_http_webhook_url(name: &str, url: &Url) -> anyhow::Result<()> {
+	anyhow::ensure!(
+		matches!(url.scheme(), "http" | "https") && url.has_host(),
+		"{name} must be an HTTP(S) URL with a host"
+	);
+	anyhow::ensure!(
+		url.username().is_empty() && url.password().is_none(),
+		"{name} must not contain credentials. Use webhook.bearer_token"
+	);
+	anyhow::ensure!(url.fragment().is_none(), "{name} must not contain a fragment");
+	Ok(())
 }
 
 impl Default for MultitrackConfig {
@@ -167,14 +180,7 @@ impl MultitrackConfig {
 			"multitrack.max_aggregate_bitrate_kbps must be greater than zero"
 		);
 		if let Some(url) = &self.config_webhook_url {
-			anyhow::ensure!(
-				matches!(url.scheme(), "http" | "https")
-					&& url.has_host()
-					&& url.fragment().is_none()
-					&& url.username().is_empty()
-					&& url.password().is_none(),
-				"multitrack.config_webhook_url must be an HTTP(S) URL without credentials or a fragment"
-			);
+			validate_http_webhook_url("multitrack.config_webhook_url", url)?;
 		} else if self.bind.is_some() {
 			anyhow::ensure!(
 				!self.ingest_urls.is_empty(),
@@ -350,10 +356,10 @@ impl Default for MoqConfig {
 #[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
 	/// Called on incoming RTMP publish (`POST`) to authenticate and return target destinations.
-	#[serde(default)]
+	#[serde(default, deserialize_with = "parse_http_webhook_url")]
 	pub route_url: Option<Url>,
 	/// Called asynchronously (`POST`) on stream lifecycle, target failure, and failover events.
-	#[serde(default)]
+	#[serde(default, deserialize_with = "parse_http_webhook_url")]
 	pub event_url: Option<Url>,
 	/// Optional `Authorization: Bearer <token>` header sent to webhooks.
 	#[serde(default)]
@@ -393,10 +399,7 @@ impl WebhookConfig {
 			("webhook.event_url", &self.event_url),
 		] {
 			if let Some(url) = url {
-				anyhow::ensure!(
-					matches!(url.scheme(), "http" | "https") && url.has_host(),
-					"{name} must be an HTTP(S) URL with a host"
-				);
+				validate_http_webhook_url(name, url)?;
 			}
 		}
 		anyhow::ensure!(

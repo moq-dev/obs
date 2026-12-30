@@ -218,9 +218,9 @@ The reason goes to the encoder and to the `moq-ingest` log:
 | `no matching route` | No `[[routes]]` entry matches the app and stream key. For `rtmp://host/live`, the app is `live`. |
 | `unauthorized` | The routing webhook answered 401 or 403. Check `[webhook].bearer_token` and the stream key. Static fallback never overrides a denial. |
 | `publish denied`, or your own text | The routing webhook answered `"allow": false`. |
-| `routing service unavailable` | The routing webhook failed, timed out (`timeout_ms`, 3 s by default), returned a non-2xx status other than 401 or 403, or returned an invalid `allow: true` payload. Use the final URL because redirects are never followed. Set `fallback_to_static = true` to use `[[routes]]` on these failures. |
+| `routing service unavailable` | The routing webhook is unavailable, timed out, redirected, returned a non-2xx status other than 401 or 403, or returned non-JSON, a non-object, or a missing/non-boolean `allow` response. Use the final URL because redirects are never followed. Set `fallback_to_static = true` to use `[[routes]]` for these outages. |
 | `server at capacity` | `max_streams` was reached. Raise it or add another server. |
-| `routing error` | The routing result was unusable. For webhooks, `allow: true` must contain nonempty, unique targets with strict protocol fields, an addressable `stream_id` when present, and at least one usable destination. A bad backup leg is isolated when another target is usable. |
+| `routing error` | The routing webhook returned malformed `allow: true` data. It fails closed even with `fallback_to_static = true`. Every target must have strict protocol fields and a usable destination, with an addressable `stream_id` when present. |
 | `moq-ingest accepts publishes only` | A player connected. Watch from the MoQ relay instead. |
 
 ### A target does not receive media

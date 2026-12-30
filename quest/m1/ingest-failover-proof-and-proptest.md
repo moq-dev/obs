@@ -38,10 +38,6 @@ Steps:
 
 Public API: none (internal refactoring of pure transition helpers + dev-only tests). Wire: none.
 
-## Required
-
-- [Fix moq-ingest multitrack priming, routing-outage handling, and typed admin validation](/quest/m0/ingest-multitrack-priming-and-validation-fixes.md) - establishes per-track multitrack priming and value-free admin errors verified by the simulation and proptest suites
-
 ## Related
 
 - [Replace moq-ingest local E-RTMP track-ID parser with upstream moq-rtmp API](/quest/m1/simplify/ertmp-track-ids-upstream.md) - simulation catches regressions when swapping the local E-RTMP helper for upstream `moq-rtmp`

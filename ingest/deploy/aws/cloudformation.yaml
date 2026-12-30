@@ -169,11 +169,15 @@ Parameters:
   RouteWebhookUrl:
     Type: String
     Default: ""
+    AllowedPattern: '^$|^https?://[^ @/?#]+([/?][^ #]*)?$'
+    ConstraintDescription: must be an HTTP(S) URL without whitespace, userinfo, or a fragment; use WebhookBearerToken for credentials.
     Description: Optional HTTP routing webhook URL called on every incoming RTMP publish.
 
   EventWebhookUrl:
     Type: String
     Default: ""
+    AllowedPattern: '^$|^https?://[^ @/?#]+([/?][^ #]*)?$'
+    ConstraintDescription: must be an HTTP(S) URL without whitespace, userinfo, or a fragment; use WebhookBearerToken for credentials.
     Description: Optional HTTP event webhook URL notified on stream/target/failover events.
 
   WebhookBearerToken:

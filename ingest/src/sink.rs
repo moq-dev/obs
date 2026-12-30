@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use moq_rtmp::{Client, Connect, Forward, HeaderCache, Import, Importer, Message, MessageKind};
+use std::collections::BTreeSet;
 use tokio::sync::{RwLock, mpsc, watch};
 use tokio::time::timeout;
 
@@ -301,6 +302,8 @@ impl Worker {
 	}
 
 	async fn pump(&mut self, output: &mut Output, mut needs_prime: bool) -> anyhow::Result<bool> {
+		// Once headers are replayed, wait only on the tracks in that snapshot.
+		let mut pending = BTreeSet::new();
 		let limit = self.failover.write_timeout();
 		loop {
 			let (msg, video_seen) = tokio::select! {
@@ -314,14 +317,17 @@ impl Worker {
 				}
 				item = self.rx.recv() => match item {
 					Some(SinkInput::Message { message, discontinuity, video_seen }) => {
-						needs_prime |= discontinuity;
+						if discontinuity {
+							needs_prime = true;
+							pending.clear();
+						}
 						(message, video_seen)
 					},
 					Some(SinkInput::Shutdown { unpublished }) => return Ok(unpublished),
 					None => return Ok(false),
 				}
 			};
-			if needs_prime {
+			if needs_prime && pending.is_empty() {
 				let cache = self.headers.read().await;
 				let ready = if video_seen {
 					msg.is_video_keyframe() && cache.has_video_header()
@@ -334,12 +340,26 @@ impl Worker {
 				let snapshot = cache.snapshot();
 				drop(cache);
 				for mut header in snapshot {
+					if header.kind == MessageKind::Video && header.is_sequence_header() {
+						pending.extend(video_track_ids(&header.data).context("invalid cached video header")?);
+					}
 					header.timestamp = msg.timestamp;
 					output.send(&header, limit).await?;
 				}
 			}
+			if !pending.is_empty() && msg.kind == MessageKind::Video && !msg.is_sequence_header() {
+				let Some(ids) = video_track_ids(&msg.data) else {
+					continue;
+				};
+				if msg.is_video_keyframe() {
+					pending.retain(|id| !ids.contains(id));
+				} else if is_coded_video_frame(&msg.data) && !pending.is_disjoint(&ids) {
+					// An aggregate tag must be forwarded or dropped as a whole.
+					continue;
+				}
+			}
 			output.send(&msg, limit).await?;
-			if needs_prime {
+			if needs_prime && pending.is_empty() {
 				needs_prime = false;
 				let _ = self.events.send((self.status.clone(), Event::Primed));
 			}
@@ -361,6 +381,42 @@ impl Worker {
 			messages.fetch_add(1, Ordering::Relaxed);
 			bytes.fetch_add(len, Ordering::Relaxed);
 		}
+	}
+}
+
+/// Mirror moq-rtmp's private flv::Tracks framing. The set is bounded by the
+/// one-byte ID space even when a packet repeats a track many times.
+fn video_track_ids(data: &[u8]) -> Option<BTreeSet<u8>> {
+	if data.first()? & 0x8f != 0x86 {
+		return Some(BTreeSet::from([0])); // Legacy FLV or single-track enhanced video.
+	}
+	let layout = data.get(1)? >> 4;
+	let mut rest = match layout {
+		0 => return Some(BTreeSet::from([*data.get(6)?])), // OneTrack
+		1 => data.get(6..)?,                               // ManyTracks shares a FourCC
+		2 => data.get(2..)?,                               // ManyTracksManyCodecs
+		_ => return None,
+	};
+	let mut ids = BTreeSet::new();
+	loop {
+		if layout == 2 {
+			rest = rest.get(4..)?;
+		}
+		let (&[id, a, b, c], payload) = rest.split_first_chunk()?;
+		rest = payload.get(u32::from_be_bytes([0, a, b, c]) as usize..)?;
+		ids.insert(id);
+		if rest.is_empty() {
+			return Some(ids);
+		}
+	}
+}
+
+fn is_coded_video_frame(data: &[u8]) -> bool {
+	match data.first().copied() {
+		Some(first) if first & 0x80 == 0 => first & 0x0f == 7 && data.get(1) == Some(&1),
+		Some(first) if first & 0x0f == 6 => data.get(1).is_some_and(|framing| matches!(framing & 0x0f, 1 | 3)),
+		Some(first) => matches!(first & 0x0f, 1 | 3),
+		None => false,
 	}
 }
 
