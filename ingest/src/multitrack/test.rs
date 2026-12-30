@@ -478,3 +478,76 @@ async fn slow_routing_allows_fallback_before_the_obs_deadline() {
 		server.shutdown().await;
 	}
 }
+
+use proptest::prelude::*;
+
+fn dimension() -> impl Strategy<Value = u32> {
+	prop_oneof![3 => 32..=16384u32, 1 => any::<u32>(), 1 => 0..=33u32]
+}
+
+fn bitrate() -> impl Strategy<Value = u64> {
+	prop_oneof![any::<u64>(), 0..=512u64, 1..=100_000u64, Just(u64::MAX)]
+}
+
+proptest! {
+	#![proptest_config(crate::test::cases())]
+	#[test]
+	fn generated_ladders_fit_both_limits_and_hide_authentication(
+		secret in crate::test::secret(),
+		(width,height) in (dimension(), dimension()),
+		(num,den) in (prop_oneof![4 => any::<u32>(), 1 => Just(0u32)], prop_oneof![4 => any::<u32>(), 1 => Just(0u32)]),
+		os in prop::sample::select(vec!["Windows","macOS","Linux"]),
+		vendors in prop::option::of(prop::collection::vec(prop_oneof![any::<u32>(), Just(0x10deu32), Just(0x1002u32), Just(0x8086u32)],0..8)),
+		gpu in prop::option::of(prop_oneof![0..8usize, any::<usize>()]),
+		vod in any::<bool>(),
+		(server_rate,client_rate) in (bitrate(),prop::option::of(bitrate())),
+		(server_tracks,client_tracks) in (1..=10u32,prop::option::of(prop_oneof![0..=10u32,any::<u32>()])),
+	) {
+		let config = MultitrackConfig {
+			max_aggregate_bitrate_kbps: server_rate,
+			max_video_tracks: server_tracks,
+			ingest_urls: vec!["rtmps://example.org/live".parse().unwrap()],
+			..Default::default()
+		};
+		let data: PostData = serde_json::from_value(json!({
+			"authentication": secret,
+			"capabilities":{"system":{"name": os}, "gpu": vendors.map(|v| v.into_iter().map(|id| json!({"vendor_id": id})).collect::<Vec<_>>())},
+			"preferences":{
+				"composition_gpu_index":gpu, "vod_track_audio":vod,
+				"maximum_aggregate_bitrate":client_rate, "maximum_video_tracks":client_tracks,
+				"canvases":[{"width":width, "height":height, "framerate":{"numerator":num,"denominator":den}}]
+			}
+		})).unwrap();
+		let tracks = server_tracks.min(client_tracks.unwrap_or(u32::MAX));
+		let budget = server_rate.min(client_rate.unwrap_or(u64::MAX));
+		let result = builtin_config(&config, data);
+		// At the minimum width, fitting an odd height to the next lower
+		// even row also scales the width below the OBS minimum (e.g. 32x2175).
+		let fits = (32..=16384).contains(&width) && (32..=16384).contains(&height)
+			&& !(width == 32 && height % 2 == 1)
+			&& num > 0 && den > 0 && tracks > 0
+			&& budget >= MIN_VIDEO_KBPS + AAC_KBPS * (1 + u64::from(vod));
+		prop_assert_eq!(result.is_ok(), fits);
+		match result {
+			Err(err) => prop_assert!(!err.contains(&secret)),
+			Ok(ladder) => {
+				prop_assert!(!serde_json::to_string(&ladder).unwrap().contains(&secret));
+				prop_assert!((1..=tracks as usize).contains(&ladder.encoder_configurations.len()));
+				let audio = ladder.audio_configurations;
+				let mut total = 0u128;
+				for track in audio.live.into_iter().chain(audio.vod.into_iter().flatten()) {
+					total += u128::from(track.settings["bitrate"].as_u64().unwrap());
+				}
+				for video in ladder.encoder_configurations {
+					prop_assert!(valid_size(video.width, video.height));
+					prop_assert_eq!((video.width % 2, video.height % 2), (0, 0));
+					prop_assert_eq!(&video.settings["rate_control"], "CBR");
+					let rate = video.settings["bitrate"].as_u64().unwrap();
+					prop_assert!(rate > 0);
+					total += u128::from(rate);
+				}
+				prop_assert!(total <= u128::from(budget));
+			}
+		}
+	}
+}

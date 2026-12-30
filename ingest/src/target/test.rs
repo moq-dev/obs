@@ -249,3 +249,36 @@ fn api_targets_classify_schema_before_url_and_round_trip_both_protocols() {
 	target.as_object_mut().unwrap().remove("id");
 	assert_eq!(parse_target_json(&target), Err(TargetJsonError::Schema("id")));
 }
+
+use crate::sink::TargetStatus;
+use crate::stream::TargetView;
+use proptest::prelude::*;
+
+proptest! {
+	#![proptest_config(crate::test::cases())]
+	#[test]
+	fn endpoint_and_admin_view_hide_credentials(
+		secret in crate::test::secret(),
+		app in "[a-z]{1,12}",
+		prefix in "[a-z/]{0,16}",
+	) {
+		let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+		let host = format!("{secret}:{secret}@example.org");
+		for destination in [
+			Destination::Moq { url: format!("https://{host}/{app}?jwt={secret}#{secret}").parse().unwrap(), broadcast: "public".into() },
+			Destination::Rtmp { url: format!("rtmps://{host}/{app}/{prefix}{secret}?key={secret}").parse().unwrap(), stream_key: None },
+			Destination::Rtmp { url: format!("rtmp://{host}/{app}").parse().unwrap(), stream_key: Some(secret.clone()) },
+		] {
+			let spec = TargetSpec { id: "out".into(), group: None, role: TargetRole::Active, destination };
+			let raw = serde_json::to_value(&spec).unwrap();
+			let parsed = parse_target_json(&raw).unwrap();
+			validate_targets_strict(std::slice::from_ref(&parsed)).unwrap();
+			let endpoint = parsed.destination.redacted_endpoint();
+			prop_assert!(endpoint.contains(&app));
+			prop_assert!(!endpoint.contains(&secret));
+			let status = TargetStatus::new(parsed.into(), TargetState::Connected);
+			let view = runtime.block_on(TargetView::snapshot(&status.spec, &status));
+			prop_assert!(!serde_json::to_string(&view).unwrap().contains(&secret));
+		}
+	}
+}

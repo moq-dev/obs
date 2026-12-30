@@ -1,6 +1,6 @@
 //! Live stream supervisor, registry, isolated fanout, automatic failover, and hot-attach control.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +45,26 @@ pub struct TargetView {
 	pub reconnects: u64,
 }
 
+impl TargetView {
+	pub(crate) async fn snapshot(spec: &TargetSpec, st: &TargetStatus) -> Self {
+		let state = *st.state.read().await;
+		let last_error = st.last_error.read().await.clone();
+		Self {
+			id: spec.id.clone(),
+			group: spec.effective_group().to_string(),
+			kind: spec.destination.kind_name().to_string(),
+			role: spec.role,
+			state,
+			endpoint: spec.destination.redacted_endpoint(),
+			last_error,
+			messages_forwarded: st.messages_forwarded.load(Ordering::Relaxed),
+			bytes_forwarded: st.bytes_forwarded.load(Ordering::Relaxed),
+			messages_dropped: st.messages_dropped.load(Ordering::Relaxed),
+			reconnects: st.reconnects.load(Ordering::Relaxed),
+		}
+	}
+}
+
 /// Snapshot of one live stream returned by `GET /v1/streams`.
 #[derive(Clone, Debug, Serialize)]
 pub struct StreamView {
@@ -60,6 +80,9 @@ pub struct StreamView {
 	pub targets: Vec<TargetView>,
 }
 
+// Role and group may change without redialing the same destination.
+type TargetList = Arc<RwLock<Vec<(Arc<TargetSpec>, Arc<TargetStatus>)>>>;
+
 struct RegisteredStream {
 	token: u64,
 	app: String,
@@ -67,7 +90,7 @@ struct RegisteredStream {
 	started_at_unix: u64,
 	started_at: Instant,
 	headers: Arc<RwLock<HeaderCache>>,
-	statuses: Arc<RwLock<Vec<Arc<TargetStatus>>>>,
+	statuses: TargetList,
 	failover_active: Arc<RwLock<bool>>,
 	cmd_tx: mpsc::UnboundedSender<StreamCommand>,
 	done: oneshot::Receiver<()>,
@@ -87,7 +110,7 @@ struct StreamSnapshotRef {
 	started_at_unix: u64,
 	started_at: Instant,
 	headers: Arc<RwLock<HeaderCache>>,
-	statuses: Arc<RwLock<Vec<Arc<TargetStatus>>>>,
+	statuses: TargetList,
 	failover_active: Arc<RwLock<bool>>,
 }
 
@@ -141,22 +164,8 @@ impl StreamRegistry {
 
 			let status_list = statuses.read().await.clone();
 			let mut targets = Vec::with_capacity(status_list.len());
-			for st in status_list {
-				let state = *st.state.read().await;
-				let last_error = st.last_error.read().await.clone();
-				targets.push(TargetView {
-					id: st.spec.id.clone(),
-					group: st.spec.effective_group().to_string(),
-					kind: st.spec.destination.kind_name().to_string(),
-					role: st.spec.role,
-					state,
-					endpoint: st.spec.destination.redacted_endpoint(),
-					last_error,
-					messages_forwarded: st.messages_forwarded.load(Ordering::Relaxed),
-					bytes_forwarded: st.bytes_forwarded.load(Ordering::Relaxed),
-					messages_dropped: st.messages_dropped.load(Ordering::Relaxed),
-					reconnects: st.reconnects.load(Ordering::Relaxed),
-				});
+			for (spec, st) in status_list {
+				targets.push(TargetView::snapshot(&spec, &st).await);
 			}
 
 			views.push(StreamView {
@@ -301,24 +310,179 @@ impl RunningTarget {
 	}
 }
 
+/// Each worker owns a distinct generation, even when a PUT reuses an id.
+/// Only active generations can affect health or acknowledge a cutover.
+type Generation = u64;
+
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, Eq, PartialEq, Hash))]
 struct Cutover {
-	draining: Vec<RunningTarget>,
-	pending: HashSet<String>,
+	draining: BTreeMap<Generation, Arc<TargetSpec>>,
+	pending: BTreeSet<Generation>,
 	deadline: Option<tokio::time::Instant>,
 }
 
 impl Cutover {
-	async fn retire(&mut self, statuses: &RwLock<Vec<Arc<TargetStatus>>>) {
-		self.deadline = None;
-		self.pending.clear();
-		statuses
-			.write()
-			.await
-			.retain(|status| !self.draining.iter().any(|t| Arc::ptr_eq(status, &t.status)));
-		for target in self.draining.drain(..) {
-			target.stop().await;
+	fn primed(&mut self, generation: Generation) -> bool {
+		if self.pending.remove(&generation) && self.pending.is_empty() {
+			self.retire();
+			return true;
 		}
+		false
+	}
+
+	fn retire(&mut self) {
+		*self = Self::default();
+	}
+}
+
+/// The supervisor owns all routing decisions. Workers report events in order;
+/// neither their telemetry locks nor the order in which tasks run is an input.
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, Eq, PartialEq, Hash))]
+struct Routing {
+	configured: Vec<Arc<TargetSpec>>,
+	policy: BreakGlassState,
+	auto_promoted: bool,
+	failover_deadline: Option<tokio::time::Instant>,
+	next: Generation,
+	active: BTreeMap<Generation, (Arc<TargetSpec>, TargetState)>,
+	cutover: Cutover,
+}
+
+impl Routing {
+	fn replace(&mut self, targets: Vec<TargetSpec>, now: tokio::time::Instant, config: &FailoverConfig) {
+		self.configured = targets.into_iter().map(Arc::new).collect();
+		self.reset_failover();
+		self.reconcile(now, config);
+	}
+
+	fn apply_break_glass(&mut self, policy: BreakGlassState, now: tokio::time::Instant, config: &FailoverConfig) {
+		// Restoring a configured primary steps down automatic failover. Repeating
+		// an override or changing an unrelated group must not drop its backup.
+		if self.configured.iter().any(|target| {
+			target.role == TargetRole::Active
+				&& self.policy.effective_role(target).is_none()
+				&& policy.effective_role(target).is_some()
+		}) {
+			self.reset_failover();
+		}
+		self.policy = policy;
+		self.reconcile(now, config);
+	}
+
+	// A new plan or restored primary gets a full handshake window. The
+	// independent deadline on an existing overlap must never move.
+	fn reset_failover(&mut self) {
+		self.auto_promoted = false;
+		self.failover_deadline = None;
+	}
+
+	fn inactive(&self) -> impl Iterator<Item = (&Arc<TargetSpec>, TargetState)> {
+		self.configured
+			.iter()
+			.filter_map(|spec| match self.policy.effective_role(spec) {
+				None => Some((spec, TargetState::Disabled)),
+				Some(TargetRole::Standby) if !self.auto_promoted => Some((spec, TargetState::Standby)),
+				_ => None,
+			})
+	}
+
+	fn health(
+		&mut self,
+		generation: Generation,
+		state: TargetState,
+		now: tokio::time::Instant,
+		config: &FailoverConfig,
+	) -> bool {
+		let Some((_, current)) = self.active.get_mut(&generation) else {
+			return false;
+		};
+		*current = state;
+		self.arm(now, config);
+		true
+	}
+
+	fn arm(&mut self, now: tokio::time::Instant, config: &FailoverConfig) {
+		let exhausted = self.active.values().all(|(_, state)| *state != TargetState::Connected);
+		let standby = self.inactive().any(|(_, state)| state == TargetState::Standby);
+		if exhausted && standby {
+			self.failover_deadline
+				.get_or_insert_with(|| now + config.failover_after());
+		} else {
+			self.failover_deadline = None;
+		}
+		debug_assert!(!self.auto_promoted || self.failover_deadline.is_none());
+	}
+
+	fn promote(&mut self, now: tokio::time::Instant, config: &FailoverConfig) {
+		debug_assert!(self.failover_deadline.is_some_and(|at| at <= now));
+		self.auto_promoted = true;
+		self.reconcile(now, config);
+	}
+
+	fn reconcile(&mut self, now: tokio::time::Instant, config: &FailoverConfig) {
+		let mut incoming = BTreeMap::new();
+		for spec in &self.configured {
+			match self.policy.effective_role(spec) {
+				None => continue,
+				Some(TargetRole::Standby) if !self.auto_promoted => continue,
+				_ => incoming.insert(&spec.id, spec),
+			};
+		}
+
+		let cutover = &mut self.cutover;
+		let mut outgoing = BTreeMap::new();
+		for (generation, (spec, state)) in self.active.extract_if(.., |_, (spec, state)| {
+			if let Some(&next) = incoming.get(&spec.id)
+				&& next.destination == spec.destination
+				&& (*state != TargetState::Failed || self.auto_promoted)
+			{
+				incoming.remove(&spec.id);
+				spec.clone_from(next);
+				return false;
+			}
+			true
+		}) {
+			cutover.pending.remove(&generation);
+			if state != TargetState::Failed {
+				outgoing.insert(generation, spec);
+			}
+		}
+
+		// Removal alone needs no overlap. Never dial a publisher slot until its
+		// previous owner has stopped, including on A -> B -> A or credential rotation.
+		if !incoming.is_empty() {
+			cutover.draining.extend(outgoing);
+			cutover.draining.retain(|_, old| {
+				!incoming
+					.values()
+					.any(|new| old.destination.same_publisher(&new.destination))
+			});
+		}
+		for spec in incoming.into_values() {
+			self.next += 1;
+			self.active.insert(self.next, (spec.clone(), TargetState::Connecting));
+			cutover.pending.insert(self.next);
+		}
+		if cutover.draining.is_empty() || cutover.pending.is_empty() {
+			cutover.retire();
+		} else {
+			// A second update must not extend the first overlap.
+			cutover
+				.deadline
+				.get_or_insert_with(|| now + std::time::Duration::from_millis(config.cutover_timeout_ms));
+		}
+
+		debug_assert!(cutover.pending.iter().all(|id| self.active.contains_key(id)));
+		debug_assert!(cutover.draining.keys().all(|id| !self.active.contains_key(id)));
+		debug_assert_eq!(cutover.deadline.is_some(), !cutover.pending.is_empty());
+		debug_assert!(
+			self.active
+				.values()
+				.all(|(spec, _)| self.policy.effective_role(spec).is_some())
+		);
+		self.arm(now, config);
 	}
 }
 
@@ -329,13 +493,33 @@ async fn deadline(at: Option<tokio::time::Instant>) {
 	}
 }
 
-struct DormantTarget {
-	status: Arc<TargetStatus>,
+struct Session<D> {
+	router: Arc<Router>,
+	registry: Arc<StreamRegistry>,
+	failover: FailoverConfig,
+	metrics: Arc<Metrics>,
+	shutdown_rx: watch::Receiver<bool>,
+	dial: D,
 }
 
 /// Handle one incoming RTMP [`Publish`] end-to-end: authorize/route, open, fan out,
 /// supervise failover and live break-glass commands, and clean up.
 pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
+	let session = Session {
+		router: rt.router,
+		registry: rt.registry,
+		failover: rt.failover,
+		metrics: rt.metrics,
+		shutdown_rx: rt.shutdown_rx,
+		dial: move |spec: &TargetSpec| match spec.destination {
+			Destination::Rtmp { .. } => Dialer::Rtmp(rt.rtmp_tls.clone()),
+			Destination::Moq { .. } => Dialer::Moq(Box::new(rt.moq_client.clone()), rt.origin_pool.clone()),
+		},
+	};
+	run_publish(publish, session).await;
+}
+
+async fn run_publish<S: RtmpStream>(publish: Publish<S>, rt: Session<impl Fn(&TargetSpec) -> Dialer>) {
 	let peer = publish.peer();
 	let app = publish.app().to_string();
 	let stream_key = strip_client_config_id(publish.stream_key());
@@ -431,37 +615,24 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 	});
 
 	let (health_tx, mut health_rx) = mpsc::unbounded_channel();
-	let mut cutover = Cutover::default();
-	let mut configured_targets = decision.targets;
-	let mut break_glass = rt.router.break_glass().await;
-	let mut running: HashMap<String, RunningTarget> = HashMap::new();
-	let mut dormant: HashMap<String, DormantTarget> = HashMap::new();
-	let mut auto_promoted = false;
+	let mut targets = Targets {
+		workers: BTreeMap::new(),
+		statuses,
+		headers,
+		events: health_tx,
+	};
+	let mut routing = Routing {
+		policy: rt.router.break_glass().await,
+		..Default::default()
+	};
+	routing.replace(decision.targets, tokio::time::Instant::now(), &rt.failover);
+	targets.sync(&routing, &stream_id, &rt, false).await;
+
 	let mut cmd_closed = false;
 	let mut video_seen = false;
-
-	reconcile_targets(
-		&stream_id,
-		&configured_targets,
-		&break_glass,
-		auto_promoted,
-		false,
-		&mut running,
-		&mut cutover,
-		&mut dormant,
-		&statuses,
-		&headers,
-		&health_tx,
-		&rt,
-	)
-	.await;
-
-	let mut failover_deadline = None;
-	update_failover_timer(&running, &dormant, auto_promoted, &rt.failover, &mut failover_deadline).await;
 	let mut unpublished = false;
 	let mut terminated = false;
 	let ended_reason;
-
 	loop {
 		tokio::select! {
 			biased;
@@ -469,26 +640,61 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 				ended_reason = "shutdown".into();
 				break;
 			}
-			_ = deadline(cutover.deadline) => {
-				tracing::warn!(%stream_id, pending = ?cutover.pending, "cutover timed out");
-				cutover.retire(&statuses).await;
+			_ = deadline(routing.cutover.deadline) => {
+				tracing::warn!(%stream_id, pending = ?routing.cutover.pending, "cutover timed out");
+				routing.cutover.retire();
+			}
+			// Consume queued health before expiring the timer or reconciling a
+			// PUT. Neither a connect nor a permanently closed worker can be missed.
+			Some((generation, event)) = health_rx.recv() => {
+				match event {
+					Event::Primed if routing.cutover.primed(generation) => {}
+					Event::Primed => continue,
+					Event::Health(update) => {
+						if !routing.health(generation, update.state, tokio::time::Instant::now(), &rt.failover) {
+							continue;
+						}
+						let event = match update.state {
+							TargetState::Connected => "target.connected",
+							TargetState::Reconnecting | TargetState::Failed => "target.failed",
+							_ => continue,
+						};
+						let (spec, _) = &routing.active[&generation];
+						rt.router.emit_event(WebhookEvent {
+							event: event.into(),
+							timestamp: unix_now(),
+							stream_id: Some(stream_id.clone()),
+							target_id: Some(spec.id.clone()),
+							group: Some(spec.effective_group().into()),
+							detail: update.detail,
+						});
+						continue;
+					}
+				}
+			}
+			_ = deadline(routing.failover_deadline) => {
+				routing.promote(tokio::time::Instant::now(), &rt.failover);
+				rt.metrics.failovers_total.fetch_add(1, Ordering::Relaxed);
+				tracing::warn!(%stream_id, "primary targets unhealthy past failover window; promoting standby targets");
+				rt.router.emit_event(WebhookEvent {
+					event: "failover.activated".into(),
+					timestamp: unix_now(),
+					stream_id: Some(stream_id.clone()),
+					target_id: None,
+					group: None,
+					detail: Some("primary targets unhealthy; standby promoted".into()),
+				});
 			}
 			cmd = cmd_rx.recv(), if !cmd_closed => {
-				let reset_failover = match cmd {
-					Some(StreamCommand::UpdateTargets(next_targets)) => {
-						tracing::info!(%stream_id, count = next_targets.len(), "updating stream targets live");
-						configured_targets = next_targets;
-						true
+				let now = tokio::time::Instant::now();
+				match cmd {
+					Some(StreamCommand::UpdateTargets(next)) => {
+						tracing::info!(%stream_id, count = next.len(), "updating stream targets live");
+						routing.replace(next, now, &rt.failover);
 					}
-					Some(StreamCommand::ApplyBreakGlass(next_bg)) => {
-						tracing::warn!(%stream_id, ?next_bg, "applying global break-glass to live stream");
-						let restored = configured_targets.iter().any(|target| {
-							target.role == TargetRole::Active
-								&& break_glass.effective_role(target).is_none()
-								&& next_bg.effective_role(target).is_some()
-						});
-						break_glass = next_bg;
-						restored
+					Some(StreamCommand::ApplyBreakGlass(next)) => {
+						tracing::warn!(%stream_id, ?next, "applying global break-glass to live stream");
+						routing.apply_break_glass(next, now, &rt.failover);
 					}
 					Some(StreamCommand::Terminate { abort }) => {
 						tracing::info!(%stream_id, abort, "stream terminated");
@@ -500,93 +706,6 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 						cmd_closed = true;
 						continue;
 					}
-				};
-				if reset_failover {
-					auto_promoted = false;
-					*failover_active.write().await = false;
-					failover_deadline = None;
-				}
-				reconcile_targets(
-					&stream_id,
-					&configured_targets,
-					&break_glass,
-					auto_promoted,
-					true,
-					&mut running,
-					&mut cutover,
-					&mut dormant,
-					&statuses,
-					&headers,
-					&health_tx,
-					&rt,
-				)
-				.await;
-				// An empty set or a retained worker in backoff may send no further health events.
-				update_failover_timer(&running, &dormant, auto_promoted, &rt.failover, &mut failover_deadline).await;
-			}
-			Some((status, event)) = health_rx.recv() => {
-				// Queued events from a previous generation can carry the same ID.
-				let id = &status.spec.id;
-				if !running.get(id).is_some_and(|target| Arc::ptr_eq(&target.status, &status)) {
-					continue;
-				}
-				let Event::Health(update) = event else {
-					if cutover.pending.remove(id) && cutover.pending.is_empty() {
-						cutover.retire(&statuses).await;
-					}
-					continue;
-				};
-				if update.state == TargetState::Connected {
-					rt.router.emit_event(WebhookEvent {
-						event: "target.connected".into(),
-						timestamp: unix_now(),
-						stream_id: Some(stream_id.clone()),
-						target_id: Some(update.target_id.clone()),
-						group: Some(update.group.clone()),
-						detail: None,
-					});
-				} else if matches!(update.state, TargetState::Reconnecting | TargetState::Failed) {
-					rt.router.emit_event(WebhookEvent {
-						event: "target.failed".into(),
-						timestamp: unix_now(),
-						stream_id: Some(stream_id.clone()),
-						target_id: Some(update.target_id.clone()),
-						group: Some(update.group.clone()),
-						detail: update.detail.clone(),
-					});
-				}
-				update_failover_timer(&running, &dormant, auto_promoted, &rt.failover, &mut failover_deadline).await;
-			}
-			_ = deadline(failover_deadline) => {
-				failover_deadline = None;
-				if !auto_promoted && !dormant.is_empty() && all_running_unhealthy(&running).await {
-					auto_promoted = true;
-					*failover_active.write().await = true;
-					rt.metrics.failovers_total.fetch_add(1, Ordering::Relaxed);
-					tracing::warn!(%stream_id, "primary targets unhealthy past failover window; promoting standby targets");
-					rt.router.emit_event(WebhookEvent {
-						event: "failover.activated".into(),
-						timestamp: unix_now(),
-						stream_id: Some(stream_id.clone()),
-						target_id: None,
-						group: None,
-						detail: Some("primary targets unhealthy; standby promoted".into()),
-					});
-					reconcile_targets(
-						&stream_id,
-						&configured_targets,
-						&break_glass,
-						auto_promoted,
-						true,
-						&mut running,
-						&mut cutover,
-						&mut dormant,
-						&statuses,
-						&headers,
-						&health_tx,
-						&rt,
-					)
-					.await;
 				}
 			}
 			msg = published.next() => {
@@ -596,11 +715,12 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 						rt.metrics.messages_ingested_total.fetch_add(1, Ordering::Relaxed);
 						rt.metrics.bytes_ingested_total.fetch_add(len, Ordering::Relaxed);
 						video_seen |= msg.kind == moq_rtmp::MessageKind::Video;
-						headers.write().await.observe(&msg);
+						targets.headers.write().await.observe(&msg);
 						let shared = Arc::new(msg);
-						for target in running.values_mut().chain(cutover.draining.iter_mut()) {
+						for target in targets.workers.values_mut() {
 							target.enqueue(&shared, video_seen, &rt.metrics);
 						}
+						continue;
 					}
 					Ok(None) => {
 						unpublished = published.unpublished();
@@ -615,6 +735,8 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 				}
 			}
 		}
+		targets.sync(&routing, &stream_id, &rt, true).await;
+		*failover_active.write().await = routing.auto_promoted;
 	}
 
 	// Free the slot as soon as the encoder leaves: a cleanly finished MoQ sink keeps its
@@ -635,7 +757,7 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 
 	// Drain every target concurrently so one slow sink never idles its siblings.
 	let mut drains = tokio::task::JoinSet::new();
-	for target in running.into_values().chain(cutover.draining) {
+	for target in targets.workers.into_values() {
 		drains.spawn(target.finish(unpublished && !terminated, shutdown_rx.clone()));
 	}
 	drains.join_all().await;
@@ -661,166 +783,73 @@ fn strip_client_config_id(key: &str) -> String {
 	result
 }
 
-async fn all_running_unhealthy(running: &HashMap<String, RunningTarget>) -> bool {
-	for target in running.values() {
-		if *target.status.state.read().await == TargetState::Connected {
-			return false;
+/// Apply a routing decision to the actual tasks. A stop includes joining the
+/// worker before starting any replacements, so publisher slots cannot race.
+struct Targets {
+	workers: BTreeMap<Generation, RunningTarget>,
+	statuses: TargetList,
+	headers: Arc<RwLock<HeaderCache>>,
+	events: mpsc::UnboundedSender<(Generation, Event)>,
+}
+
+impl Targets {
+	async fn sync(
+		&mut self,
+		routing: &Routing,
+		stream_id: &str,
+		rt: &Session<impl Fn(&TargetSpec) -> Dialer>,
+		hot_attach: bool,
+	) {
+		let stopped = self.workers.extract_if(.., |id, _| {
+			!routing.active.contains_key(id) && !routing.cutover.draining.contains_key(id)
+		});
+		for (_, worker) in stopped {
+			worker.stop().await;
 		}
-	}
-	true
-}
 
-async fn update_failover_timer(
-	running: &HashMap<String, RunningTarget>,
-	dormant: &HashMap<String, DormantTarget>,
-	auto_promoted: bool,
-	failover: &FailoverConfig,
-	deadline: &mut Option<tokio::time::Instant>,
-) {
-	if !auto_promoted && !dormant.is_empty() && all_running_unhealthy(running).await {
-		deadline.get_or_insert_with(|| tokio::time::Instant::now() + failover.failover_after());
-	} else {
-		*deadline = None;
-	}
-}
-
-/// Reconcile running and dormant target workers against `(configured_targets, break_glass, auto_promoted)`.
-#[allow(
-	clippy::too_many_arguments,
-	reason = "stream supervisor wires per-target channels and state"
-)]
-async fn reconcile_targets(
-	stream_id: &str,
-	configured: &[TargetSpec],
-	break_glass: &BreakGlassState,
-	auto_promoted: bool,
-	hot_attach: bool,
-	running: &mut HashMap<String, RunningTarget>,
-	cutover: &mut Cutover,
-	dormant: &mut HashMap<String, DormantTarget>,
-	statuses: &Arc<RwLock<Vec<Arc<TargetStatus>>>>,
-	headers: &Arc<RwLock<HeaderCache>>,
-	health_tx: &mpsc::UnboundedSender<(Arc<TargetStatus>, Event)>,
-	rt: &Runtime,
-) {
-	let mut desired_active: HashMap<String, TargetSpec> = HashMap::new();
-	let mut desired_standby: HashMap<String, TargetSpec> = HashMap::new();
-	let mut disabled_views: Vec<Arc<TargetStatus>> = Vec::new();
-
-	for spec in configured {
-		match break_glass.effective_role(spec) {
-			None => {
-				disabled_views.push(TargetStatus::new(spec.clone(), TargetState::Disabled));
-			}
-			Some(TargetRole::Active) => {
-				desired_active.insert(spec.id.clone(), spec.clone());
-			}
-			Some(TargetRole::Standby) => {
-				if auto_promoted {
-					desired_active.insert(spec.id.clone(), spec.clone());
-				} else {
-					desired_standby.insert(spec.id.clone(), spec.clone());
+		for (&generation, (spec, _)) in &routing.active {
+			self.workers.entry(generation).or_insert_with(|| {
+				let status = TargetStatus::new(spec.clone(), TargetState::Connecting);
+				let (tx, rx) = mpsc::channel(rt.failover.target_queue_capacity);
+				let (shutdown_tx, shutdown_rx) = watch::channel(None);
+				let worker = Worker {
+					stream_id: stream_id.to_string(),
+					generation,
+					status: status.clone(),
+					headers: self.headers.clone(),
+					rx,
+					shutdown_rx,
+					events: self.events.clone(),
+					failover: rt.failover.clone(),
+					metrics: rt.metrics.clone(),
+				};
+				let handle = tokio::spawn(worker.run((rt.dial)(spec), hot_attach));
+				RunningTarget {
+					status,
+					tx,
+					shutdown_tx,
+					handle,
+					dropped_since_last_send: false,
 				}
-			}
-		}
-	}
-
-	// A repeated update keeps the original deadline and any outstanding replacements.
-	let removed = running.extract_if(|id, cur| {
-		desired_active.get(id).is_none_or(|next| {
-			next.destination != cur.status.spec.destination || (!auto_promoted && cur.tx.is_closed())
-		})
-	});
-	let mut outgoing = Vec::new();
-	for (id, target) in removed {
-		cutover.pending.remove(&id);
-		outgoing.push(target);
-	}
-	desired_active.retain(|id, _| !running.contains_key(id));
-	if desired_active.is_empty() {
-		for target in outgoing {
-			target.stop().await;
-		}
-	} else {
-		cutover.draining.extend(outgoing);
-	}
-	let mut keep = Vec::new();
-	for target in cutover.draining.drain(..) {
-		if desired_active
-			.values()
-			.any(|next| target.status.spec.destination.same_publisher(&next.destination))
-		{
-			target.stop().await;
-		} else {
-			keep.push(target);
-		}
-	}
-	cutover.draining = keep;
-	if cutover.draining.is_empty() {
-		cutover.pending.clear();
-		cutover.deadline = None;
-	} else {
-		cutover.pending.extend(desired_active.keys().cloned());
-		if cutover.pending.is_empty() {
-			cutover.retire(statuses).await;
-		} else {
-			cutover.deadline.get_or_insert_with(|| {
-				tokio::time::Instant::now() + std::time::Duration::from_millis(rt.failover.cutover_timeout_ms)
 			});
 		}
-	}
 
-	// Spawn newly active targets.
-	for (id, spec) in desired_active {
-		dormant.remove(&id);
-		let status = TargetStatus::new(spec, TargetState::Connecting);
-		let (tx, rx) = mpsc::channel(rt.failover.target_queue_capacity);
-		let (shutdown_tx, shutdown_rx) = watch::channel(None);
-		let dialer = match status.spec.destination {
-			Destination::Rtmp { .. } => Dialer::Rtmp(rt.rtmp_tls.clone()),
-			Destination::Moq { .. } => Dialer::Moq(Box::new(rt.moq_client.clone()), rt.origin_pool.clone()),
-		};
-		let worker = Worker {
-			stream_id: stream_id.to_string(),
-			status: status.clone(),
-			headers: headers.clone(),
-			rx,
-			shutdown_rx,
-			events: health_tx.clone(),
-			failover: rt.failover.clone(),
-			metrics: rt.metrics.clone(),
-		};
-		let handle = tokio::spawn(worker.run(dialer, hot_attach));
-		running.insert(
-			id,
-			RunningTarget {
-				status,
-				tx,
-				shutdown_tx,
-				handle,
-				dropped_since_last_send: false,
-			},
+		debug_assert_eq!(
+			self.workers.len(),
+			routing.active.len() + routing.cutover.draining.len()
 		);
-	}
-
-	// Update dormant standby map.
-	dormant.retain(|id, _| desired_standby.contains_key(id));
-	for (id, spec) in desired_standby {
-		dormant.entry(id).or_insert_with(|| DormantTarget {
-			status: TargetStatus::new(spec, TargetState::Standby),
+		let running = self.workers.iter().map(|(id, worker)| {
+			let spec = routing
+				.active
+				.get(id)
+				.map_or_else(|| &routing.cutover.draining[id], |(spec, _)| spec);
+			(spec.clone(), worker.status.clone())
 		});
+		let idle = routing
+			.inactive()
+			.map(|(spec, state)| (spec.clone(), TargetStatus::new(spec.clone(), state)));
+		*self.statuses.write().await = running.chain(idle).collect();
 	}
-
-	// Refresh status slice exposed to `GET /v1/streams`.
-	let mut all_statuses = Vec::with_capacity(running.len() + dormant.len() + disabled_views.len());
-	for t in running.values().chain(&cutover.draining) {
-		all_statuses.push(t.status.clone());
-	}
-	for t in dormant.values() {
-		all_statuses.push(t.status.clone());
-	}
-	all_statuses.extend(disabled_views);
-	*statuses.write().await = all_statuses;
 }
 
 #[cfg(test)]

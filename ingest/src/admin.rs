@@ -71,7 +71,7 @@ fn parse_update_targets(value: Value) -> Result<Vec<TargetSpec>, ApiError> {
 		.get("targets")
 		.and_then(Value::as_array)
 		.ok_or_else(|| schema("targets must be an array"))?;
-	values
+	let targets = values
 		.iter()
 		.enumerate()
 		.map(|(index, value)| {
@@ -80,7 +80,9 @@ fn parse_update_targets(value: Value) -> Result<Vec<TargetSpec>, ApiError> {
 				TargetJsonError::Url => error(StatusCode::BAD_REQUEST, format!("target {index} invalid URL")),
 			})
 		})
-		.collect()
+		.collect::<Result<Vec<_>, _>>()?;
+	validate_targets_strict(&targets).map_err(|err| error(StatusCode::BAD_REQUEST, err.to_string()))?;
+	Ok(targets)
 }
 
 fn parse_break_glass(value: Value) -> Result<BreakGlassState, ApiError> {
@@ -213,7 +215,6 @@ async fn update_stream_targets(
 	body: Result<Json<Value>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
 	let targets = parse_update_targets(json_body(body)?)?;
-	validate_targets_strict(&targets).map_err(|err| error(StatusCode::BAD_REQUEST, err.to_string()))?;
 	if state.registry.update_targets(&id, targets).await {
 		Ok(StatusCode::ACCEPTED)
 	} else {
@@ -256,3 +257,6 @@ async fn notify_break_glass(admin: &AdminState, state: BreakGlassState) -> Json<
 		streams_notified,
 	})
 }
+
+#[cfg(test)]
+mod test;

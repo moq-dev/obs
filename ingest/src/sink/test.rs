@@ -107,29 +107,85 @@ async fn failures_are_visible_before_close_and_shutdown_interrupts_close() {
 			TargetState::Failed,
 		),
 	] {
-		let (shutdown, shutdown_rx) = watch::channel(None);
-		let (_tx, rx) = mpsc::channel(1);
-		let (events, mut updates) = mpsc::unbounded_channel();
-		let spec = serde_json::from_str(r#"{"id":"out","kind":"rtmp","url":"rtmp://localhost/live/key"}"#).unwrap();
-		let mut worker = Worker {
-			stream_id: "cam".into(),
-			status: TargetStatus::new(spec, TargetState::Connected),
-			headers: Arc::default(),
-			rx,
-			shutdown_rx,
-			events,
-			failover: FailoverConfig::default(),
-			metrics: Arc::default(),
+		reported_failure(error, expected).await;
+	}
+}
+
+async fn reported_failure(error: anyhow::Error, expected: TargetState) -> crate::stream::TargetView {
+	let (shutdown, shutdown_rx) = watch::channel(None);
+	let (_tx, rx) = mpsc::channel(1);
+	let (events, mut updates) = mpsc::unbounded_channel();
+	let spec: crate::target::TargetSpec =
+		serde_json::from_str(r#"{"id":"out","kind":"rtmp","url":"rtmp://localhost/live/key"}"#).unwrap();
+	let mut worker = Worker {
+		stream_id: "cam".into(),
+		generation: 1,
+		status: TargetStatus::new(Arc::new(spec), TargetState::Connected),
+		headers: Arc::default(),
+		rx,
+		shutdown_rx,
+		events,
+		failover: FailoverConfig::default(),
+		metrics: Arc::default(),
+	};
+	let mut backoff = Backoff::new(worker.failover.reconnect_min(), worker.failover.reconnect_max());
+	let close = async {
+		let (_, Event::Health(update)) = updates.try_recv().unwrap() else {
+			panic!("expected health notification before close");
 		};
-		let mut backoff = Backoff::new(worker.failover.reconnect_min(), worker.failover.reconnect_max());
-		let close = async {
-			let (_, Event::Health(update)) = updates.try_recv().unwrap() else {
-				panic!("expected health notification before close");
-			};
-			assert_eq!(update.state, expected);
-			shutdown.send(Some(false)).unwrap();
-			std::future::pending().await
-		};
-		assert!(!worker.retry(error, "rtmp://localhost/live", close, &mut backoff).await);
+		assert_eq!(update.state, expected);
+		shutdown.send(Some(false)).unwrap();
+		std::future::pending().await
+	};
+	assert!(!worker.retry(error, "rtmp://localhost/live", close, &mut backoff).await);
+	crate::stream::TargetView::snapshot(&worker.status.spec, &worker.status).await
+}
+
+#[test]
+fn failure_details_distinguish_local_causes_without_peer_text() {
+	for (error, expected) in [
+		(
+			moq_rtmp::Error::Session("rtmps tls handshake: private".into()),
+			"RTMPS TLS handshake failed",
+		),
+		(
+			moq_rtmp::Error::Session("RTMP forward request timed out".into()),
+			"RTMP forward request timed out",
+		),
+		(
+			moq_rtmp::Error::Session("RTMP handshake timed out".into()),
+			"RTMP handshake timed out",
+		),
+		(moq_rtmp::Error::Unsupported("private".into()), "unsupported RTMP codec"),
+	] {
+		assert_eq!(failure_detail(&error.into()), expected);
+	}
+	let timeout = moq_tokio::Error::ConnectTimeout(std::time::Duration::from_secs(1));
+	assert_eq!(failure_detail(&timeout.into()), "MoQ connection timed out");
+	let race = moq_tokio::Error::TransportRace {
+		quic: Arc::new(moq_tokio::Error::RefusedRedirect("private".into())),
+		websocket: Arc::new(moq_tokio::Error::ConnectFailed),
+	};
+	assert_eq!(
+		failure_detail(&race.into()),
+		"MoQ QUIC and WebSocket transports both failed"
+	);
+}
+
+proptest::proptest! {
+	#![proptest_config(crate::test::cases())]
+	#[test]
+	fn peer_failures_cannot_echo_credentials(secret in crate::test::secret()) {
+		let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+		let unknown = format!("rtmp: the server ended the stream: NetStream.Publish.{secret}: NetStream.Publish.BadName");
+		proptest::prop_assert_eq!(rtmp_detail(&unknown), "RTMP session failed");
+		for (code, state) in [("BadName", TargetState::Reconnecting), ("Unauthorized", TargetState::Failed)] {
+			let reason = format!("rtmp publish rejected by remote: NetStream.Publish.{code}: {secret}");
+			let error = moq_rtmp::Error::Session(reason).into();
+			let view = runtime.block_on(reported_failure(error, state));
+			let expected = format!("NetStream.Publish.{code}");
+			proptest::prop_assert_eq!(view.last_error.as_ref(), Some(&expected));
+			proptest::prop_assert!(!serde_json::to_string(&view).unwrap().contains(&secret));
+		}
 	}
 }

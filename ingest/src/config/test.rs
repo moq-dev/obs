@@ -335,3 +335,105 @@ fn all_webhook_urls_reject_whitespace_credentials_and_fragments() {
 		}
 	}
 }
+
+use super::{StaticRoute, StaticTarget};
+use crate::router::expand_static_target;
+use proptest::prelude::*;
+
+fn route(app: Option<&str>, key: &str) -> StaticRoute {
+	StaticRoute {
+		app: app.map(str::to_owned),
+		stream_key: key.into(),
+		targets: vec![StaticTarget {
+			id: "out".into(),
+			kind: "moq".into(),
+			group: None,
+			role: Default::default(),
+			url: "https://relay/live".into(),
+			broadcast: Some("public".into()),
+			stream_key: None,
+		}],
+	}
+}
+
+proptest! {
+	#![proptest_config(crate::test::cases())]
+
+	#[test]
+	fn config_diagnostics_never_quote_credentials(secret in crate::test::secret()) {
+		let raw = format!(r#"
+			admin.token = "{secret}"
+			webhook.bearer_token = "{secret}"
+			webhook.route_url = "https://user:{secret}@example.org/route"
+			[[routes]]
+			stream_key = "{secret}"
+			targets = [{{id="out",kind="moq",url="https://relay/live?jwt={secret}&jwt=second"}}]
+		"#);
+		let mut cfg: Config = toml::from_str(&raw).unwrap();
+		for url in [cfg.webhook.route_url.take(), None, Some("https://example.org/route".parse().unwrap())] {
+			cfg.webhook.route_url = url;
+			let err = cfg.validate().unwrap_err();
+			let message = format!("{err:#}");
+			prop_assert!(!message.contains(&secret));
+		}
+	}
+
+	#[test]
+	fn route_lists_reject_shadowed_or_blank_rules(
+		rules in prop::collection::vec((
+			prop::sample::select(vec![None, Some("*"), Some("a"), Some("b"), Some(" ")]),
+			prop::sample::select(vec!["*", "x", "y", ""]),
+		), 0..10)
+	) {
+		let cfg = Config {
+			routes: rules.iter().map(|&(app, key)| route(app, key)).collect(),
+			..Default::default()
+		};
+		// Every literal plus one fresh value represents all possible requests.
+		// Each valid rule must win at least one first-match lookup.
+		let mut winners = std::collections::BTreeSet::new();
+		for app in ["a","b","other"] {
+			for key in ["x","y","other"] {
+				let oracle = rules.iter().position(|&(a,k)| (matches!(a,None|Some("*")) || a == Some(app)) && (k == "*" || k == key));
+				prop_assert_eq!(cfg.routes.iter().position(|r| r.matches(app,key)), oracle);
+				winners.extend(oracle);
+			}
+		}
+		prop_assert_eq!(cfg.validate().is_ok(), winners.len() == rules.len());
+	}
+
+	#[test]
+	fn moq_templates_are_independent_of_the_key(
+		secret in crate::test::secret(),
+		template in prop_oneof![
+			"[a-z]{0,12}\\{app\\}[a-z]{0,12}",
+			".{0,10}\\{stream_key\\}.{0,10}",
+			".{0,32}", "[a-z{}]{0,16}",
+		],
+	) {
+		for url in [true, false] {
+			let mut r = route(None, "*");
+			let t = &mut r.targets[0];
+			if url { t.url.push_str(&template); } else { t.broadcast = Some(format!("public{template}")); }
+			let cfg = Config { routes: vec![r], ..Default::default() };
+			let t = &cfg.routes[0].targets[0];
+			let valid_placeholders = !template.replace("{app}", "").contains(['{', '}']);
+			let result = cfg.validate();
+			if !valid_placeholders {
+				prop_assert!(result.is_err());
+				prop_assert!(expand_static_target(t, "live", &secret).is_err());
+			}
+			if let Err(err) = result {
+				let message = format!("{err:#}");
+				prop_assert!(!message.contains(&secret));
+				continue;
+			}
+			for app in ["live", "{stream_key}"] {
+				let first = expand_static_target(t, app, &secret).unwrap();
+				let second = expand_static_target(t, app, "distinct-key").unwrap();
+				prop_assert!(!serde_json::to_string(&first).unwrap().contains(&secret));
+				prop_assert_eq!(first, second);
+			}
+		}
+	}
+}

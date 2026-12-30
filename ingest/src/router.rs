@@ -60,6 +60,7 @@ pub struct RouteDecision {
 
 /// Global break-glass override applied to every active and newly-accepted stream.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Hash))]
 pub struct BreakGlassState {
 	/// Target groups to immediately disable (e.g. `["moq"]`).
 	#[serde(default)]

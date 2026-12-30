@@ -27,7 +27,7 @@ pub enum SinkInput {
 
 /// Shared live telemetry for one target leg (read by Admin API and failover watchdog).
 pub struct TargetStatus {
-	pub spec: TargetSpec,
+	pub spec: Arc<TargetSpec>,
 	pub state: RwLock<TargetState>,
 	pub last_error: RwLock<Option<String>>,
 	pub messages_forwarded: AtomicU64,
@@ -37,7 +37,7 @@ pub struct TargetStatus {
 }
 
 impl TargetStatus {
-	pub fn new(spec: TargetSpec, initial: TargetState) -> Arc<Self> {
+	pub fn new(spec: Arc<TargetSpec>, initial: TargetState) -> Arc<Self> {
 		Arc::new(Self {
 			spec,
 			state: RwLock::new(initial),
@@ -58,8 +58,6 @@ impl TargetStatus {
 /// Notification sent from a target worker to its stream supervisor when health changes.
 #[derive(Clone, Debug)]
 pub struct HealthUpdate {
-	pub target_id: String,
-	pub group: String,
 	pub state: TargetState,
 	pub detail: Option<String>,
 }
@@ -71,21 +69,29 @@ pub(crate) enum Event {
 
 pub(crate) struct Worker {
 	pub stream_id: String,
+	pub generation: u64,
 	pub status: Arc<TargetStatus>,
 	pub headers: Arc<RwLock<HeaderCache>>,
 	pub rx: mpsc::Receiver<SinkInput>,
 	pub shutdown_rx: watch::Receiver<Option<bool>>,
-	pub events: mpsc::UnboundedSender<(Arc<TargetStatus>, Event)>,
+	pub events: mpsc::UnboundedSender<(u64, Event)>,
 	pub failover: FailoverConfig,
 	pub metrics: Arc<Metrics>,
 }
 
+#[cfg(test)]
+type MemoryDialer = mpsc::UnboundedSender<mpsc::Receiver<Message>>;
+
 pub(crate) enum Dialer {
+	#[cfg(test)]
+	Memory(MemoryDialer),
 	Rtmp(Arc<rustls::ClientConfig>),
 	Moq(Box<moq_tokio::Client>, moq_net::cache::Pool),
 }
 
 enum Output {
+	#[cfg(test)]
+	Memory(mpsc::Sender<Message>),
 	Rtmp(Box<Forward>),
 	Moq(Box<Moq>),
 }
@@ -96,6 +102,8 @@ struct Moq {
 }
 
 enum Prepared {
+	#[cfg(test)]
+	Memory(MemoryDialer),
 	Rtmp(Connect, String),
 	Moq(Box<moq_tokio::Client>, moq_net::cache::Pool, url::Url, moq_net::Path),
 }
@@ -103,6 +111,8 @@ enum Prepared {
 impl Dialer {
 	fn prepare(self, destination: &Destination) -> anyhow::Result<Prepared> {
 		match (self, destination) {
+			#[cfg(test)]
+			(Self::Memory(dialer), _) => Ok(Prepared::Memory(dialer)),
 			(Self::Rtmp(tls), Destination::Rtmp { .. }) => {
 				let (url, key) = destination.resolve_rtmp()?;
 				let secure = url.scheme() == "rtmps";
@@ -124,6 +134,12 @@ impl Dialer {
 impl Prepared {
 	async fn connect(&self) -> anyhow::Result<Output> {
 		match self {
+			#[cfg(test)]
+			Self::Memory(dialer) => {
+				let (tx, rx) = mpsc::channel(1);
+				dialer.send(rx).map_err(|_| anyhow::anyhow!("dialer closed"))?;
+				Ok(Output::Memory(tx))
+			}
 			Self::Rtmp(connect, key) => {
 				let client = Client::connect(connect.clone()).await?;
 				Ok(Output::Rtmp(Box::new(client.forward(key).await?)))
@@ -149,6 +165,11 @@ impl Prepared {
 impl Output {
 	async fn read(&mut self) -> anyhow::Result<()> {
 		match self {
+			#[cfg(test)]
+			Self::Memory(tx) => {
+				tx.closed().await;
+				anyhow::bail!("receiver disconnected")
+			}
 			Self::Rtmp(fwd) => Ok(fwd.read().await?),
 			Self::Moq(moq) => {
 				moq.conn.closed().await?;
@@ -159,6 +180,10 @@ impl Output {
 
 	async fn send(&mut self, msg: &Message, limit: Duration) -> anyhow::Result<()> {
 		match self {
+			#[cfg(test)]
+			Self::Memory(tx) => timeout(limit, tx.send(msg.clone()))
+				.await
+				.context("RTMP forward write timed out")??,
 			Self::Rtmp(fwd) => timeout(limit, async {
 				fwd.send(msg).await?;
 				fwd.flush().await
@@ -172,6 +197,8 @@ impl Output {
 
 	async fn close(self, unpublished: bool, limit: Duration) {
 		match self {
+			#[cfg(test)]
+			Self::Memory(_) => {}
 			Self::Rtmp(fwd) => {
 				if unpublished {
 					let _ = timeout(limit, fwd.finish()).await;
@@ -197,13 +224,8 @@ impl Output {
 impl Worker {
 	async fn health(&self, state: TargetState, detail: Option<String>) {
 		self.status.set_state(state, detail.clone()).await;
-		let update = HealthUpdate {
-			target_id: self.status.spec.id.clone(),
-			group: self.status.spec.effective_group().into(),
-			state,
-			detail,
-		};
-		let _ = self.events.send((self.status.clone(), Event::Health(update)));
+		let update = HealthUpdate { state, detail };
+		let _ = self.events.send((self.generation, Event::Health(update)));
 	}
 
 	pub async fn run(mut self, dialer: Dialer, mut needs_prime: bool) {
@@ -280,15 +302,18 @@ impl Worker {
 		backoff: &mut Backoff,
 	) -> bool {
 		let permanent = is_permanent(&err);
+		// A peer can echo credentials in an RTMP status description or a
+		// MoQ close reason. Use the same safe detail on every surface.
+		let detail = failure_detail(&err);
 		if permanent {
-			tracing::warn!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, "target authorization failed");
+			tracing::warn!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, err = %detail, "target authorization failed");
 			self.rx.close();
-			self.health(TargetState::Failed, Some(err.to_string())).await;
+			self.health(TargetState::Failed, Some(detail)).await;
 		} else {
-			tracing::warn!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, %err, "target failed; reconnecting");
+			tracing::warn!(stream_id = %self.stream_id, target_id = %self.status.spec.id, %endpoint, err = %detail, "target failed; reconnecting");
 			self.status.reconnects.fetch_add(1, Ordering::Relaxed);
 			self.metrics.target_reconnects_total.fetch_add(1, Ordering::Relaxed);
-			self.health(TargetState::Reconnecting, Some(err.to_string())).await;
+			self.health(TargetState::Reconnecting, Some(detail)).await;
 		}
 		tokio::select! {
 			_ = self.shutdown_rx.wait_for(Option::is_some) => false,
@@ -361,10 +386,15 @@ impl Worker {
 			output.send(&msg, limit).await?;
 			if needs_prime && pending.is_empty() {
 				needs_prime = false;
-				let _ = self.events.send((self.status.clone(), Event::Primed));
+				let _ = self.events.send((self.generation, Event::Primed));
 			}
 
 			let (messages, bytes) = match output {
+				#[cfg(test)]
+				Output::Memory(_) => (
+					&self.metrics.messages_forwarded_rtmp_total,
+					&self.metrics.bytes_forwarded_rtmp_total,
+				),
 				Output::Rtmp(_) => (
 					&self.metrics.messages_forwarded_rtmp_total,
 					&self.metrics.bytes_forwarded_rtmp_total,
@@ -420,6 +450,83 @@ fn is_coded_video_frame(data: &[u8]) -> bool {
 	}
 }
 
+fn failure_detail(err: &anyhow::Error) -> String {
+	if let Some(context) = err.downcast_ref::<&'static str>() {
+		return (*context).into();
+	}
+	if let Some(error) = err.downcast_ref::<moq_tokio::Error>() {
+		use moq_tokio::Error;
+		if let Some(status) = error.status() {
+			return format!("MoQ connection failed (status {status})");
+		}
+		return match error {
+			_ if error.is_auth() => "MoQ authorization failed".into(),
+			Error::Io(io) => format!("MoQ I/O error: {}", io.kind()),
+			Error::Tls(_) => "MoQ TLS failed".into(),
+			Error::ConnectTimeout(_) | Error::ConnectTimeoutFailures { .. } => "MoQ connection timed out".into(),
+			Error::TransportRace { .. } => "MoQ QUIC and WebSocket transports both failed".into(),
+			Error::Quic(_) => "MoQ QUIC transport failed".into(),
+			Error::WebSocket(_) => "MoQ WebSocket transport failed".into(),
+			Error::Tcp(_) => "MoQ TCP transport failed".into(),
+			Error::MoqNet(_) => "MoQ session failed".into(),
+			_ => "MoQ connection failed".into(),
+		};
+	}
+	if let Some(error) = err.downcast_ref::<moq_rtmp::Error>() {
+		use moq_rtmp::Error;
+		return match error {
+			Error::Io(io) => format!("RTMP I/O error: {}", io.kind()),
+			Error::Moq(_) => "MoQ publish failed".into(),
+			Error::Mux(_) => "media mux failed".into(),
+			Error::Unsupported(_) => "unsupported RTMP codec".into(),
+			Error::DialRefused => "RTMP dial refused by policy".into(),
+			Error::Session(reason) => rtmp_detail(reason).into(),
+			_ => "RTMP session failed".into(),
+		};
+	}
+	"target connection failed".into()
+}
+
+// After acceptance moq-rtmp wraps a server-ended status in "rtmp: ".
+// Parse only the status field, never a code quoted in the description.
+fn rtmp_status(reason: &str) -> Option<(&str, &str)> {
+	let status = reason.strip_prefix("rtmp: ").unwrap_or(reason);
+	let mut fields = status.splitn(3, ": ");
+	fields.next()?;
+	Some((fields.next()?, fields.next().unwrap_or_default()))
+}
+
+fn rtmp_detail(reason: &str) -> &str {
+	// Both the status and description are peer-controlled. Only pass
+	// through known complete codes or fixed local diagnostics.
+	if let Some((code, _)) = rtmp_status(reason)
+		&& matches!(
+			code.rsplit_once('.'),
+			Some((
+				"NetConnection.Connect" | "NetStream.Publish",
+				"Unauthorized"
+					| "Forbidden" | "AuthFailed"
+					| "AuthRejected"
+					| "Denied" | "Rejected"
+					| "BadName" | "Failed"
+					| "Closed" | "InvalidApp"
+					| "AppShutdown"
+			))
+		) {
+		return code;
+	}
+	match reason {
+		"RTMP connection timed out"
+		| "RTMP handshake timed out"
+		| "RTMP forward request timed out"
+		| "RTMP publish request timed out"
+		| "remote closed the forwarded publish" => reason,
+		_ if reason.starts_with("rtmps tls handshake: ") => "RTMPS TLS handshake failed",
+		_ if reason.starts_with("rtmps host is not a valid TLS name: ") => "invalid RTMPS TLS server name",
+		_ => "RTMP session failed",
+	}
+}
+
 fn is_permanent(err: &anyhow::Error) -> bool {
 	if let Some(err) = err.downcast_ref::<moq_tokio::Error>() {
 		return err.is_auth() || matches!(err.status(), Some(401 | 403));
@@ -429,11 +536,7 @@ fn is_permanent(err: &anyhow::Error) -> bool {
 	};
 	// moq-rtmp exposes AMF statuses as Session text. Denied and Rejected
 	// also cover overload, so require explicit auth evidence for those codes.
-	// After acceptance, moq-rtmp wraps the server-ended status in "rtmp: ".
-	// Parse only the status field, never a code quoted in its description.
-	let status = reason.strip_prefix("rtmp: ").unwrap_or(reason);
-	let mut fields = status.splitn(3, ": ");
-	let (_, Some(code), detail) = (fields.next(), fields.next(), fields.next()) else {
+	let Some((code, detail)) = rtmp_status(reason) else {
 		return false;
 	};
 	match code.rsplit_once('.') {
@@ -442,7 +545,7 @@ fn is_permanent(err: &anyhow::Error) -> bool {
 			"Unauthorized" | "Forbidden" | "AuthFailed" | "AuthRejected",
 		)) => true,
 		Some(("NetConnection.Connect" | "NetStream.Publish", "Denied" | "Rejected")) => {
-			let detail = detail.unwrap_or_default().to_ascii_lowercase();
+			let detail = detail.to_ascii_lowercase();
 			[
 				"unauthorized",
 				"forbidden",

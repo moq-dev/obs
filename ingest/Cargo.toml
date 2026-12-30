@@ -33,6 +33,8 @@ uuid = { version = "1", features = ["v7"] }
 [dev-dependencies]
 bytes = "1"
 hang.workspace = true
+klaw = "0.9"
+proptest = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [lints]

@@ -67,6 +67,7 @@ pub(crate) fn parse_target_json(value: &serde_json::Value) -> Result<TargetSpec,
 /// Role of a destination target within a stream's routing plan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(Hash))]
 pub enum TargetRole {
 	/// Active immediately when the stream starts (or when attached).
 	#[default]
@@ -78,6 +79,7 @@ pub enum TargetRole {
 /// Destination protocol and endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(test, derive(Hash))]
 pub enum Destination {
 	/// Convert RTMP -> MoQ locally and publish over QUIC/WebTransport to a MoQ relay.
 	Moq {
@@ -263,6 +265,7 @@ impl Destination {
 /// Complete specification of one output leg for a broadcast.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawTargetSpec")]
+#[cfg_attr(test, derive(Hash))]
 pub struct TargetSpec {
 	/// Unique identifier within the stream (e.g. `"moq-primary"`, `"rtmp-backup"`).
 	pub id: String,
@@ -365,6 +368,7 @@ pub fn validate_targets_strict(targets: &[TargetSpec]) -> anyhow::Result<()> {
 /// Runtime lifecycle state of an individual target leg.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(Hash))]
 pub enum TargetState {
 	/// Configured as standby and not yet dialed.
 	Standby,

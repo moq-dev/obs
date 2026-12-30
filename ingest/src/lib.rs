@@ -266,3 +266,6 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 async fn reject(write: impl Future<Output = moq_rtmp::Result<()>>) {
 	let _ = tokio::time::timeout(Duration::from_secs(5), write).await;
 }
+
+#[cfg(test)]
+mod test;

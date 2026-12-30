@@ -45,7 +45,8 @@ async fn disconnect_and_shutdown_abort_a_full_queue_without_waiting_for_the_writ
 		let (shutdown_tx, mut shutdown_rx) = watch::channel(None);
 		let (stop, shutdown) = watch::channel(false);
 		let (mut writer, _reader) = tokio::io::duplex(1);
-		let spec = serde_json::from_str(r#"{"id":"out","kind":"rtmp","url":"rtmp://localhost/live/key"}"#).unwrap();
+		let spec: crate::target::TargetSpec =
+			serde_json::from_str(r#"{"id":"out","kind":"rtmp","url":"rtmp://localhost/live/key"}"#).unwrap();
 		let mut target = RunningTarget {
 			tx,
 			shutdown_tx,
@@ -54,7 +55,7 @@ async fn disconnect_and_shutdown_abort_a_full_queue_without_waiting_for_the_writ
 				writer.write_all(&[1, 2]).await.unwrap();
 				drop(rx);
 			}),
-			status: TargetStatus::new(spec, TargetState::Connected),
+			status: TargetStatus::new(Arc::new(spec), TargetState::Connected),
 			dropped_since_last_send: false,
 		};
 		let message = moq_rtmp::Message::new(moq_rtmp::MessageKind::Audio, bytes::Bytes::new(), 0);
@@ -89,5 +90,606 @@ fn strips_only_obs_config_id_without_reencoding_the_key() {
 		),
 	] {
 		assert_eq!(strip_client_config_id(key), expected);
+	}
+}
+
+fn target(id: &str, key: &str, role: TargetRole) -> TargetSpec {
+	TargetSpec {
+		id: id.into(),
+		group: Some(id.into()),
+		role,
+		destination: Destination::Rtmp {
+			url: "rtmp://example.org/live".parse().unwrap(),
+			stream_key: Some(key.into()),
+		},
+	}
+}
+
+// Two groups, three publisher slots. PUT can replace the primary under the
+// same id, rotate credentials in place, or add/remove the standby. POST can
+// change either group independently. DELETE is the empty override.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct Model {
+	routing: Routing,
+	epoch: tokio::time::Instant,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Plan {
+	Original,
+	Rotate,
+	Replace,
+	Split,
+}
+
+impl Plan {
+	fn specs(&self) -> Vec<TargetSpec> {
+		let key = match self {
+			Self::Rotate => "first?token=new",
+			Self::Replace => "second",
+			_ => "first",
+		};
+		let mut specs = vec![target("primary", key, TargetRole::Active)];
+		if matches!(self, Self::Split) {
+			let mut sibling = target("sibling", "second", TargetRole::Active);
+			sibling.group = Some("primary".into());
+			specs.push(sibling);
+		}
+		if !matches!(self, Self::Replace) {
+			specs.push(target("backup", "other", TargetRole::Standby));
+		}
+		specs
+	}
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Action {
+	Put(Plan),
+	Override(BreakGlassState),
+	Health(Generation, TargetState),
+	Primed(Generation),
+	Failover,
+	Cutover,
+}
+
+impl Model {
+	// Only equality of generation names matters. Rename live ones in birth
+	// order after checking each edge. Zero represents every retired worker.
+	fn normalize(&mut self) {
+		let r = &mut self.routing;
+		let c = &mut r.cutover;
+		let live: BTreeSet<_> = r.active.keys().chain(c.draining.keys()).copied().collect();
+		assert_eq!(live.len(), r.active.len() + c.draining.len());
+		let names: BTreeMap<_, _> = live.into_iter().zip(1..).collect();
+		r.next = names.len() as u64;
+		r.active = std::mem::take(&mut r.active)
+			.into_iter()
+			.map(|(g, s)| (names[&g], s))
+			.collect();
+		c.draining = std::mem::take(&mut c.draining)
+			.into_iter()
+			.map(|(g, s)| (names[&g], s))
+			.collect();
+		c.pending = c.pending.iter().map(|g| names[g]).collect();
+		// Time can advance to either armed deadline. Collapse the absolute
+		// instants only after checking which events start a new window.
+		c.deadline = c.deadline.map(|_| self.epoch);
+		r.failover_deadline = r.failover_deadline.map(|_| self.epoch);
+	}
+}
+
+impl klaw::Machine for Model {
+	type Event = Action;
+
+	fn events(&self, out: &mut Vec<Action>) {
+		use Action::*;
+		let r = &self.routing;
+		out.extend([Plan::Original, Plan::Rotate, Plan::Replace, Plan::Split].map(Put));
+		for disabled in [false, true] {
+			for backup in [None, Some(TargetRole::Active), Some(TargetRole::Standby)] {
+				let mut policy = BreakGlassState::default();
+				if disabled {
+					policy.disabled_groups.insert("primary".into());
+				}
+				match backup {
+					Some(TargetRole::Active) => {
+						policy.promoted_groups.insert("backup".into());
+					}
+					Some(TargetRole::Standby) => {
+						policy.disabled_groups.insert("backup".into());
+					}
+					None => {}
+				}
+				out.push(Override(policy));
+			}
+		}
+		for g in 0..=r.next {
+			match r.active.get(&g) {
+				Some((_, TargetState::Failed)) => continue,
+				Some((_, TargetState::Connected)) | None => out.push(Primed(g)),
+				_ => {}
+			}
+			for state in [TargetState::Connected, TargetState::Failed, TargetState::Reconnecting] {
+				out.push(Health(g, state));
+			}
+		}
+		if r.failover_deadline.is_some() {
+			out.push(Failover);
+		}
+		if r.cutover.deadline.is_some() {
+			out.push(Cutover);
+		}
+	}
+
+	fn step(&self, event: &Action, cx: klaw::Step<'_, Self>) -> klaw::Transition {
+		let config = FailoverConfig::default();
+		let old = &self.routing;
+		let now = self.epoch;
+		cx.update(|next| {
+			let r = &mut next.routing;
+			let mut failover = old.failover_deadline;
+			match event {
+				Action::Put(plan) => {
+					failover = None;
+					r.replace(plan.specs(), now, &config);
+					assert!(!r.auto_promoted);
+				}
+				Action::Override(policy) => {
+					r.apply_break_glass(policy.clone(), now, &config);
+					let restored =
+						old.policy.disabled_groups.contains("primary") && !policy.disabled_groups.contains("primary");
+					if restored {
+						failover = None;
+					}
+					assert_eq!(r.auto_promoted, old.auto_promoted && !restored);
+				}
+				Action::Health(g, state) => {
+					assert_eq!(r.health(*g, *state, now, &config), old.active.contains_key(g));
+					if let Some((_, current)) = r.active.get(g) {
+						assert_eq!(current, state);
+					} else {
+						assert_eq!(r, old);
+					}
+				}
+				Action::Primed(g) => {
+					let mut waiting = old.cutover.pending.clone();
+					waiting.remove(g);
+					r.cutover.primed(*g);
+					assert_eq!(r.cutover.pending, waiting);
+					if !old.active.contains_key(g) {
+						assert_eq!(r, old);
+					}
+				}
+				Action::Failover => {
+					r.promote(now, &config);
+					assert!(r.auto_promoted);
+				}
+				Action::Cutover => {
+					r.cutover.retire();
+					assert!(r.cutover.draining.is_empty());
+				}
+			}
+			for (before, after, window) in [
+				(failover, r.failover_deadline, config.failover_after()),
+				(
+					old.cutover.deadline,
+					r.cutover.deadline,
+					Duration::from_millis(config.cutover_timeout_ms),
+				),
+			] {
+				if let Some(at) = after {
+					assert_eq!(at, before.unwrap_or(now + window));
+				}
+			}
+			// Check overlap in both directions: every new publisher must
+			// acknowledge, and all non-conflicting outgoing legs stay alive.
+			if matches!(event, Action::Put(..) | Action::Override(_) | Action::Failover) {
+				let new: Vec<_> = r.active.iter().filter(|(g, _)| !old.active.contains_key(g)).collect();
+				let mut expected = old.cutover.draining.clone();
+				if !new.is_empty() {
+					for (&g, (spec, state)) in &old.active {
+						if !r.active.contains_key(&g) && *state != TargetState::Failed {
+							expected.insert(g, spec.clone());
+						}
+					}
+					expected.retain(|_, spec| {
+						!new.iter()
+							.any(|(_, (s, _))| s.destination.same_publisher(&spec.destination))
+					});
+				}
+				let mut pending = old.cutover.pending.clone();
+				pending.retain(|g| r.active.contains_key(g));
+				pending.extend(new.iter().map(|(g, _)| **g));
+				if expected.is_empty() || pending.is_empty() {
+					pending.clear();
+					expected.clear();
+				}
+				assert_eq!(r.cutover.pending, pending);
+				assert_eq!(r.cutover.draining, expected);
+			}
+			next.normalize();
+		})
+	}
+
+	fn invariant(&self) -> Result<(), &'static str> {
+		let r = &self.routing;
+		let mut desired = Vec::new();
+		let mut standby = false;
+		for spec in &r.configured {
+			if r.policy.disabled_groups.contains(spec.effective_group()) {
+				continue;
+			}
+			if spec.role == TargetRole::Active
+				|| r.auto_promoted
+				|| r.policy.promoted_groups.contains(spec.effective_group())
+			{
+				desired.push(spec);
+			} else {
+				standby = true;
+			}
+		}
+		assert_eq!(r.active.len(), desired.len());
+		for spec in desired {
+			assert!(r.active.values().any(|(s, _)| s == spec));
+		}
+		let healthy = r.active.values().any(|(_, state)| *state == TargetState::Connected);
+		assert_eq!(r.failover_deadline.is_some(), standby && !healthy);
+		let c = &r.cutover;
+		assert_eq!(c.deadline.is_some(), !c.draining.is_empty());
+		assert_eq!(c.deadline.is_some(), !c.pending.is_empty());
+		assert!(c.pending.iter().all(|g| r.active.contains_key(g)));
+		let mut slots = BTreeSet::new();
+		for spec in r.active.values().map(|(s, _)| s).chain(c.draining.values()) {
+			let (_, key) = spec.destination.resolve_rtmp().unwrap();
+			assert!(slots.insert(key.split('?').next().unwrap().to_owned()));
+		}
+		Ok(())
+	}
+}
+
+// The only fairness assumption is that a continuously armed timer fires.
+// Workers need never connect, prime or send another health notification.
+impl klaw::Fair for Model {
+	type Class = &'static str;
+	fn fairness(&self, event: &Action, _: &Self, out: &mut Vec<klaw::Fairness<Self::Class>>) {
+		match event {
+			Action::Failover => out.push(klaw::Fairness::Weak("failover")),
+			Action::Cutover => out.push(klaw::Fairness::Weak("cutover")),
+			_ => {}
+		}
+	}
+}
+
+#[test]
+fn exhaust_failover_and_overlap_interleavings() {
+	use klaw::Property;
+	let epoch = tokio::time::Instant::now();
+	let mut initial = Model {
+		epoch,
+		routing: Routing::default(),
+	};
+	initial
+		.routing
+		.replace(Plan::Replace.specs(), epoch, &FailoverConfig::default());
+	let report = klaw::checker(initial)
+		.cover("two pending", |s| s.routing.cutover.pending.len() == 2)
+		.cover("disabled and draining", |s| {
+			s.routing
+				.cutover
+				.draining
+				.values()
+				.any(|t| s.routing.policy.disabled_groups.contains(t.effective_group()))
+		})
+		.cover("one healthy sibling", |s| {
+			s.routing.configured.len() == 3
+				&& s.routing.active.len() == 2
+				&& s.routing
+					.active
+					.values()
+					.filter(|(_, state)| *state == TargetState::Connected)
+					.count() == 1
+		})
+		.cover("automatic promotion", |s| s.routing.auto_promoted)
+		.cover_step("restore during exhaustion", |s, e, n| {
+			s.routing.policy.disabled_groups.contains("primary")
+				&& s.routing.failover_deadline.is_some()
+				&& matches!(e, Action::Override(p) if !p.is_active())
+				&& n.routing.failover_deadline.is_some()
+		})
+		.cover_step("replace during exhaustion", |s, e, n| {
+			s.routing.failover_deadline.is_some()
+				&& matches!(e, Action::Put(_))
+				&& n.routing.failover_deadline.is_some()
+		})
+		.cover_step("rollback", |s, e, n| {
+			s.routing.auto_promoted && matches!(e, Action::Override(p) if !p.is_active()) && !n.routing.auto_promoted
+		})
+		.property(Property::leads_to(
+			"exhaustion resolves",
+			|s: &Model| s.routing.failover_deadline.is_some(),
+			|s| s.routing.auto_promoted || s.routing.failover_deadline.is_none(),
+		))
+		.property(Property::leads_to(
+			"overlap ends",
+			|s: &Model| !s.routing.cutover.draining.is_empty(),
+			|s| s.routing.cutover.draining.is_empty(),
+		))
+		.live()
+		.unwrap_or_else(|e| panic!("{e}"));
+	eprintln!("routing graph: {:?}", report.stats);
+}
+
+use moq_rtmp::{Message, MessageKind};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+type Receiver = mpsc::Receiver<Message>;
+
+struct Simulation {
+	encoder: moq_rtmp::Forward<tokio::io::DuplexStream>,
+	headers: Vec<Message>,
+	rng: StdRng,
+	time: u32,
+}
+
+impl Simulation {
+	async fn send(&mut self, msg: &Message) {
+		self.encoder.send(msg).await.unwrap();
+		self.encoder.flush().await.unwrap();
+	}
+
+	// Generate the tags and their expected recipients together. The oracle
+	// never asks the production parser which tracks or frame types it saw.
+	fn frame(&mut self, tracks: &[u8], key: bool) -> Message {
+		let marker = self.rng.random();
+		let data = if self.headers.len() == 2 {
+			vec![if key { 0x17 } else { 0x27 }, 1, 0, 0, 0, marker]
+		} else {
+			let mut bytes = vec![if key { 0x96 } else { 0xa6 }];
+			if tracks.len() == 1 {
+				bytes.push(3); // OneTrack, CodedFramesX
+				bytes.extend(b"avc1");
+				bytes.extend([tracks[0], marker]);
+			} else {
+				let shared = self.rng.random::<bool>();
+				bytes.push(if shared { 0x13 } else { 0x23 });
+				if shared {
+					bytes.extend(b"avc1");
+				}
+				for &id in tracks {
+					if !shared {
+						bytes.extend(b"avc1");
+					}
+					bytes.extend([id, 0, 0, 1, marker]);
+				}
+			}
+			bytes
+		};
+		Message::new(MessageKind::Video, data.into(), self.time)
+	}
+
+	// Each expected message is also a barrier: any extra inter-frame, missing
+	// header or incorrect timestamp changes the next observation.
+	async fn prime(&mut self, joining: &mut Receiver, primary: &mut Receiver, primary_joining: bool) {
+		let enhanced = self.headers.len() == 3;
+		let [first, last] = if self.rng.random() { [3, 7] } else { [7, 3] };
+		let mut trace = vec![(self.frame(&[first], false), false), (self.frame(&[first], true), true)];
+		self.time += 1;
+		if enhanced {
+			trace.push((self.frame(&[first, last], false), false));
+			trace.push((self.frame(&[last], false), false));
+			for _ in 0..self.rng.random_range(1..=8) {
+				let track = if self.rng.random() { first } else { last };
+				trace.push((self.frame(&[track], false), track == first));
+				self.time += 1;
+			}
+			trace.push((self.frame(&[last], true), true));
+			trace.push((self.frame(&[first, last], false), true));
+		}
+		trace.push((
+			Message::new(MessageKind::Audio, vec![0xaf, 1, self.rng.random()].into(), self.time),
+			true,
+		));
+		let mut started = false;
+		for (msg, deliver) in trace {
+			self.send(&msg).await;
+			if !primary_joining {
+				assert_eq!(primary.recv().await.as_ref(), Some(&msg));
+			}
+			if !deliver {
+				// When both legs are joining there is no healthy observer to
+				// pace a burst of filtered tags. A delta on the already primed
+				// track is a delivery barrier for both (two inputs per queue).
+				if primary_joining && started {
+					let barrier = self.frame(&[first], false);
+					self.send(&barrier).await;
+					assert_eq!(joining.recv().await, Some(barrier.clone()));
+					assert_eq!(primary.recv().await, Some(barrier));
+				}
+				continue;
+			}
+			if !started {
+				for mut h in self.headers.clone() {
+					h.timestamp = msg.timestamp;
+					assert_eq!(joining.recv().await.as_ref(), Some(&h));
+					if primary_joining {
+						assert_eq!(primary.recv().await.as_ref(), Some(&h));
+					}
+				}
+				started = true;
+			}
+			assert_eq!(joining.recv().await.as_ref(), Some(&msg));
+			if primary_joining {
+				assert_eq!(primary.recv().await.as_ref(), Some(&msg));
+			}
+		}
+	}
+
+	async fn stall(&mut self, primary: &mut Receiver, capacity: usize) -> Vec<Message> {
+		// Fill the one-message transport, block the in-flight write, then
+		// overrun the bounded worker queue. The primary must still see every tag.
+		let mut burst = Vec::new();
+		for _ in 0..capacity + 2 + self.rng.random_range(1..=8) {
+			self.time += 1;
+			let msg = self.frame(&[3], false);
+			self.send(&msg).await;
+			assert_eq!(primary.recv().await.as_ref(), Some(&msg));
+			burst.push(msg);
+		}
+		burst
+	}
+}
+
+async fn simulate(enhanced: bool, auto: bool, shutdown: bool) {
+	moq_tokio::crypto::install_default();
+	let config: crate::config::Config = toml::from_str(r#"
+		[[routes]]
+		stream_key = "*"
+		targets = [
+			{ id = "primary", group = "primary", kind = "rtmp", url = "rtmp://example.org/live", stream_key = "first" },
+			{ id = "backup", group = "backup", kind = "rtmp", url = "rtmp://example.org/live", stream_key = "other", role = "standby" }
+		]
+	"#).unwrap();
+	let registry = StreamRegistry::new(1);
+	let (stop, shutdown_rx) = watch::channel(false);
+	let (primary_tx, mut primaries) = mpsc::unbounded_channel();
+	let (backup_tx, mut backups) = mpsc::unbounded_channel();
+	// The retry comes after the promotion window and is below the jitter
+	// granularity (Backoff uses whole milliseconds divided by seven).
+	let failover = FailoverConfig {
+		reconnect_min_ms: 4,
+		reconnect_max_ms: 4,
+		failover_after_ms: 1,
+		target_queue_capacity: 2,
+		..Default::default()
+	};
+	let session = Session {
+		router: Router::new(config.routes, config.webhook, reqwest::Client::new()),
+		registry: registry.clone(),
+		failover: failover.clone(),
+		metrics: Arc::default(),
+		shutdown_rx,
+		dial: move |spec: &TargetSpec| {
+			Dialer::Memory(match spec.id.as_str() {
+				"primary" => primary_tx.clone(),
+				"backup" => backup_tx.clone(),
+				_ => panic!("unexpected dial"),
+			})
+		},
+	};
+	let (client, server) = tokio::io::duplex(4096);
+	let task = tokio::spawn(async move {
+		let peer = "127.0.0.1:1935".parse().unwrap();
+		let Some(moq_rtmp::Request::Publish(publish)) = moq_rtmp::Request::handshake(server, peer).await.unwrap()
+		else {
+			panic!("expected publisher");
+		};
+		run_publish(publish, session).await;
+	});
+	let client = moq_rtmp::Client::with_stream(client, &"rtmp://localhost/live".parse().unwrap())
+		.await
+		.unwrap();
+	let encoder = client.forward("key").await.unwrap();
+	let mut headers = if enhanced {
+		[3, 7]
+			.into_iter()
+			.map(|id| {
+				Message::new(
+					MessageKind::Video,
+					[&[0x96, 0][..], b"avc1", &[id, 1]].concat().into(),
+					0,
+				)
+			})
+			.collect()
+	} else {
+		vec![Message::new(MessageKind::Video, vec![0x17, 0, 0, 0, 0, 1].into(), 0)]
+	};
+	headers.push(Message::new(MessageKind::Audio, vec![0xaf, 0, 0x12, 0x10].into(), 0));
+	let seed = u64::from(enhanced) * 4 + u64::from(auto) * 2 + u64::from(shutdown);
+	let mut sim = Simulation {
+		encoder,
+		headers: headers.clone(),
+		rng: StdRng::seed_from_u64(seed),
+		time: 0,
+	};
+	let mut primary = primaries.recv().await.unwrap();
+	for header in headers {
+		sim.send(&header).await;
+		assert_eq!(primary.recv().await, Some(header));
+	}
+	let id = registry.list().await.pop().unwrap().id;
+	assert!(backups.is_empty());
+	if auto {
+		drop(primary);
+		primary = primaries.recv().await.unwrap();
+	} else {
+		let policy = BreakGlassState {
+			promoted_groups: ["backup".into()].into(),
+			..Default::default()
+		};
+		assert_eq!(registry.apply_break_glass(policy).await, 1);
+	}
+	let mut backup = backups.recv().await.unwrap();
+	assert_eq!(registry.list().await[0].failover_active, auto);
+	sim.prime(&mut backup, &mut primary, auto).await;
+
+	// Each reconnection starts from a fresh snapshot.
+	for _ in 0..sim.rng.random_range(1..=3) {
+		drop(backup);
+		backup = backups.recv().await.unwrap();
+		sim.prime(&mut backup, &mut primary, false).await;
+	}
+	let next = vec![
+		target("primary", "first", TargetRole::Active),
+		target("backup", "second", TargetRole::Active),
+	];
+	assert!(registry.update_targets(&id, next).await);
+	let mut replacement = backups.recv().await.unwrap();
+	assert!(!backup.is_closed());
+	sim.prime(&mut replacement, &mut primary, false).await;
+	while backup.recv().await.is_some() {}
+	assert_eq!(registry.list().await[0].targets.len(), 2);
+
+	let capacity = failover.target_queue_capacity;
+	let burst = sim.stall(&mut primary, capacity).await;
+	let view = registry.list().await.pop().unwrap();
+	let drops = |id| view.targets.iter().find(|t| t.id == id).unwrap().messages_dropped as usize;
+	assert_eq!(drops("primary"), 0);
+	assert!(drops("backup") > 0);
+	for msg in &burst[..burst.len() - drops("backup")] {
+		assert_eq!(replacement.recv().await.as_ref(), Some(msg));
+	}
+	sim.prime(&mut replacement, &mut primary, false).await;
+
+	// Leave the write stalled and queue full through teardown.
+	sim.stall(&mut primary, capacity).await;
+	let start = tokio::time::Instant::now();
+	if shutdown {
+		stop.send(true).unwrap();
+	} else {
+		drop(sim.encoder);
+	}
+	tokio::time::timeout(failover.write_timeout(), task)
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(start.elapsed() <= failover.write_timeout());
+	assert!(primary.is_closed() && replacement.is_closed());
+	assert_eq!(registry.active_count().await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn seeded_publisher_faults() {
+	for enhanced in [false, true] {
+		for auto in [false, true] {
+			for shutdown in [false, true] {
+				// No stalled write should ever reach its timeout in a successful run.
+				tokio::time::timeout(
+					FailoverConfig::default().write_timeout(),
+					simulate(enhanced, auto, shutdown),
+				)
+				.await
+				.expect("publisher blocked on an isolated output");
+			}
+		}
 	}
 }

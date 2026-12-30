@@ -18,7 +18,7 @@ Steps:
 
 2. **Delete the local E-RTMP track-ID helper (`ingest/src/sink.rs`).**
    - Replace `ingest/src/sink.rs`'s local FLV/E-RTMP `ExHeader` (`OneTrack`, `ManyTracks`, `ManyTracksManyCodecs`) track-ID extraction helper with `moq-rtmp`'s public `Message` and `HeaderCache` track-ID APIs.
-   - Keep the multitrack priming, orphan inter-frame, and cutover tests in `ingest/src/sink/test.rs` and `ingest/tests/main/integration.rs`, trimming only unit tests that targeted the deleted private helper directly.
+   - Keep the multitrack priming, orphan inter-frame, and cutover tests in `ingest/src/sink/test.rs`, `ingest/src/stream/test.rs`, and `ingest/tests/main/integration.rs`, trimming only unit tests that targeted the deleted private helper directly.
 
 3. **Validation.**
    - Run `just ci` (`cargo clippy`, `cargo nextest`, `cargo deny`).
@@ -28,7 +28,3 @@ Public API: none. Wire: none.
 ## Waiting
 
 - moq-dev/moq: land [moq-dev/moq#14955](https://github.com/moq-dev/moq/issues/14955) exposing video track IDs on `moq_rtmp::Message` and `HeaderCache` (check with `gh issue view 14955 --repo moq-dev/moq --json state`).
-
-## Related
-
-- [Prove moq-ingest failover state machines with klaw, deterministic simulation, and proptest](/quest/m1/ingest-failover-proof-and-proptest.md) - deterministic multitrack simulation guards this refactor
