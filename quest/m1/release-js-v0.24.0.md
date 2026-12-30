@@ -1,24 +1,17 @@
-# [XS] Release @moq/obs v0.24.0 with type-safe SceneTarget and fail-closed validation
+# [XS] Tag js-v0.24.0 on main and verify npm publication
 
 ## Goal
 
-Bump `@moq/obs` to `0.24.0` (pre-1.0 minor bump for the breaking `Source.scene: SceneTarget` and fail-closed validation changes in `#209` and `m0/obs-plugin-url-and-cache-fixes.md`) and publish `js-v0.24.0` to npm via `.github/workflows/release-js.yml` with provenance.
-
-Non-goals: waiting on zero-install Browser Source support (Add zero-install Browser Source guest support to @moq/obs and docs, which is additive and ships in a later release) or adding new `@moq/obs` API surface.
+Publish `@moq/obs@0.24.0` to npm with provenance. This pre-1.0 minor release includes the breaking `Source.scene: SceneTarget` change and stricter validation from #209 and #220.
 
 ## Plan
 
-Decided 2026-12-30 (maintainer, `/quest-plan` confirming `#213`):
-- ✅ Queue a dedicated `@moq/obs v0.24.0` release quest gated on `quest/m0/obs-plugin-url-and-cache-fixes.md` so the breaking `SceneTarget` and fail-closed validation fixes publish to npm promptly without holding `0.24.0` for additive Browser Source guest support (rejected: leaving `#209` unreleased indefinitely; holding `0.24.0` for `js-zero-install-browser-source.md`).
+Step 2 follows the version bump in #227. Follow “Releasing `@moq/obs`” in `CONTRIBUTING.md` after maintainer approval.
 
-Follow "Releasing `@moq/obs`" in `CONTRIBUTING.md` (`.github/workflows/release-js.yml` enforces `Require the tag on main`, so the version bump lands on `main` before tagging):
+1. Confirm the merged commit from #227 is on `origin/main` and its `js/package.json` declares `0.24.0`.
+2. Push `js-v0.24.0` at that commit and verify `.github/workflows/release-js.yml` succeeds via npm OIDC trusted publishing.
+3. Check that `npm view @moq/obs@0.24.0 version` returns `0.24.0` and that npm shows provenance for the tagged commit. Then delete this quest.
 
-1. **Bump `@moq/obs` to `0.24.0` on `main`.**
-   - Update `version` in `js/package.json` from `0.23.0` to `0.24.0` and refresh `bun.lock` (`bun install`).
-   - Run `just ci` (including `js/release.sh dry-run` with `publint --strict` and `npm pack --dry-run`), and land the bump PR on `main` (rewriting this quest to step 2 if tagging runs after merge).
+## Waiting
 
-2. **Tag `js-v0.24.0` on `main` and verify npm publication.**
-   - Push tag `js-v0.24.0` pointing to the `0.24.0` commit on `main` and wait for `.github/workflows/release-js.yml` to succeed via npm OIDC trusted publishing.
-   - Verify `npm view @moq/obs@0.24.0 version` reports `0.24.0` with provenance, then delete this quest.
-
-Public API: none (version bump and npm publication of changes already landed on `main`). Wire: none.
+- Maintainer (action): Approve pushing `js-v0.24.0` and publishing `@moq/obs@0.24.0` to npm after #227 merges to `main`.
