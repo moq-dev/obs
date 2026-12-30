@@ -36,7 +36,3 @@ Public API: none. Wire: none.
 ## Required
 
 - [Close @moq/obs and obs-moq URL/scene edge cases and bound release/cache temp artifacts](/quest/m0/obs-plugin-url-and-cache-fixes.md) - closes the remaining synchronous `configure()` / runtime `SceneTarget` / cleartext userinfo validation gaps exercised by `fast-check`
-
-## Related
-
-- [Add shared cross-language URL oracle and mechanical infra/doc gates](/quest/m1/verification-url-oracle-and-infra-gates.md) - shares URL/security differential test vectors across C++, Rust, and `@moq/obs`
