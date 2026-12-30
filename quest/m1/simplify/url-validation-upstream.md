@@ -4,7 +4,7 @@
 
 Delete the hand-rolled C++ URL, JWT query, TLS origin, and URL redaction parser in `plugin/src/moq-url.h` (~416 lines) once `moq-ffi` / `moq-cpp` exposes canonical Rust implementations ([moq-dev/moq#14950](https://github.com/moq-dev/moq/issues/14950)), eliminating C++/Rust URL parsing drift (IPv6 canonicalization, default port handling, WHATWG whitespace/userinfo rules, `unix:` path-query JWT peeling) and keeping `obs-moq` thin glue over Rust.
 
-Non-goals: expanding `moq-url.h` before `moq-dev/moq#14950` ships (tracked locally in [Close @moq/obs and obs-moq URL/scene edge cases and bound release/cache temp artifacts](/quest/m0/obs-plugin-url-and-cache-fixes.md)), or changing the plugin's user-facing settings keys (`insecure_tls`, `insecure_tls_origin`, `bearer_token`).
+Non-goals: expanding `moq-url.h` before `moq-dev/moq#14950` ships (tracked locally in Close @moq/obs and obs-moq URL/scene edge cases and bound release/cache temp artifacts), or changing the plugin's user-facing settings keys (`insecure_tls`, `insecure_tls_origin`, `bearer_token`).
 
 ## Plan
 
@@ -32,5 +32,4 @@ Public API: none (user-facing settings keys and behavior remain compatible; IPv6
 
 ## Related
 
-- [Close @moq/obs and obs-moq URL/scene edge cases and bound release/cache temp artifacts](/quest/m0/obs-plugin-url-and-cache-fixes.md) - applies the immediate local `moq-url.h` bugfixes prior to upstream delegation
 - [Build and release obs-moq against published moq-cpp archives](/quest/m1/plugin-cpp-release-archive.md) - updates how `moq-cpp` is pinned

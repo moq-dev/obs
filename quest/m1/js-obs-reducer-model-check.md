@@ -32,7 +32,3 @@ Steps:
    - Run `just ci` (`ts-biome`, `ts-tsc`, `ts-test`, `ts-pack`), ensuring test execution stays deterministic (fixed seeds or bounded runs) and fast under `CI=true bun run --cwd js test`.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Close @moq/obs and obs-moq URL/scene edge cases and bound release/cache temp artifacts](/quest/m0/obs-plugin-url-and-cache-fixes.md) - closes the remaining synchronous `configure()` / runtime `SceneTarget` / cleartext userinfo validation gaps exercised by `fast-check`

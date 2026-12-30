@@ -3,6 +3,7 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/obs-moq/moq-cpp"
 if [[ -n ${MOQ_CPP_PREFIX:-} && -f $MOQ_CPP_PREFIX/lib/pkgconfig/moq-cpp.pc &&
     ${MOQ_LOCAL:-} == "${MOQ_LOCAL_PINNED:-}" &&
     ${MOQ_FFI_DIR:-} == "${MOQ_FFI_DIR_PINNED:-}" ]]; then
@@ -78,6 +79,7 @@ stamp="$cache/stamp"
 (
     flock -x 9
     if [[ -f "$prefix/lib/pkgconfig/moq-cpp.pc" && -f "$stamp" && $(<"$stamp") == "$key" ]]; then
+        touch "$stamp" "$cache"
         exit 0
     fi
     rm -rf "$stamp" "$prefix" "$build"
@@ -98,5 +100,45 @@ stamp="$cache/stamp"
         exit 1
     fi
     printf '%s\n' "$key" >"$stamp"
+    touch "$cache"
+
+    # Keep a few recently used prefixes for quick switches between checkouts. A
+    # lock held by another build and a stamp touched in the last day are retained
+    # even when they fall outside the cap. Only generated payloads are removed so
+    # the per-entry lock remains available to future callers.
+    prune_entry() {
+        local entry=$1 lock_fd
+        exec {lock_fd}>"$entry/lock"
+        if ! flock -n "$lock_fd"; then
+            exec {lock_fd}>&-
+            return
+        fi
+        # Remove the stamp first while holding the lock. A concurrent caller
+        # then rebuilds instead of receiving a prefix being deleted below.
+        if [[ -f "$entry/stamp" ]] && find "$entry/stamp" -mmin -1440 -print -quit | grep -q .; then
+            flock -u "$lock_fd"
+            exec {lock_fd}>&-
+            return
+        fi
+        rm -f "$entry/stamp"
+        rm -rf "$entry/build" "$entry/prefix"
+        flock -u "$lock_fd"
+        exec {lock_fd}>&-
+    }
+
+    # Rank valid prefixes by their stamp, so pruned directories do not consume
+    # the cap. Stampless leftovers from interrupted builds are cleaned separately.
+    mapfile -t entries < <(find "$cache_root" -mindepth 2 -maxdepth 2 -type f -name stamp -printf '%T@ %h\n' |
+        sort -rn | cut -d' ' -f2-)
+    index=0
+    for entry in "${entries[@]}"; do
+        index=$((index + 1))
+        if ((index > 3)); then
+            prune_entry "$entry"
+        fi
+    done
+    while IFS= read -r entry; do
+        prune_entry "$entry"
+    done < <(find "$cache_root" -mindepth 1 -maxdepth 1 -type d ! -exec test -f '{}/stamp' \; -print)
 ) 9>"$cache/lock" >&2
 echo "$prefix"

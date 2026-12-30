@@ -5,6 +5,7 @@
 !/.envrc
 target/
 node_modules/
+/.release.*
 /ingest/demo/node_modules/
 dist/
 js/dist/

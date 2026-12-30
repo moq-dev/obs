@@ -232,6 +232,8 @@ inline bool MoQSameRelayOrigin(std::string_view a, std::string_view b)
 	// protocol-version carry-over, but never participate in TLS override matching.
 	if (!MoQIsCleartextScheme(scheme_a))
 		return false;
+	if (a.find('\\') != a.npos || b.find('\\') != b.npos)
+		return false;
 	const size_t start_a = a.find("://");
 	const size_t start_b = b.find("://");
 	if (start_a == a.npos || start_b == b.npos)
@@ -246,6 +248,12 @@ inline bool MoQSameRelayOrigin(std::string_view a, std::string_view b)
 		authority_a.erase(0, at_a + 1);
 	if (at_b != authority_b.npos)
 		authority_b.erase(0, at_b + 1);
+	if ((scheme_a == "http" || scheme_a == "ws") && authority_a.size() > 3 &&
+	    authority_a.compare(authority_a.size() - 3, 3, ":80") == 0)
+		authority_a.resize(authority_a.size() - 3);
+	if ((scheme_a == "http" || scheme_a == "ws") && authority_b.size() > 3 &&
+	    authority_b.compare(authority_b.size() - 3, 3, ":80") == 0)
+		authority_b.resize(authority_b.size() - 3);
 	return MoQLowerAscii(scheme_a + "://" + authority_a) == MoQLowerAscii(scheme_b + "://" + authority_b);
 }
 
@@ -363,14 +371,17 @@ inline MoQJwtQueryInfo MoQInspectJwt(std::string_view target)
 		const size_t equals = pair.find('=');
 		const std::string key = MoQFormDecode(pair.substr(0, equals));
 		std::string normalized_key;
+		bool stripped_control = false;
 		for (const char c : key) {
 			if (c == '\t' || c == '\r' || c == '\n') {
-				result.malformed = true;
+				stripped_control = true;
 				continue;
 			}
 			normalized_key += c;
 		}
 		if (normalized_key == "jwt") {
+			if (stripped_control)
+				result.malformed = true;
 			if (result.present)
 				result.duplicate = true;
 			result.present = true;
@@ -398,6 +409,24 @@ inline std::string MoQValidateRelayUrl(std::string_view url, std::string_view to
 		supported = supported || scheme == known;
 	if (!supported)
 		return "Unsupported relay URL scheme";
+	if (MoQIsCleartextScheme(scheme)) {
+		std::string_view trimmed = url;
+		while (!trimmed.empty() && static_cast<unsigned char>(trimmed.front()) <= ' ')
+			trimmed.remove_prefix(1);
+		const size_t scheme_end = trimmed.find("://");
+		if (scheme_end == trimmed.npos) {
+			if (trimmed.find('@', scheme.size() + 1) != trimmed.npos)
+				return "Cleartext relay URL must not contain userinfo";
+			return "A valid relay URL is required";
+		}
+		const size_t authority_start = scheme_end + 3;
+		const size_t authority_end = trimmed.find_first_of("/?#", authority_start);
+		const std::string_view authority =
+			trimmed.substr(authority_start,
+				       authority_end == trimmed.npos ? trimmed.npos : authority_end - authority_start);
+		if (authority.find('@') != authority.npos)
+			return "Cleartext relay URL must not contain userinfo";
+	}
 	std::string target(url.substr(0, url.find('#')));
 	if (scheme == "unix")
 		target = MoQQueryValue(target, "path").value_or("");

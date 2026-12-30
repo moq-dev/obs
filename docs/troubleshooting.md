@@ -86,6 +86,7 @@ With **TLS key log** on (`keylog: true` on the MoQ service, or **TLS key log** i
 | `Connected · new token not in use` | Check the reason in the dock's stats. Enter a valid replacement in **Publish token** and press Enter to renew it while live. |
 | `Forbidden` | The token is valid but does not cover this path. Compare the [full broadcast path](../README.md#broadcast-names) with what the token allows, including permission to publish or watch. |
 | `Bearer token requires a secure relay URL` | Over `http://`, `ws://`, or `tcp://`, others could read the token. Use `https://`. For a local relay, allow anonymous access and leave the token empty. |
+| `Cleartext relay URL must not contain userinfo` | Remove the `user:password@` authority from an `http://`, `ws://`, or `tcp://` relay URL. Cleartext credentials are rejected before dialing. |
 | `Remove the URL's jwt parameter before setting a bearer token` | Give the token in the explicit token field. The `@moq/obs` SDK rejects `?jwt=` in every relay URL, including a URL without a token field. |
 | `Relay URL contains an invalid or duplicate jwt parameter` | Keep at most one `?jwt=` parameter in the URL, with no embedded NUL bytes, or move it to **Publish token**. |
 | `Invalid insecure_tls_origin: expected a TLS relay origin (scheme://host[:port])` | Use only a TLS origin with no path, query, fragment, wildcard, or userinfo. `tls://` also requires an explicit port. |

@@ -39,7 +39,9 @@ esac
 
 # Pack fresh output without touching local dist/ or old license copies.
 cp -R src package.json README.md tsconfig*.json ../LICENSE-MIT ../LICENSE-APACHE "$stage/"
-ln -s "$PWD/node_modules" "$stage/node_modules"
+if [[ -e "$PWD/node_modules" ]]; then
+    ln -s "$PWD/node_modules" "$stage/node_modules"
+fi
 cd "$stage"
 bun run build
 bun x publint --strict .

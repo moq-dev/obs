@@ -491,6 +491,16 @@ test("rejects invalid settings before touching OBS", async () => {
 	client.close();
 });
 
+test("rejects invalid settings synchronously while another configure is pending", async () => {
+	obs({ replyLate: () => true });
+	const client = await connect();
+	const pending = client.configure(MOQ);
+	await expect(client.configure({ ...MOQ, video: { fps: 0 } })).rejects.toThrow(RangeError);
+	await expect(client.configure({ ...MOQ, audio: { bitrate: 1 } })).rejects.toThrow(RangeError);
+	await pending;
+	client.close();
+});
+
 test("rejects relay and RTMP inputs before touching OBS", async () => {
 	obs();
 	const client = await connect();
@@ -502,6 +512,9 @@ test("rejects relay and RTMP inputs before touching OBS", async () => {
 	for (const [url, token] of [
 		["https://relay.example/?jwt=abc", undefined],
 		["http://relay.example", "token"],
+		["http://user:pass@relay.example", undefined],
+		["ws://user@relay.example", undefined],
+		["tcp://user:pass@relay.example:4443", undefined],
 		["ftp://relay.example", undefined],
 		["https://", undefined],
 		["unix:///relay.sock?path=%2Ffoo%3Fbar%3D1%23frag%26jwt%3Dabc", undefined],
@@ -554,6 +567,11 @@ test("targets literal preview scenes and rejects blank scene names", async () =>
 	expect(created()[0]?.sceneName).toBe("preview");
 	fake.log = [];
 	await expect(client.addSource({ url: "https://relay.example", scene: { name: " " } })).rejects.toThrow(RangeError);
+	for (const scene of ["prevew", ""] as unknown[]) {
+		await expect(client.addSource({ url: "https://relay.example", scene: scene as SceneTarget })).rejects.toThrow(
+			RangeError,
+		);
+	}
 	expect(fake.log).toEqual([]);
 	client.close();
 });

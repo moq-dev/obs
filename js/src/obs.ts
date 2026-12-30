@@ -341,23 +341,14 @@ export class Obs {
 	async #configure(config: Config): Promise<Configured> {
 		const destination = config.destination;
 		const renditions = destination.kind === "moq" ? (destination.renditions ?? 1) : 1;
-		if (!Number.isInteger(renditions) || renditions < 1 || renditions > MAX_RENDITIONS) {
-			throw new RangeError(`invalid rendition count: ${renditions}, must be 1 to ${MAX_RENDITIONS}`);
-		}
 		if (destination.kind === "moq") {
 			validateBroadcast(destination.broadcast);
 			this.#requirePlugin();
 		}
 		const fps = config.video?.fps;
-		if (fps !== undefined && (!Number.isInteger(fps) || fps < 1)) throw new RangeError(`invalid fps: ${fps}`);
 		const videoKbps = kbps(config.video?.bitrate, MIN_VIDEO_BPS);
 		const audioKbps = kbps(config.audio?.bitrate, MIN_AUDIO_BPS);
 		const size = config.video?.size;
-		if (size && !(fits(size.width) && fits(size.height))) {
-			throw new RangeError(
-				`invalid size: ${size.width}x${size.height}, each side must be ${MIN_SIDE} to ${MAX_SIDE}`,
-			);
-		}
 
 		const active = Outputs.parse(await this.#session.request("GetOutputList")).outputs.filter(
 			(o) => o.outputActive,
@@ -585,11 +576,10 @@ export class Obs {
 	}
 
 	async #scene(scene: SceneTarget | undefined): Promise<string> {
+		validateScene(scene);
 		if (scene && typeof scene === "object") {
-			if (scene.name.trim() === "") throw new RangeError("scene name must not be blank");
 			return scene.name;
 		}
-		if (scene !== undefined && scene !== "program" && scene !== "preview") return scene;
 		if (scene !== "program") {
 			const { studioModeEnabled } = StudioMode.parse(await this.#session.request("GetStudioModeEnabled"));
 			if (studioModeEnabled) {
@@ -822,12 +812,26 @@ function validateConfig(config: Config) {
 	}
 	const destination = config.destination;
 	if (destination.kind === "moq") {
+		const renditions = destination.renditions ?? 1;
+		if (!Number.isInteger(renditions) || renditions < 1 || renditions > MAX_RENDITIONS) {
+			throw new RangeError(`invalid rendition count: ${renditions}, must be 1 to ${MAX_RENDITIONS}`);
+		}
 		validateRelayUrl(destination.url, destination.token);
 		validateBroadcast(destination.broadcast);
 	} else if (destination.kind === "rtmp") {
 		validateRtmpServer(destination.server);
 	} else {
 		throw new RangeError(`unsupported destination kind: ${String((destination as { kind?: unknown }).kind)}`);
+	}
+	const fps = config.video?.fps;
+	if (fps !== undefined && (!Number.isInteger(fps) || fps < 1)) throw new RangeError(`invalid fps: ${fps}`);
+	kbps(config.video?.bitrate, MIN_VIDEO_BPS);
+	kbps(config.audio?.bitrate, MIN_AUDIO_BPS);
+	const size = config.video?.size;
+	if (size && !(fits(size.width) && fits(size.height))) {
+		throw new RangeError(
+			`invalid size: ${size.width}x${size.height}, each side must be ${MIN_SIDE} to ${MAX_SIDE}`,
+		);
 	}
 }
 
@@ -838,9 +842,21 @@ function validateSource(source: Source) {
 	}
 	validateBroadcast(source.broadcast ?? "");
 	if (source.name !== undefined && source.name.trim() === "") throw new RangeError("source name must not be blank");
-	if (source.scene && typeof source.scene === "object" && source.scene.name.trim() === "") {
-		throw new RangeError("scene name must not be blank");
-	}
+	validateScene(source.scene);
+}
+
+function validateScene(scene: unknown): asserts scene is SceneTarget | undefined {
+	if (scene === undefined || scene === "program" || scene === "preview") return;
+	if (
+		typeof scene === "object" &&
+		scene !== null &&
+		!Array.isArray(scene) &&
+		"name" in scene &&
+		typeof scene.name === "string" &&
+		scene.name.trim() !== ""
+	)
+		return;
+	throw new RangeError("invalid scene target");
 }
 
 function browserEndpoint(value: string | URL, field: "page" | "relay"): URL {
@@ -903,6 +919,9 @@ function validateRelayUrl(relay: string | URL, token: string | undefined) {
 	if (!RELAY_SCHEMES.includes(url.protocol)) throw new RangeError(`unsupported relay URL scheme: ${url.protocol}`);
 	if (NETWORK_RELAY_SCHEMES.includes(url.protocol) && url.hostname === "") {
 		throw new RangeError("relay URL must include a hostname");
+	}
+	if (["http:", "ws:", "tcp:"].includes(url.protocol) && (url.username !== "" || url.password !== "")) {
+		throw new RangeError("cleartext relay URL must not contain userinfo");
 	}
 	if (token !== undefined) {
 		if (token.length === 0 || token !== token.trim()) throw new RangeError("token must not be blank or padded");
