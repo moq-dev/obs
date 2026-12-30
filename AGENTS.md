@@ -12,7 +12,8 @@ Native OBS Studio and edge RTMP(S) ingest for Media over QUIC (MoQ)—zero flag-
 ## Development
 
 - Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on `PATH`, then run `just ci` (`just gate`) inside `nix develop`. `just fix` formats everything.
-- `just plugin test` runs plugin unit tests under ThreadSanitizer; `nix develop .#obs --command just plugin ci` (Linux hosts only) links real `obs-studio` + Qt6 and runs `moq-dock` tests; `nix develop .#plugin-local` adds `uniffi-bindgen-cpp` for `MOQ_LOCAL` overrides; see [`ingest/demo/README.md`](ingest/demo/README.md) for the local MoQ vs. RTMP/HLS comparison stack and break-glass smoke test inside `nix develop .#demo`.
+- For plugin changes, `just ci` runs plain unit tests, TSan (`just plugin test`), and ASan/UBSan (`just plugin asan`). Linux also links the full plugin against OBS Studio and Qt6 and tests the dock offscreen (`nix develop .#obs --command just plugin ci`).
+- `nix develop .#plugin-local` adds `uniffi-bindgen-cpp` for `MOQ_LOCAL` overrides. See [`ingest/demo/README.md`](ingest/demo/README.md) for the local MoQ vs. RTMP/HLS comparison stack and break-glass smoke test inside `nix develop .#demo`.
 - Never mention customers, partners, or prospects in this public repository.
 
 ## Upstreams & Downstreams

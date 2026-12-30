@@ -175,6 +175,12 @@
               MOQ_CPP_PREFIX = "${moq-cpp-prefix}";
               MOQ_CPP_UNIT_OBJ = "${moq-cpp-unit-obj}/moq.o";
               MOQ_CPP_CXX = "${pkgs.stdenv.cc}/bin/c++";
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+              # On macOS 27, stdenv's compiler-rt 21 crashes in TSan and hangs in ASan before main.
+              MOQ_SANITIZER_CXX = "${pkgs.llvmPackages_23.clang}/bin/clang++";
+              # The default atos can block on process inspection over SSH.
+              MOQ_SANITIZER_SYMBOLIZER = pkgs.lib.getExe' pkgs.llvmPackages_23.llvm "llvm-symbolizer";
             };
 
             # plugin/sh/unit.sh compiles with -O0 -Werror, which conflicts with Nix's default _FORTIFY_SOURCE.
@@ -197,19 +203,18 @@
             inherit (pkgs) obs-moq;
           };
 
-          devShells.plugin = pkgs.mkShell pluginShell;
-          devShells.plugin-lint = pkgs.mkShell {
-            packages = with pkgs; [
-              cmake
-              jq
-              git
-              clang-format
-              gersemi
-            ];
-            OBS_LINKED_VERSION = obs-linked-version;
-          };
-
           devShells = {
+            plugin = pkgs.mkShell pluginShell;
+            plugin-lint = pkgs.mkShell {
+              packages = with pkgs; [
+                cmake
+                jq
+                git
+                clang-format
+                gersemi
+              ];
+              OBS_LINKED_VERSION = obs-linked-version;
+            };
             js-pack = pkgs.mkShell {
               inputsFrom = [ self.devShells.${system}.js ];
               packages = [ pkgs.nodejs ];
@@ -230,6 +235,15 @@
                 ))
               ];
             };
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # `nix develop .#obs`: default shell plus full obs-studio for linking the Linux plugin.
+            obs = self.devShells.${system}.default.overrideAttrs (old: {
+              nativeBuildInputs = old.nativeBuildInputs ++ [
+                pkgs.obs-studio
+                bindgen
+              ];
+            });
           };
 
           legacyPackages = {
@@ -245,15 +259,6 @@
             # `nix develop .#plugin-local`: default shell plus bindgen for local MOQ_LOCAL overrides.
             plugin-local = self.devShells.${system}.default.overrideAttrs (old: {
               nativeBuildInputs = old.nativeBuildInputs ++ [ bindgen ];
-            });
-          }
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            # `nix develop .#obs`: default shell plus full obs-studio for linking the Linux plugin.
-            obs = self.devShells.${system}.default.overrideAttrs (old: {
-              nativeBuildInputs = old.nativeBuildInputs ++ [
-                pkgs.obs-studio
-                bindgen
-              ];
             });
           };
         };

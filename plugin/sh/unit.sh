@@ -1,16 +1,30 @@
 #!/usr/bin/env bash
-# Compile and run the unit tests: plugin/sh/unit.sh [plain|tsan]
+# Compile and run the unit tests: plugin/sh/unit.sh [plain|tsan|asan|dock-only]
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$here/.."
-mode=${1:-plain}
+mode=${*:-plain}
+platform=$(uname -s)
 flags=(-std=c++17 -g -O0 -pthread -Werror)
 case "$mode" in
-    plain) ;;
-    tsan) flags+=(-fsanitize=thread) ;;
+    plain | dock-only) ;;
+    tsan)
+        flags+=(-fsanitize=thread)
+        export TSAN_OPTIONS="halt_on_error=1 suppressions=$PWD/test/tsan.supp"
+        ;;
+    asan)
+        # Nix adds -fno-strict-overflow, which hides signed overflow from UBSan.
+        flags+=(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-wrapv)
+        export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
+        if [[ $platform == Darwin ]]; then
+            export ASAN_OPTIONS="halt_on_error=1:detect_leaks=0"
+        else
+            export ASAN_OPTIONS="halt_on_error=1:detect_leaks=1"
+        fi
+        ;;
     *)
-        echo "expected plain or tsan" >&2
+        echo "expected plain, tsan, asan, or dock-only" >&2
         exit 2
         ;;
 esac
@@ -18,6 +32,13 @@ esac
 source "$here/jobs.sh"
 init_jobs UNIT_JOBS
 cxx="${CXX:-c++}"
+if [[ $mode == tsan || $mode == asan ]]; then
+    cxx=${MOQ_SANITIZER_CXX:-$cxx}
+    if [[ -n ${MOQ_SANITIZER_SYMBOLIZER:-} ]]; then
+        export ASAN_SYMBOLIZER_PATH="$MOQ_SANITIZER_SYMBOLIZER"
+        export TSAN_SYMBOLIZER_PATH="$MOQ_SANITIZER_SYMBOLIZER"
+    fi
+fi
 if ! command -v "$cxx" >/dev/null; then
     echo "no C++ compiler at '$cxx'" >&2
     exit 1
@@ -30,17 +51,19 @@ moq_pc="$moq_prefix/lib/pkgconfig/moq-cpp.pc"
 libs=$(pkg-config --libs "$moq_pc")
 read -ra moq_libs <<<"$libs"
 # Only moq.sh's pinned fast path returns the store prefix. Keep local builds
-# static, as well as TSan (symbol suppressions) and macOS (dylib install name).
-platform=$(uname -s)
-if [[ $platform == Linux && $mode == plain && $moq_prefix == "${MOQ_CPP_PREFIX:-}" &&
-    -f "${MOQ_FFI_DIR:-}/lib/libmoq_ffi.so" ]]; then
+# static, as well as sanitizer runs and macOS (dylib install name).
+pinned=false
+if [[ ($mode == plain || $mode == dock-only) && $moq_prefix == "${MOQ_CPP_PREFIX:-}" ]]; then
+    pinned=true
+fi
+if $pinned && [[ $platform == Linux && -f "${MOQ_FFI_DIR:-}/lib/libmoq_ffi.so" ]]; then
     moq_libs=("${moq_libs[@]/#-lmoq_ffi/$MOQ_FFI_DIR/lib/libmoq_ffi.so}" "-Wl,-rpath,$MOQ_FFI_DIR/lib")
 fi
 
 run_binary() {
     local name=$1
     shift
-    TSAN_OPTIONS="halt_on_error=1 suppressions=$PWD/test/tsan.supp" "$out/$name-test" "$@"
+    "$out/$name-test" "$@"
 }
 
 run_test() {
@@ -52,13 +75,16 @@ run_test() {
 
 standalone=(moq-unit)
 linked=(moq-output moq-source moq-audio-encoder moq-ffi-bytes obs-moq)
-if [[ $platform == Darwin ]]; then
+if [[ $mode == dock-only ]]; then
+    standalone=()
+    linked=()
+elif [[ $platform == Darwin ]]; then
     start_job moq-video-mac run_test moq-video-mac -fobjc-arc src/moq-video-mac.mm \
         -framework CoreVideo -framework CoreImage -framework CoreFoundation -framework CoreGraphics -framework Metal -framework Foundation
 fi
 
 # Check compiler identity too: the shell sets CXX to g++ or clang++, aliases of c++.
-if [[ $mode == plain && $moq_prefix == "${MOQ_CPP_PREFIX:-}" && -f "${MOQ_CPP_UNIT_OBJ:-}" &&
+if $pinned && [[ -f "${MOQ_CPP_UNIT_OBJ:-}" &&
     -n "${MOQ_CPP_CXX:-}" && $(command -v "$cxx") -ef "$MOQ_CPP_CXX" ]]; then
     obj=$MOQ_CPP_UNIT_OBJ
     ready=true
@@ -106,12 +132,14 @@ while true; do
     esac
 done
 # The OBS shell provides real libobs settings and the Qt offscreen platform.
-if [[ ${2:-} == dock && $status == 0 ]]; then
+if [[ $mode == dock-only && $status == 0 ]]; then
     moc="$(pkg-config --variable=libexecdir Qt6Core)/moc"
     "$moc" src/moq-dock.h -o "$out/moc-dock.cpp"
     "$moc" test/moq-dock-window.h -o "$out/moc-window.cpp"
-    # shellcheck disable=SC2046
+    qt_libs=$(pkg-config --cflags --libs Qt6Widgets)
+    obs_libs=$(pkg-config --libs libobs)
+    read -ra dock_libs <<<"$qt_libs $obs_libs"
     QT_QPA_PLATFORM=offscreen run_test moq-dock -DMOQ_FRONTEND_API src/moq-{dock,service}.cpp "$out/moc-dock.cpp" "$out/moc-window.cpp" \
-        "$obj" "${moq_libs[@]}" $(pkg-config --cflags --libs Qt6Widgets) $(pkg-config --libs libobs)
+        "$obj" "${moq_libs[@]}" "${dock_libs[@]}"
 fi
 exit "$status"

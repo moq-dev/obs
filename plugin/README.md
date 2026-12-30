@@ -152,10 +152,16 @@ dependencies stay in `plugin/.deps`. Rerun `just plugin setup` after changing
 `OBS_DEPS_DIR` or switching to a different buildspec to refresh CMake's
 cached package paths.
 
-Inside `nix develop` (the default shell, without full `obs-studio`), you can
-type-check and run unit tests with `just plugin compile`, `just plugin unit`,
-and `just plugin test`. For a `MOQ_LOCAL` override, use
-`nix develop .#plugin-local` so the binding generator is available.
+For plugin changes, `just ci` inside `nix develop` runs the compile check
+(`just plugin compile`) and unit tests in three modes. Run `just plugin unit`
+for a fast plain run, `just plugin test` for ThreadSanitizer, or `just plugin asan`
+for AddressSanitizer and UndefinedBehaviorSanitizer. Linux also checks for leaks.
+For a `MOQ_LOCAL` override, use `nix develop .#plugin-local` so the binding
+generator is available.
+
+On Linux, `just ci` also links the Release plugin against OBS Studio and Qt6
+in a temporary directory and runs the dock test offscreen. Run this check
+separately with `nix develop .#obs --command just plugin ci`.
 
 Outside Nix (or to override the flake's pinned `moq` source), pass a local
 `moq-dev/moq` checkout as the second `setup` argument; the first selects a

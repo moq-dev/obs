@@ -6,9 +6,9 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$here/.."
 
-cxx="${CXX:-c++}"
+cxx="${MOQ_SANITIZER_CXX:-${CXX:-c++}}"
 unsupported="'$cxx' cannot build and run -fsanitize=thread binaries. These tests need a
-Clang or GCC whose ThreadSanitizer runtime works on this host: set CXX, or on Windows run
+Clang or GCC whose ThreadSanitizer runtime works on this host: set MOQ_SANITIZER_CXX, or on Windows run
 them from WSL, since neither MSVC nor Clang on Windows implements ThreadSanitizer.
 They also run without the sanitizer as part of 'just plugin unit'."
 if ! command -v "$cxx" >/dev/null; then

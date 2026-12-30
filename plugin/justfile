@@ -31,11 +31,9 @@ compile:
     sh/compile.sh
 
 # Compile and link the plugin the way CI does, against the `.#obs` shell's own
-# libobs/Qt6, then run the unit tests (Linux-only: nixpkgs has obs-studio).
-ci preset="":
-    cmake --fresh --preset "$(sh/preset.sh '{{ preset }}')" -UMOQ_LOCAL -UMOQ_FFI_DIR -DCMAKE_BUILD_TYPE=Release
-    cmake --build --preset "$(sh/preset.sh '{{ preset }}')"
-    sh/unit.sh plain dock
+# libobs/Qt6, then run the offscreen dock test (Linux only).
+ci:
+    sh/obs-ci.sh
 
 # Unit-test the plugin sources against stubbed libobs and the real
 # moq-ffi, under ThreadSanitizer.
@@ -45,6 +43,10 @@ test:
 # Unit-test the plugin sources without ThreadSanitizer.
 unit:
     sh/unit.sh plain
+
+# Unit-test C++ and FFI code under AddressSanitizer and UndefinedBehaviorSanitizer.
+asan:
+    sh/unit.sh asan
 
 # Lint formatting and the OBS version pins.
 check:

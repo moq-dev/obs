@@ -150,6 +150,28 @@ paths = ["plugin/"]
 exclude = ["plugin/**/*.md"]
 run = "plugin/sh/unit.sh plain"
 
+[tests.plugin-tsan]
+tier = "gate"
+dev_shell = "plugin"
+paths = ["plugin/"]
+exclude = ["plugin/**/*.md"]
+run = "plugin/sh/test.sh"
+
+[tests.plugin-asan]
+tier = "gate"
+dev_shell = "plugin"
+paths = ["plugin/"]
+exclude = ["plugin/**/*.md"]
+run = "plugin/sh/unit.sh asan"
+
+[tests.plugin-obs-ci]
+tier = "gate"
+dev_shell = "obs"
+os = ["linux"]
+paths = ["plugin/"]
+exclude = ["plugin/**/*.md"]
+run = "plugin/sh/obs-ci.sh"
+
 [tests.ts-pack]
 tier = "gate"
 dev_shell = "js-pack"
