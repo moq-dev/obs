@@ -883,7 +883,7 @@ function browserSettings(source: BrowserSource) {
 			throw new RangeError("token must not be blank or padded");
 		if (relay.protocol !== "https:") throw new RangeError("Bearer token requires a secure relay URL");
 	}
-	if (!broadcast || /\s/.test(broadcast) || broadcast.split("/").some((part) => part === "." || part === ".."))
+	if (!broadcast || broadcast.split("/").some((part) => part === "." || part === ".."))
 		throw new RangeError("browser broadcast requires a path without whitespace or dot segments");
 	if (!fits(width) || !fits(height))
 		throw new RangeError(`invalid browser size: each side must be ${MIN_SIDE} to ${MAX_SIDE}`);
@@ -934,18 +934,29 @@ function validateRelayUrl(relay: string | URL, token: string | undefined) {
 	}
 	if (url.protocol === "unix:" && url.pathname === "") throw new RangeError("unix relay URL must include a path");
 
-	if (url.searchParams.has("jwt") || (url.protocol === "unix:" && unixPathHasJwt(url.searchParams.get("path")))) {
+	if (
+		hasJwt(url.searchParams) ||
+		(url.protocol === "unix:" && url.searchParams.getAll("path").some(unixPathHasJwt))
+	) {
 		throw new RangeError("remove the jwt parameter from the relay URL and pass it as token instead");
 	}
 }
 
-function unixPathHasJwt(path: string | null): boolean {
-	if (path === null) return false;
+function hasJwt(params: URLSearchParams): boolean {
+	// Check decoded keys, including encoded control characters stripped by URL parsers.
+	for (const key of params.keys()) {
+		if (key.replace(/[\t\r\n]/g, "").toLowerCase() === "jwt") return true;
+	}
+	return false;
+}
+
+function unixPathHasJwt(path: string): boolean {
 	const query = path.slice(path.indexOf("?") + 1);
-	return path.includes("?") && new URLSearchParams(query).has("jwt");
+	return path.includes("?") && hasJwt(new URLSearchParams(query));
 }
 
 function validateBroadcast(broadcast: string) {
+	if (/\s/.test(broadcast)) throw new RangeError("invalid MoQ broadcast path: whitespace is not allowed");
 	if (broadcast !== "" && broadcast.split("/").includes("")) {
 		throw new RangeError("invalid MoQ broadcast path: empty path segments are not allowed");
 	}
@@ -962,7 +973,7 @@ function validateRtmpServer(server: string | URL) {
 		throw new RangeError("RTMP server URL must use rtmp: or rtmps:");
 	}
 	if (url.hostname === "") throw new RangeError("RTMP server URL must include a hostname");
-	if (url.hash !== "") throw new RangeError("RTMP server URL must not include a fragment");
+	if (url.href.includes("#")) throw new RangeError("RTMP server URL must not include a fragment");
 }
 
 // obs-websocket's bounds on each side of a canvas or output size.

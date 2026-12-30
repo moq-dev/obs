@@ -82,7 +82,7 @@ refuses to change an existing profile with a connected streaming account (`Auth/
 that account or choose a separate profile. A new `MoQ` profile can still be created while another
 profile has an account. New profiles inherit the active profile's video, audio format, and Simple stream
 encoder. With only one profile, OBS reloads it through a temporary profile. A non-empty MoQ broadcast
-path must have a name between each pair of slashes and cannot start or end with a slash.
+path cannot contain whitespace or empty slash-separated segments.
 
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
 and native MoQ sources need the [MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install).
@@ -122,9 +122,10 @@ rejects blank names. `scene: "preview"` fails unless Studio Mode is on.
 
 For native sources, `addSource` passes `token` through the source's bearer-token setting, so it stays out of the visible
 source URL. Relay URLs must use `http`, `https`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, or `unix`,
-with the required host, port, or path. The SDK rejects `?jwt=` in every URL, even without `token`.
+with the required host, port, or path. The SDK rejects `?jwt=` in every URL, even without `token`,
+including mixed-case and percent-encoded keys.
 Pass a non-empty, unpadded `token` separately for authenticated sources, and use a secure relay scheme.
-Broadcast paths and explicit source names must not be blank or contain empty path segments. Without a
+Broadcast paths cannot contain whitespace or empty segments. Explicit source names cannot be blank. Without a
 `name` or `broadcast`, the source is named after the relay host alone, never its path or query, so pass
 `name` when several sources share a relay (OBS rejects a duplicate name).
 

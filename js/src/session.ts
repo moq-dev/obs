@@ -52,13 +52,17 @@ export class Session {
 
 	private constructor(socket: WebSocket) {
 		this.#socket = socket;
-		socket.addEventListener("message", (event) => this.#message(event.data));
-		socket.addEventListener("close", (event) => {
-			this.#finish(
-				new Error(`OBS closed the connection (code ${event.code})${event.reason ? `: ${event.reason}` : ""}`),
-			);
-		});
+		socket.addEventListener("message", this.#onMessage);
+		socket.addEventListener("close", this.#onClose);
 	}
+
+	#onMessage = (event: MessageEvent) => this.#message(event.data);
+
+	#onClose = (event: CloseEvent) => {
+		this.#finish(
+			new Error(`OBS closed the connection (code ${event.code})${event.reason ? `: ${event.reason}` : ""}`),
+		);
+	};
 
 	/** Opens and identifies a session, or throws a {@link ConnectError}. */
 	static async connect(url: URL, password: string | undefined, signal?: AbortSignal): Promise<Session> {
@@ -117,6 +121,8 @@ export class Session {
 
 	#finish(error: Error | null) {
 		if (this.#closed.peek() !== undefined) return;
+		this.#socket.removeEventListener("message", this.#onMessage);
+		this.#socket.removeEventListener("close", this.#onClose);
 		this.#closed.set(error);
 		const reason = error ?? new Error("the OBS connection is closed");
 		for (const pending of this.#pending.values()) pending.reject(reason);

@@ -18,6 +18,8 @@ export interface FakeOptions {
 	// How StartStream fails: STARTING then STOPPED, like a destination that refuses the
 	// connection, or STARTING alone, like an encoder that fails before the output connects.
 	failStart?: "stopped" | "silent";
+	// Hold an RPC in flight until the test releases it.
+	beforeRequest?: (type: string) => Promise<void> | undefined;
 	// Reply to a request this matches only after a macrotask, so the events it triggers arrive
 	// first, as OBS may send them.
 	replyLate?: (type: string) => boolean;
@@ -383,6 +385,9 @@ class FakeSocket extends EventTarget {
 				requestData?: Json;
 			};
 			try {
+				const wait = this.#fake.options.beforeRequest?.(requestType);
+				if (wait !== undefined) await wait;
+				if (this.readyState !== 1) return;
 				const responseData = this.#fake.handle(requestType, requestData);
 				if (this.#fake.options.replyLate?.(requestType)) await new Promise((resolve) => setImmediate(resolve));
 				this.#send(7, { requestType, requestId, requestStatus: { result: true, code: 100 }, responseData });

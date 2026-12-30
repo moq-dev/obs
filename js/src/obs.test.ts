@@ -1,8 +1,19 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { getEventListeners } from "node:events";
+import { Duration, sleep } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { FakeObs, type FakeOptions } from "./fake.test-util.ts";
-import { type Config, ConnectError, connect, type Ignored, RequestError, type SceneTarget } from "./index.ts";
+import * as fc from "fast-check";
+import { FakeObs, type FakeOptions, type Logged } from "./fake.test-util.ts";
+import {
+	type Config,
+	ConnectError,
+	connect,
+	type Ignored,
+	type Obs,
+	RequestError,
+	type SceneTarget,
+	type StreamState,
+} from "./index.ts";
 
 let clock: Manual;
 let installed: { close(): void };
@@ -452,7 +463,7 @@ test("a missing plugin only requires an upgrade below its major.minor loader flo
 	}
 });
 
-test("only non-empty MoQ broadcast paths with empty segments are rejected before touching OBS", async () => {
+test("rejects empty segments before touching OBS but accepts the unnamed broadcast", async () => {
 	obs();
 	const client = await connect();
 	fake.log = [];
@@ -1099,3 +1110,551 @@ test("closes with an error on a malformed message", async () => {
 	fake.sockets[0]?.raw("not json");
 	expect((await client.closed)?.message).toBe("OBS sent a malformed message");
 });
+
+// Invalid calls return an already-rejected promise, even when a configure would have to queue.
+async function invalid(call: Promise<unknown>) {
+	let error: unknown;
+	void call.catch((reason) => {
+		error = reason;
+	});
+	await Promise.resolve();
+	expect(error).toBeInstanceOf(RangeError);
+	expect(fake.log).toHaveLength(0);
+}
+
+const whitespace = fc.constantFrom(" ", "\t", "\n", "\u00a0", "\u3000");
+const segment = fc.stringMatching(/^[a-z0-9]+$/);
+const jwtKey = fc
+	.tuple(
+		...[..."jwt"].map((letter) =>
+			fc.constantFrom(
+				letter,
+				letter.toUpperCase(),
+				`%${letter.charCodeAt(0).toString(16)}`,
+				`%${letter.toUpperCase().charCodeAt(0).toString(16)}`,
+			),
+		),
+	)
+	.map((letters) => letters.join(""));
+
+test("generated invalid endpoints, paths and credentials reject before any RPC", async () => {
+	obs();
+	const client = await connect();
+	fake.log = [];
+	await fc.assert(
+		fc.asyncProperty(
+			fc.domain(),
+			segment,
+			jwtKey,
+			whitespace,
+			fc.string(),
+			fc.constantFrom("http", "ws", "tcp"),
+			async (host, part, jwt, space, value, clear) => {
+				const payload = encodeURIComponent(value);
+				const query = `a=1&${jwt}=${payload}`;
+				const relay = `https://${host}`;
+				const reject = async (url: string, broadcast = part, token?: string) => {
+					await invalid(client.configure({ destination: { kind: "moq", url, broadcast, token } }));
+					await invalid(client.addSource({ url, broadcast, token }));
+				};
+				for (const url of [
+					`${relay}?${query}`,
+					`${relay}?j%09wt=${payload}`,
+					`unix:///socket?path=ok&path=${encodeURIComponent(`/app?${query}`)}`,
+					`${clear}://${part}:pass@${host}:4443`,
+					`x${part}://${host}`,
+					`moqt:///${part}`,
+					`tcp://${host}`,
+					`tls://${host}`,
+					`unix://${host}`,
+				])
+					await reject(url);
+				await reject(`${clear}://${host}:4443`, part, part);
+				for (const path of [`/${part}`, `${part}/`, `${part}//${part}`, `${part}${space}${part}`, space]) {
+					await reject(relay, path);
+					await invalid(client.addSource({ ...guest, broadcast: path }));
+				}
+				for (const token of ["", space, space + part, part + space]) await reject(relay, part, token);
+				for (const server of [`rtmp:///${part}`, `rtmps://${host}/${part}#${payload}`, relay]) {
+					await invalid(client.configure({ destination: { kind: "rtmp", key: part, server } }));
+				}
+			},
+		),
+		{ seed: 4455 },
+	);
+	client.close();
+});
+
+test("generated out-of-range numbers and untyped scene targets fail closed", async () => {
+	obs();
+	const client = await connect();
+	fake.log = [];
+	const number = fc.oneof(
+		fc.integer(),
+		fc.double(),
+		fc.constantFrom(NaN, Infinity, -Infinity, 0, 1.5, 7, 4097, 5999, 9999),
+	);
+	const scene = fc
+		.oneof(
+			fc.anything(),
+			fc.record({ name: fc.anything() }),
+			whitespace.map((name) => ({ name })),
+		)
+		.filter(
+			(value) =>
+				value !== undefined &&
+				value !== "program" &&
+				value !== "preview" &&
+				!(
+					value &&
+					typeof value === "object" &&
+					!Array.isArray(value) &&
+					"name" in value &&
+					typeof value.name === "string" &&
+					value.name.trim()
+				),
+		);
+	await fc.assert(
+		fc.asyncProperty(number, scene, async (n, scene) => {
+			if (!Number.isInteger(n) || n < 1) await invalid(client.configure({ ...MOQ, video: { fps: n } }));
+			if (!Number.isInteger(n) || n < 1 || n > 10)
+				await invalid(
+					client.configure({
+						destination: { kind: "moq", url: guest.url, broadcast: "live", renditions: n },
+					}),
+				);
+			if (!Number.isFinite(n) || n < 10000) await invalid(client.configure({ ...MOQ, video: { bitrate: n } }));
+			if (!Number.isFinite(n) || n < 6000) await invalid(client.configure({ ...MOQ, audio: { bitrate: n } }));
+			if (!Number.isInteger(n) || n < 8 || n > 4096) {
+				for (const size of [
+					{ width: n, height: 720 },
+					{ width: 1280, height: n },
+				]) {
+					await invalid(client.configure({ ...MOQ, video: { size } }));
+					await invalid(client.addSource({ ...guest, ...size }));
+				}
+			}
+			await invalid(client.addSource({ url: guest.url, token: "secret", scene: scene as SceneTarget }));
+		}),
+		{ seed: 506 },
+	);
+	client.close();
+});
+
+test("generated default source names use only the public host or broadcast", async () => {
+	obs();
+	const client = await connect();
+	await fc.assert(
+		fc.asyncProperty(fc.domain(), segment, fc.string(), fc.boolean(), async (host, part, value, object) => {
+			const url = new URL(`https://user:password@${host}:4443/private?key=${encodeURIComponent(value)}`);
+			const token = `secret-${part}`;
+			for (const broadcast of [undefined, "", `live/${part}`]) {
+				fake.log = [];
+				await client.addSource({ url: object ? url : url.href, broadcast, token, upsert: true });
+				expect(fake.log.find((request) => request.type === "CreateInput")?.data?.inputName).toBe(
+					`MoQ ${broadcast || url.host}`,
+				);
+			}
+		}),
+		{ seed: 601 },
+	);
+	client.close();
+});
+
+// One running and one queued configure distinguish idle, busy and the handoff. Stream
+// waiters for the same event settle together, so represent each kind by one waiter.
+type Lifecycle = {
+	configuring: number;
+	stream: StreamState;
+	start: boolean;
+	stop: boolean;
+	closed: boolean;
+};
+
+const initial: Lifecycle = { configuring: 0, stream: "stopped", start: false, stop: false, closed: false };
+const events = {
+	STARTING: "starting",
+	STARTED: "live",
+	RECONNECTING: "reconnecting",
+	RECONNECTED: "live",
+	STOPPING: "stopping",
+	STOPPED: "stopped",
+} as const;
+type Action = keyof typeof events | "configure" | "reply" | "fail" | "start" | "stop" | "close";
+
+function step(state: Lifecycle, action: Action): Lifecycle {
+	if (state.closed) return state;
+	switch (action) {
+		case "configure":
+			return { ...state, configuring: state.configuring + 1 };
+		case "reply":
+		case "fail":
+			return { ...state, configuring: state.configuring - 1 };
+		case "start":
+		case "stop":
+			return state.configuring ? state : { ...state, [action]: true };
+		case "close":
+			return { ...initial, stream: state.stream, closed: true };
+		default:
+			return {
+				...state,
+				stream: events[action],
+				start: state.start && action !== "STARTED" && action !== "STOPPED",
+				stop: state.stop && action !== "STOPPED",
+			};
+	}
+}
+
+async function checkClosed(client: Obs, server: FakeObs, socket: EventTarget) {
+	client.close();
+	client.close();
+	await client.closed;
+	expect(server.sockets).toHaveLength(0);
+	for (const type of ["open", "message", "close", "error"]) expect(getEventListeners(socket, type)).toHaveLength(0);
+	// A sentinel after the longest SDK deadline (start) must be the very next timer.
+	const before = clock.now();
+	const sentinel = sleep(Duration.secs(31));
+	expect((await clock.fire()).since(before).asSecs()).toBe(31);
+	await sentinel;
+	// A leaked configuring count masks the closed-session error.
+	await expect(client.start()).rejects.toThrow("closed");
+	await expect(client.stop()).rejects.toThrow("closed");
+}
+
+async function replay(trace: Action[]) {
+	const held: PromiseWithResolvers<void>[] = [];
+	const server = new FakeObs({
+		beforeRequest(type) {
+			if (type !== "GetOutputList") return;
+			const rpc = Promise.withResolvers<void>();
+			held.push(rpc);
+			return rpc.promise;
+		},
+	});
+	using _ = server.install();
+	const client = await connect();
+	const socket = server.sockets[0];
+	const handle = server.handle.bind(server);
+	// Deliver output events independently of the RPC response.
+	const sent: string[] = [];
+	server.handle = (type, data) => {
+		if (type === "StartStream" || type === "StopStream") {
+			sent.push(type);
+			return;
+		}
+		return handle(type, data);
+	};
+	let state = initial;
+	const pending = { configure: 0, start: 0, stop: 0 };
+	function track(kind: keyof typeof pending, promise: Promise<unknown>) {
+		pending[kind]++;
+		const done = () => pending[kind]--;
+		void promise.then(done, done);
+	}
+	for (const action of trace) {
+		sent.length = 0;
+		switch (action) {
+			case "configure":
+				track(action, client.configure(MOQ));
+				break;
+			case "reply":
+				held.shift()?.resolve();
+				break;
+			case "fail":
+				held.shift()?.reject([500, "injected"]);
+				break;
+			case "start":
+			case "stop":
+				if (state.configuring) await expect(client[action]()).rejects.toThrow("configure()");
+				else track(action, client[action]());
+				break;
+			case "close":
+				client.close();
+				break;
+			default:
+				server.stream(action, !["STARTING", "STOPPED"].includes(action));
+		}
+		const allowed = !state.configuring && (action === "start" || action === "stop");
+		state = step(state, action);
+		// Drain all promise continuations, without advancing a single deadline.
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(sent).toEqual(allowed ? [action === "start" ? "StartStream" : "StopStream"] : []);
+		expect(client.stream.peek()).toBe(state.stream);
+		expect(pending).toEqual({ configure: state.configuring, start: Number(state.start), stop: Number(state.stop) });
+		if (!state.closed) expect(held).toHaveLength(Number(state.configuring > 0));
+		// The BFS merges a handoff with the shorter one-configure trace. Probe the
+		// guard here too, before deduplication can hide an early reset of the count.
+		if ((action === "reply" || action === "fail") && state.configuring) {
+			const start = client.start();
+			const stop = client.stop();
+			expect(sent).toHaveLength(0);
+			await expect(start).rejects.toThrow("configure()");
+			await expect(stop).rejects.toThrow("configure()");
+		}
+	}
+	await checkClosed(client, server, socket);
+	for (const rpc of held) rpc.resolve();
+	expect(pending).toEqual({ configure: 0, start: 0, stop: 0 });
+}
+
+test("BFS replays every queue, output event, transition and close edge", async () => {
+	const queue: { state: Lifecycle; trace: Action[] }[] = [{ state: initial, trace: [] }];
+	const seen = new Set([JSON.stringify(initial)]);
+	for (const { state, trace } of queue) {
+		const actions: Action[] = ["close", ...(Object.keys(events) as (keyof typeof events)[])];
+		if (state.configuring < 2) actions.push("configure");
+		if (state.configuring) actions.push("reply", "fail");
+		if (!state.start || state.configuring) actions.push("start");
+		if (!state.stop || state.configuring) actions.push("stop");
+		for (const action of actions) {
+			const path = [...trace, action];
+			const next = step(state, action);
+			try {
+				await replay(path);
+			} catch (cause) {
+				throw new Error(path.join(" → "), { cause });
+			}
+			const key = JSON.stringify(next);
+			if (!next.closed && !seen.has(key)) {
+				seen.add(key);
+				queue.push({ state: next, trace: path });
+			}
+		}
+	}
+});
+
+// Between configure calls, only OBS persists. Keep the actual profile contents for
+// replay and identify states up to renaming the one possible scratch profile.
+function snapshot(server: FakeObs) {
+	const { current, profiles, videos, persistent, layersFresh } = server;
+	return { current, profiles, videos, persistent, layersFresh };
+}
+type Snapshot = ReturnType<typeof snapshot>;
+function profileKey({ current, profiles, videos, persistent, layersFresh }: Snapshot) {
+	return JSON.stringify([
+		current,
+		[...profiles].map(([name, params]) => [name, [...params]]),
+		[...videos],
+		[...persistent],
+		layersFresh,
+	]).replaceAll(/__moq_reload_[a-f0-9-]+/g, "scratch");
+}
+
+// Reduce committed RPCs independently of the client. Creation needs a durable
+// bootstrap. After a video reset we must switch away and back before clearing PendingReload.
+function journal(server: Snapshot, target: string) {
+	return {
+		current: server.current,
+		inherited: Object.hasOwn(server.persistent.get("moq.inherited") ?? {}, target),
+		pending: server.profiles.get(target)?.has("MoQ.PendingReload") ?? false,
+		fresh: server.layersFresh,
+		// Names are user-controlled. Only this attempt's acknowledged creation
+		// authorizes removal, even when an older profile looks like a scratch.
+		scratch: [...server.profiles.keys()].find((name) => name.startsWith("__moq_reload_")) ?? "",
+		owned: false,
+		reloaded: false,
+	};
+}
+type Journal = ReturnType<typeof journal>;
+
+function applyRpc(state: Journal, target: string, { type, data = {} }: Logged): Journal {
+	const name = String(data.profileName);
+	switch (type) {
+		case "SetPersistentData":
+			return { ...state, inherited: Object.hasOwn(data.slotValue as object, target) };
+		case "CreateProfile":
+			if (name === target) expect(state.inherited).toBeTrue();
+			else {
+				expect(name).toStartWith("__moq_reload_");
+				expect(state.pending).toBeTrue();
+			}
+			return {
+				...state,
+				current: name,
+				scratch: name === target ? state.scratch : name,
+				owned: name !== target,
+				fresh: true,
+			};
+		case "SetCurrentProfile":
+			return { ...state, current: name, fresh: true, reloaded: name === target && state.pending };
+		case "RemoveProfile":
+			expect(state.owned).toBeTrue();
+			expect(name).toBe(state.scratch);
+			expect(state.current).not.toBe(name);
+			return { ...state, scratch: "", owned: false };
+		case "SetVideoSettings":
+			expect(state.pending).toBeTrue();
+			return { ...state, fresh: false };
+		case "SetProfileParameter":
+			if (data.parameterName !== "PendingReload") return state;
+			expect(state.current).toBe(target);
+			if (data.parameterValue === null) {
+				expect(state.reloaded).toBeTrue();
+				expect(state.fresh).toBeTrue();
+				expect(state.owned).toBeFalse();
+			}
+			return { ...state, pending: data.parameterValue !== null, reloaded: false };
+		default:
+			return state;
+	}
+}
+
+type Fault = { at: number; kind: "reject" | "disconnect" | "miss" | "close" | "stream" };
+async function attempt(from: Snapshot, target: string, fault?: Fault) {
+	const server = Object.assign(new FakeObs(), structuredClone(from));
+	using _ = server.install();
+	const client = await connect();
+	const socket = server.sockets[0];
+	server.log = [];
+	const handle = server.handle.bind(server);
+	const emit = server.emit.bind(server);
+	const guards: Promise<unknown>[] = [];
+	const committed: Logged[] = [];
+	let interrupted = "";
+	let waiting = false;
+	server.emit = (type, data) => {
+		if (waiting && type === "CurrentProfileChanged") {
+			waiting = false;
+			emit(type, { profileName: "unrelated" });
+			return;
+		}
+		emit(type, data);
+	};
+	server.handle = (type, data) => {
+		const inject = !interrupted && server.log.length === fault?.at;
+		if (inject) {
+			interrupted = type;
+			if (fault?.kind === "stream") {
+				server.stream("STARTING", false);
+				server.stream("STARTED", true);
+			}
+			if (fault?.kind === "reject") throw [500, "injected"];
+			waiting = fault?.kind === "miss" || fault?.kind === "close";
+		}
+		if ((!fault || inject) && type !== "StartStream" && type !== "StopStream") {
+			guards.push(
+				client.start().catch((error) => error),
+				client.stop().catch((error) => error),
+			);
+		}
+		const result = handle(type, data);
+		committed.push({ type, data });
+		if (inject && fault?.kind === "disconnect") client.close();
+		return result;
+	};
+	const result = client
+		.configure({ ...MOQ, profile: target, video: { fps: 60, bitrate: 1_000_000 }, audio: { bitrate: 128_000 } })
+		.catch((error: unknown) => error);
+	if (fault?.kind === "close" || fault?.kind === "miss") {
+		await clock.advance(Duration.ZERO);
+		expect(server.log).toHaveLength(fault.at + 1);
+		if (fault.kind === "close") client.close();
+		else await clock.fire();
+	}
+	const outcome = await result;
+	if (fault?.kind === "stream") {
+		expect(client.stream.peek()).toBe("live");
+		server.stream("STOPPED", false);
+	}
+	const after = snapshot(server);
+	const expected = committed.reduce((state, rpc) => applyRpc(state, target, rpc), journal(from, target));
+	expect(journal(after, target)).toMatchObject({
+		current: expected.current,
+		pending: expected.pending,
+		inherited: expected.inherited,
+		fresh: expected.fresh,
+		scratch: expected.scratch,
+	});
+	for (const error of await Promise.all(guards)) expect(String(error)).toContain("configure()");
+	if (fault) expect(interrupted).not.toBe("");
+	if (fault && (fault.kind !== "stream" || outcome instanceof Error)) {
+		if (fault.kind === "stream") {
+			expect(outcome).toBeInstanceOf(RequestError);
+			expect(String(outcome)).toContain("output running");
+		}
+		expect(outcome).toBeInstanceOf(Error);
+		if (fault.kind === "reject") expect(outcome).toMatchObject({ request: interrupted, code: 500 });
+		if (fault.kind === "disconnect") expect(server.log).toHaveLength(fault.at + 1);
+		// An unconfirmed switch or failed cleanup RPC must leave the marker for retry.
+		if (expected.owned) {
+			expect(expected.pending).toBeTrue();
+			if (client.closed.peek() === undefined && expected.current !== expected.scratch) {
+				expect(["GetProfileList", "RemoveProfile"]).toContain(interrupted);
+			}
+		}
+	} else {
+		expect(outcome).toMatchObject({ profile: target, encoder: "nvenc" });
+		expect(expected).toMatchObject({
+			current: target,
+			pending: false,
+			inherited: false,
+			fresh: true,
+			owned: false,
+		});
+		expect(server.video).toMatchObject({ baseWidth: 1080, baseHeight: 1920, fpsNumerator: 60 });
+		expect(server.param("Audio", "SampleRate")).toBe("44100");
+		expect(server.param("Audio", "ChannelSetup")).toBe("Mono");
+		expect(server.param("Stream1", "WHIPSimulcastTotalLayers")).toBe("3");
+	}
+	server.log = [];
+	server.handle = handle;
+	if (client.closed.peek() === undefined) {
+		await client.start();
+		await client.stop();
+	}
+	await checkClosed(client, server, socket);
+	return { after, log: committed };
+}
+
+test("pending reload and a matching name do not authorize deleting an existing profile", async () => {
+	const server = obs();
+	const other = `__moq_reload_${crypto.randomUUID()}`;
+	server.profiles.set(other, new Map([["SimpleOutput.StreamEncoder", "nvenc"]]));
+	server.profiles.get("Untitled")?.set("MoQ.PendingReload", "true");
+	server.activate(other);
+	const client = await connect();
+	await client.configure({ ...MOQ, profile: "Untitled" });
+	expect(server.profiles.get(other)?.get("SimpleOutput.StreamEncoder")).toBe("nvenc");
+	expect(server.log.some((rpc) => rpc.type === "RemoveProfile")).toBeFalse();
+	client.close();
+});
+
+test.each(["MoQ", "Untitled"])(
+	"BFS retries every reachable profile journal after each RPC interruption (%s)",
+	async (target) => {
+		const server = new FakeObs();
+		server.profiles.set(
+			"Untitled",
+			new Map([
+				["SimpleOutput.StreamEncoder", "nvenc"],
+				["Audio.SampleRate", "44100"],
+				["Audio.ChannelSetup", "Mono"],
+			]),
+		);
+		const queue = [snapshot(server)];
+		const seen = new Set([profileKey(queue[0])]);
+		function enqueue(state: Snapshot) {
+			const key = profileKey(state);
+			if (seen.has(key)) return;
+			seen.add(key);
+			queue.push(state);
+		}
+		for (const state of queue) {
+			// Discover the RPC alphabet for this concrete retry (including short-circuited reads).
+			const { after, log } = await attempt(state, target);
+			enqueue(after);
+			for (const [at, { type }] of log.entries()) {
+				const kinds: Fault["kind"][] = ["reject", "disconnect"];
+				if (type !== "GetOutputList") kinds.push("stream");
+				if (type === "CreateProfile" || type === "SetCurrentProfile") kinds.push("miss", "close");
+				for (const kind of kinds) {
+					try {
+						enqueue((await attempt(state, target, { at, kind })).after);
+					} catch (cause) {
+						throw new Error(`${kind} #${at} ${type} from ${profileKey(state)}`, { cause });
+					}
+				}
+			}
+		}
+	},
+);
