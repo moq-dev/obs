@@ -392,6 +392,7 @@ obs_source_t *fakeSource()
 
 void reset(std::string url, std::string broadcast = "obs/test")
 {
+	ObsStub::source_showing = true;
 	g_settings = {};
 	g_settings.values = {{"url", std::move(url)}, {"broadcast", std::move(broadcast)}};
 	g_output_frames = 0;
@@ -2599,6 +2600,167 @@ void TestRecovery()
 
 void TestLifecycle()
 {
+	// Visibility is opt-in. A hidden source with the default setting still pulls so
+	// scene cuts remain gap-free.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		ObsStub::source_showing = false;
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
+		const int frames = g_output_frames;
+		g_info.hide(source);
+		CHECK(publisher.WriteUntil([&] { return g_output_frames > frames; }));
+		destroySource(source);
+	}
+	report("hidden source keeps pulling by default");
+
+	// An opted-in source created hidden does not dial until OBS shows it.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		ObsStub::source_showing = false;
+		obs_data_set_bool(&g_settings, "pause_when_hidden", true);
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		CHECK(relay.Accepted() == 0);
+		{
+			auto *ctx = static_cast<moq_source *>(source);
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(!ctx->connection);
+		}
+		g_output_frames = 0;
+		g_info.show(source);
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
+		destroySource(source);
+	}
+	report("opt-in hidden source resumes on show");
+
+	// Hiding a playing source drops media demand while keeping the session and catalog warm.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		obs_data_set_bool(&g_settings, "pause_when_hidden", true);
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		std::shared_ptr<moq::Session> session;
+		int accepted = relay.Accepted();
+		const int blanks = g_blank_calls;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			session = ctx->connection->session;
+		}
+		g_info.hide(source);
+		const int hidden_frames = g_output_frames;
+		const int hidden_audio = g_output_audio;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->connection && ctx->connection->session == session);
+			CHECK(!ctx->connection->video && !ctx->connection->audio && !ctx->connection->viewer);
+		}
+		CHECK(g_blank_calls > blanks);
+		g_info.show(source);
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return g_output_frames > hidden_frames && g_output_audio > hidden_audio &&
+			       ctx->connection->viewer && ctx->connection->video && ctx->connection->audio &&
+			       relay.Accepted() == accepted;
+		}));
+		destroySource(source);
+	}
+	report("hide keeps warm session and show resumes");
+
+	// Toggling the setting while hidden resumes the same warm connection.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		obs_data_set_bool(&g_settings, "pause_when_hidden", true);
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		std::shared_ptr<moq::Session> session;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			session = ctx->connection->session;
+		}
+		g_info.hide(source);
+		obs_data_set_bool(&g_settings, "pause_when_hidden", false);
+		g_info.update(source, &g_settings);
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return ctx->connection && ctx->connection->session == session && ctx->connection->video &&
+			       ctx->connection->audio;
+		}));
+		g_info.hide(source);
+		obs_data_set_bool(&g_settings, "pause_when_hidden", true);
+		g_info.update(source, &g_settings);
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->connection && !ctx->connection->video && !ctx->connection->audio &&
+			      !ctx->connection->viewer);
+		}
+		g_info.show(source);
+		destroySource(source);
+	}
+	report("hidden setting toggle resumes warm session");
+
+	// A session failure while paused does not redial until the next show.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		obs_data_set_bool(&g_settings, "pause_when_hidden", true);
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		g_info.hide(source);
+		const int accepted = relay.Accepted();
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			moq_source_fail_locked(ctx, moq::Error::kInternal{"paused failure"});
+			CHECK(!ctx->connection);
+		}
+		CHECK(relay.Accepted() == accepted);
+		g_output_frames = 0;
+		g_info.show(source);
+		CHECK(publisher.WriteUntil([&] { return g_output_frames > 0; }));
+		CHECK(relay.Accepted() > accepted);
+		destroySource(source);
+	}
+	report("paused session failure reconnects on show");
+
+	// Updating connection settings while paused discards the warm session and uses the
+	// replacement settings on resume.
+	{
+		TestRelay relay;
+		TestRelay replacement;
+		reset(relay.Url());
+		obs_data_set_bool(&g_settings, "pause_when_hidden", true);
+		Publisher first(relay, "obs/test");
+		Publisher second(replacement, "obs/other");
+		void *source = createSource();
+		CHECK(first.WriteUntil([] { return g_output_frames > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		g_info.hide(source);
+		obs_data_set_string(&g_settings, "url", replacement.Url().c_str());
+		obs_data_set_string(&g_settings, "broadcast", "obs/other");
+		g_info.update(source, &g_settings);
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(!ctx->connection);
+		}
+		g_output_frames = 0;
+		g_info.show(source);
+		CHECK(second.WriteUntil([&] { return g_output_frames > 0; }));
+		CHECK(relay.Accepted() == 1);
+		destroySource(source);
+	}
+	report("paused settings update uses replacement on resume");
+
 	// Another publisher identity taking over the path while the source plays, as a GOAWAY
 	// drain's replacement session does, plays without a blank. The old identity keeps playing
 	// until the new one delivers, and the new one keeps playing once the old one ends.

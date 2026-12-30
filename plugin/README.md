@@ -108,7 +108,7 @@ If either is missing, see [the plugin does not appear](../docs/troubleshooting.m
 
 ## Watch
 
-Add a **MoQ Source** to a scene, then set its **URL**, optional **Broadcast name**, and, if the relay needs one, its bearer token. An empty broadcast follows the URL's own path. The source rejects cleartext URLs carrying a `?jwt=` token, duplicate `jwt` parameters, and embedded NUL bytes. **Status** in the source's properties reads `Playing` once media arrives.
+Add a **MoQ Source** to a scene, then set its **URL**, optional **Broadcast name**, and, if the relay needs one, its bearer token. An empty broadcast follows the URL's own path. The source rejects cleartext URLs carrying a `?jwt=` token, duplicate `jwt` parameters, and embedded NUL bytes. **Pause when not visible** is opt-in. When enabled, hidden sources stop pulling media and release viewer demand. A source that has connected keeps its MoQ session warm for a fast resume. A source hidden before it connects, or disconnected while hidden, connects when it is shown. **Status** in the source's properties reads `Playing` once media arrives.
 
 ## Automate
 
@@ -118,7 +118,7 @@ Scripts can drive the plugin over OBS's built-in obs-websocket 5 server. Web pag
 | --- | --- | --- |
 | Set the destination | `SetStreamServiceSettings` | `streamServiceType: "moq_service"`, `streamServiceSettings`: `server` (relay URL), `key` (broadcast name), `bearer_token` |
 | Start and stop | `StartStream`, `StopStream` | none |
-| Add a source | `CreateInput` | `inputKind: "moq_source"`, `inputSettings`: `url`, `broadcast`, `bearer_token` (optional), `keylog` (optional) |
+| Add a source | `CreateInput` | `inputKind: "moq_source"`, `inputSettings`: `url`, `broadcast`, `bearer_token` (optional), `keylog` (optional), `pause_when_hidden` (optional, default `false`) |
 
 Always send all three service settings, with `""` for an empty one. OBS keeps the old value of any setting you leave out, so a token for one relay could go to another.
 

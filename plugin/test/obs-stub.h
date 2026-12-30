@@ -38,9 +38,15 @@ namespace ObsStub {
 std::atomic<long> live_allocs{0};
 void (*on_log)(const char *, va_list) = nullptr;
 void (*on_text)(const char *, const char *, obs_text_type) = nullptr;
+bool source_showing = true;
 } // namespace ObsStub
 
 extern "C" {
+
+bool obs_source_showing(const obs_source_t *)
+{
+	return ObsStub::source_showing;
+}
 
 obs_data_t *obs_data_create()
 {

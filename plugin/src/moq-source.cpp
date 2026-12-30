@@ -193,6 +193,7 @@ struct Connection {
 	std::shared_ptr<moq::BroadcastConsumer> consumer;
 	std::shared_ptr<moq::MediaCatalogConsumer> catalog;
 	std::optional<moq::Catalog> catalog_snapshot;
+	std::string catalog_error;
 	std::shared_ptr<moq::Viewer> viewer;
 	Backoff retry_catalog, retry_video, retry_audio;
 
@@ -234,6 +235,8 @@ struct moq_source {
 	std::string broadcast;
 	std::string token;
 	bool keylog = false;
+	bool pause_when_hidden = false;
+	bool visible = false;
 	std::string status = "Disconnected";
 	Backoff reconnect;
 	uint64_t generation = 0;
@@ -271,6 +274,8 @@ struct MoQSourcePropertiesParam {
 // Forward declarations
 static void moq_source_update(void *data, obs_data_t *settings);
 static void moq_source_destroy(void *data);
+static void moq_source_show(void *data);
+static void moq_source_hide(void *data);
 static obs_properties_t *moq_source_properties(void *data);
 static void moq_source_get_defaults(obs_data_t *settings);
 
@@ -297,6 +302,14 @@ static void moq_source_subscribe_video(struct moq_source *ctx, const std::shared
 static void moq_source_clear_audio_locked(struct moq_source *ctx);
 static void moq_source_subscribe_audio(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				       const moq::Catalog &catalog);
+
+static bool moq_source_should_pull(const moq_source &ctx)
+{
+	return !ctx.pause_when_hidden || ctx.visible;
+}
+
+static void moq_source_pause_locked(moq_source *ctx);
+static void moq_source_resume_locked(moq_source *ctx);
 
 // Wraps a continuation so it runs under ctx->mutex, and only while `conn` is still
 // the source's connection. Dropping a connection cancels its calls, but a result
@@ -336,6 +349,7 @@ static void *moq_source_create(obs_data_t *settings, obs_source_t *source)
 		return nullptr;
 	auto ctx = std::make_unique<moq_source>();
 	ctx->source = source;
+	ctx->visible = obs_source_showing(source);
 	// Load settings from OBS - this will auto-connect if settings are valid
 	// (moq_source_update detects settings changed from empty and reconnects)
 	moq_source_update(ctx.get(), settings);
@@ -383,16 +397,28 @@ static void moq_source_update(void *data, obs_data_t *settings)
 			? std::string()
 			: token.substr(token_start, token.find_last_not_of(" \t\r\n") - token_start + 1);
 	const bool keylog = obs_data_get_bool(settings, "keylog");
+	const bool pause_when_hidden = obs_data_get_bool(settings, "pause_when_hidden");
 
 	std::lock_guard<std::mutex> lock(ctx->mutex);
-	if (url == ctx->url && broadcast == ctx->broadcast && token == ctx->token && keylog == ctx->keylog)
+	const bool connection_changed = url != ctx->url || broadcast != ctx->broadcast || token != ctx->token ||
+					keylog != ctx->keylog;
+	if (!connection_changed && pause_when_hidden == ctx->pause_when_hidden)
 		return;
 	ctx->url = url;
 	ctx->broadcast = broadcast;
 	ctx->token = token;
 	ctx->keylog = keylog;
-	++ctx->generation;
-	moq_source_reconnect(ctx);
+	const bool was_pulling = moq_source_should_pull(*ctx);
+	ctx->pause_when_hidden = pause_when_hidden;
+	if (connection_changed) {
+		++ctx->generation;
+		moq_source_reconnect(ctx);
+	} else if (was_pulling != moq_source_should_pull(*ctx)) {
+		if (moq_source_should_pull(*ctx))
+			moq_source_resume_locked(ctx);
+		else
+			moq_source_pause_locked(ctx);
+	}
 }
 
 static void moq_source_get_defaults(obs_data_t *settings)
@@ -401,6 +427,7 @@ static void moq_source_get_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "bearer_token", "");
 	obs_data_set_default_string(settings, "broadcast", "");
 	obs_data_set_default_bool(settings, "keylog", false);
+	obs_data_set_default_bool(settings, "pause_when_hidden", false);
 }
 
 static obs_properties_t *moq_source_properties(void *data)
@@ -424,6 +451,10 @@ static obs_properties_t *moq_source_properties(void *data)
 	auto *keylog = obs_properties_add_bool(props, "keylog", "TLS key log");
 	obs_property_set_long_description(
 		keylog, "Writes TLS secrets to SSLKEYLOGFILE. Enabling this fails unless OBS has SSLKEYLOGFILE set.");
+	auto *pause = obs_properties_add_bool(props, "pause_when_hidden", "Pause when not visible");
+	obs_property_set_long_description(
+		pause,
+		"Stops pulling media while this source is hidden, while keeping its MoQ session warm for fast resume.");
 	std::string label = "Status: ";
 	if (ctx) {
 		std::lock_guard<std::mutex> lock(ctx->mutex);
@@ -494,7 +525,9 @@ static void moq_source_arm(moq_source *ctx)
 {
 	auto due = ctx->reconnect.due;
 	if (auto conn = ctx->connection) {
-		due = std::min({due, conn->retry_catalog.due, conn->retry_video.due, conn->retry_audio.due});
+		due = std::min(due, conn->retry_catalog.due);
+		if (moq_source_should_pull(*ctx))
+			due = std::min({due, conn->retry_video.due, conn->retry_audio.due});
 #ifdef MOQ_OBS_GRAPHICS
 		if (conn->video && conn->video->waiting)
 			due = std::min(due, conn->video->due);
@@ -507,7 +540,7 @@ static void moq_source_arm(moq_source *ctx)
 	ctx->worker.WakeAt(due, [ctx] {
 		std::lock_guard<std::mutex> lock(ctx->mutex);
 		const auto now = Clock::now();
-		if (ctx->reconnect.take(now))
+		if (ctx->reconnect.take(now) && moq_source_should_pull(*ctx))
 			moq_source_dial(ctx);
 		if (auto conn = ctx->connection) {
 #ifdef MOQ_OBS_GRAPHICS
@@ -519,7 +552,7 @@ static void moq_source_arm(moq_source *ctx)
 #endif
 			if (conn->retry_catalog.take(now))
 				moq_source_subscribe_catalog(ctx, conn);
-			if (conn->catalog_snapshot) {
+			if (conn->catalog_snapshot && moq_source_should_pull(*ctx)) {
 				if (conn->retry_video.take(now)) {
 					for (auto &rendition : conn->video_renditions)
 						rendition.failed = false;
@@ -544,7 +577,7 @@ static void moq_source_fail_locked(moq_source *ctx, const moq::Error &error, boo
 	const bool retry = !local && !moq::error_is_auth(error) && !std::holds_alternative<moq::Error::kUrl>(kind) &&
 			   !std::holds_alternative<moq::Error::kConfig>(kind) &&
 			   !std::holds_alternative<moq::Error::kInvalidPrefix>(kind) &&
-			   !std::holds_alternative<moq::Error::kInvalidIdentity>(kind);
+			   !std::holds_alternative<moq::Error::kInvalidIdentity>(kind) && moq_source_should_pull(*ctx);
 	moq_source_disconnect_locked(ctx);
 	const auto generation = ctx->generation;
 	moq_source_blank_video(ctx);
@@ -581,12 +614,16 @@ static void moq_source_reconnect(struct moq_source *ctx)
 		moq_source_status(ctx, "Disconnected");
 		return;
 	}
+	if (!moq_source_should_pull(*ctx)) {
+		moq_source_status(ctx, "Paused (hidden)");
+		return;
+	}
 	moq_source_dial(ctx);
 }
 
 static void moq_source_dial(moq_source *ctx)
 {
-	if (ctx->url.empty() || ctx->connection)
+	if (ctx->url.empty() || ctx->connection || !moq_source_should_pull(*ctx))
 		return;
 	const std::string invalid = MoQValidateRelayUrl(ctx->url, ctx->token);
 	if (!invalid.empty()) {
@@ -672,6 +709,7 @@ static void moq_source_on_broadcast(struct moq_source *ctx, const std::shared_pt
 	conn->catalog_call.reset();
 	conn->catalog.reset();
 	conn->catalog_snapshot.reset();
+	conn->catalog_error.clear();
 	conn->viewer.reset();
 	conn->pending_video.reset();
 	conn->pending_audio.reset();
@@ -686,7 +724,8 @@ static void moq_source_on_broadcast(struct moq_source *ctx, const std::shared_pt
 	conn->consumer = *result;
 	if (!conn->consumer) {
 		LOG_INFO("Broadcast went offline: %s", conn->broadcast.c_str());
-		moq_source_status(ctx, "Connected (waiting for broadcast)");
+		moq_source_status(ctx, moq_source_should_pull(*ctx) ? "Connected (waiting for broadcast)"
+								    : "Paused (hidden)");
 	} else {
 		if (conn->identity++ > 0)
 			LOG_INFO("Following a new publisher identity of broadcast: %s", conn->broadcast.c_str());
@@ -758,7 +797,8 @@ static void moq_source_on_state(struct moq_source *ctx, const std::shared_ptr<Co
 	if (std::holds_alternative<moq::ConnectionPhase::kConnected>(phase)) {
 		LOG_INFO("MoQ session connected (connect %llu)", (unsigned long long)result->connects);
 		ctx->reconnect = {};
-		moq_source_status(ctx, conn->consumer && (conn->audio || conn->video)
+		moq_source_status(ctx, !moq_source_should_pull(*ctx) ? "Paused (hidden)"
+				       : conn->consumer && (conn->audio || conn->video)
 					       ? "Playing"
 					       : "Connected (waiting for broadcast)");
 	} else if (std::holds_alternative<moq::ConnectionPhase::kDisconnected>(phase) ||
@@ -776,6 +816,35 @@ static void moq_source_next_catalog(struct moq_source *ctx, const std::shared_pt
 						ctx, conn, moq_source_on_catalog));
 }
 
+static void moq_source_update_viewer(moq_source *ctx, const std::shared_ptr<Connection> &conn,
+				     const moq::Catalog &catalog)
+{
+	// The largest enabled rendition of each kind is the ceiling, even when
+	// the currently selected rendition uses less. PROBE carries 53 bits.
+	const auto ceiling = [](const auto &renditions) {
+		uint64_t rate = 0;
+		for (const auto &entry : renditions)
+			if (entry.second.enabled)
+				rate = std::max(rate, entry.second.bitrate.value_or(0));
+		return rate;
+	};
+	constexpr uint64_t max_target = (uint64_t{1} << 53) - 1;
+	const auto video = std::min(ceiling(catalog.video), max_target);
+	const auto demand = video + std::min(ceiling(catalog.audio), max_target - video);
+	if (!moq_source_should_pull(*ctx) || !demand) {
+		conn->viewer.reset();
+	} else if (conn->viewer) {
+		if (auto updated = conn->viewer->update(demand); !updated)
+			LOG_WARNING("Updating viewer demand: %s", updated.error().to_string().c_str());
+	} else {
+		auto viewer = conn->session->viewers()->watch(demand);
+		if (viewer)
+			conn->viewer = *viewer;
+		else
+			LOG_WARNING("Registering viewer demand: %s", viewer.error().to_string().c_str());
+	}
+}
+
 static void moq_source_on_catalog(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
 				  moq::expected<std::optional<moq::Catalog>> result)
 {
@@ -791,6 +860,7 @@ static void moq_source_on_catalog(struct moq_source *ctx, const std::shared_ptr<
 		conn->catalog_call.reset();
 		conn->catalog.reset();
 		conn->catalog_snapshot.reset();
+		conn->catalog_error = error.to_string();
 		conn->viewer.reset();
 		conn->retry_audio = {};
 		conn->retry_video = {};
@@ -809,38 +879,23 @@ static void moq_source_on_catalog(struct moq_source *ctx, const std::shared_ptr<
 	LOG_INFO("Catalog update received");
 	conn->retry_catalog = {};
 	conn->catalog_snapshot = std::move(**result);
+	conn->catalog_error.clear();
 	const auto &catalog = *conn->catalog_snapshot;
 
-	// The largest enabled rendition of each kind is the ceiling, even when
-	// the currently selected rendition uses less. PROBE carries 53 bits.
-	const auto ceiling = [](const auto &renditions) {
-		uint64_t rate = 0;
-		for (const auto &entry : renditions)
-			if (entry.second.enabled)
-				rate = std::max(rate, entry.second.bitrate.value_or(0));
-		return rate;
-	};
-	constexpr uint64_t max_target = (uint64_t{1} << 53) - 1;
-	const auto video = std::min(ceiling(catalog.video), max_target);
-	const auto demand = video + std::min(ceiling(catalog.audio), max_target - video);
-	if (!demand) {
-		conn->viewer.reset();
-	} else if (conn->viewer) {
-		if (auto updated = conn->viewer->update(demand); !updated)
-			LOG_WARNING("Updating viewer demand: %s", updated.error().to_string().c_str());
-	} else {
-		auto viewer = conn->session->viewers()->watch(demand);
-		if (viewer)
-			conn->viewer = *viewer;
-		else
-			LOG_WARNING("Registering viewer demand: %s", viewer.error().to_string().c_str());
-	}
+	moq_source_update_viewer(ctx, conn, catalog);
 
 	// Renew carries failures across unchanged entries. Only those entries wait
 	// for backoff, so a new rendition or an empty section takes effect at once.
-	moq_source_subscribe_video(ctx, conn, catalog);
-	if (conn != ctx->connection)
+	if (!moq_source_should_pull(*ctx)) {
+		moq_source_next_catalog(ctx, conn);
 		return;
+	}
+	moq_source_subscribe_video(ctx, conn, catalog);
+	if (conn != ctx->connection || !moq_source_should_pull(*ctx) || !conn->catalog_snapshot) {
+		if (conn == ctx->connection)
+			moq_source_next_catalog(ctx, conn);
+		return;
+	}
 	moq_source_subscribe_audio(ctx, conn, catalog);
 	moq_source_next_catalog(ctx, conn);
 }
@@ -1820,6 +1875,86 @@ static void moq_source_clear_audio_locked(struct moq_source *ctx)
 	}
 }
 
+static void moq_source_pause_locked(moq_source *ctx)
+{
+	ctx->reconnect = {};
+	if (ctx->connection && !ctx->connection->session) {
+		moq_source_disconnect_locked(ctx);
+		const auto generation = ctx->generation;
+		moq_source_blank_video(ctx);
+		if (ctx->generation != generation)
+			return;
+		moq_source_status(ctx, ctx->url.empty() ? "Disconnected" : "Paused (hidden)");
+		return;
+	}
+	if (auto conn = ctx->connection) {
+		conn->pending_video.reset();
+		conn->video.reset();
+		conn->pending_audio.reset();
+		conn->audio.reset();
+		conn->viewer.reset();
+		conn->retry_video = {};
+		conn->retry_audio = {};
+		conn->video_error.clear();
+		conn->audio_error.clear();
+		for (auto &rendition : conn->video_renditions)
+			rendition.failed = false;
+		for (auto &rendition : conn->audio_renditions)
+			rendition.failed = false;
+		conn->audio_end.reset();
+		conn->timeline = std::make_shared<Timeline>();
+	}
+	const auto generation = ctx->generation;
+	moq_source_arm(ctx);
+	moq_source_blank_video(ctx);
+	if (ctx->generation != generation)
+		return;
+	moq_source_status(ctx, ctx->connection && ctx->connection->session ? "Paused (hidden)" : "Disconnected");
+}
+
+static void moq_source_resume_locked(moq_source *ctx)
+{
+	if (auto conn = ctx->connection) {
+		if (conn->catalog_snapshot) {
+			moq_source_status(ctx, "Connected (waiting for broadcast)");
+			moq_source_update_viewer(ctx, conn, *conn->catalog_snapshot);
+			moq_source_subscribe_video(ctx, conn, *conn->catalog_snapshot);
+			if (ctx->connection != conn || !moq_source_should_pull(*ctx) || !conn->catalog_snapshot) {
+				return;
+			}
+			moq_source_subscribe_audio(ctx, conn, *conn->catalog_snapshot);
+		} else if (!conn->catalog_error.empty()) {
+			moq_source_status(ctx, "Catalog: " + conn->catalog_error);
+		} else if (conn->session) {
+			moq_source_status(ctx, "Connected (waiting for broadcast)");
+		} else {
+			moq_source_status(ctx, "Connecting…");
+		}
+	} else if (!ctx->url.empty()) {
+		moq_source_reconnect(ctx);
+	}
+}
+
+static void moq_source_show(void *data)
+{
+	auto *ctx = static_cast<moq_source *>(data);
+	std::lock_guard<std::mutex> lock(ctx->mutex);
+	const bool was_pulling = moq_source_should_pull(*ctx);
+	ctx->visible = true;
+	if (!was_pulling && moq_source_should_pull(*ctx))
+		moq_source_resume_locked(ctx);
+}
+
+static void moq_source_hide(void *data)
+{
+	auto *ctx = static_cast<moq_source *>(data);
+	std::lock_guard<std::mutex> lock(ctx->mutex);
+	const bool was_pulling = moq_source_should_pull(*ctx);
+	ctx->visible = false;
+	if (was_pulling && !moq_source_should_pull(*ctx))
+		moq_source_pause_locked(ctx);
+}
+
 // Registration function
 void register_moq_source()
 {
@@ -1839,6 +1974,8 @@ void register_moq_source()
 	};
 	info.create = MoQCallback<moq_source_create>;
 	info.destroy = MoQCallback<moq_source_destroy>;
+	info.show = MoQCallback<moq_source_show>;
+	info.hide = MoQCallback<moq_source_hide>;
 	info.update = MoQCallback<moq_source_update>;
 	info.get_defaults = MoQCallback<moq_source_get_defaults>;
 	info.get_properties = [](void *data) {

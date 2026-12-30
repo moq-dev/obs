@@ -111,7 +111,8 @@ Open the source's properties and read **Status**:
 
 | Status | Fix |
 | --- | --- |
-| `Disconnected` | Enter the relay **URL**. It is empty by default. |
+| `Disconnected` | Enter the relay **URL**. It is empty by default. If **Pause when not visible** is enabled, a source that is hidden or disconnected while hidden also waits until it is shown. |
+| `Paused (hidden)` | Enable **Pause when not visible** only when hidden sources should stop pulling. Show the source to resume media and viewer demand. |
 | `Connecting…` | See [connection problems](#the-connection-fails-or-keeps-reconnecting). |
 | `Connected (waiting for broadcast)` | The relay works, but nobody is publishing that name. Compare it with the publisher's, `.hang` included. |
 | An error ending in `(retrying…)` | It retries by itself. Click **Reconnect** to try now. |
