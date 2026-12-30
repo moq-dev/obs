@@ -206,6 +206,10 @@ Set `webhook.route_url` before enabling `fallback_to_static`. A `webhook.bearer_
 3. An HTTP 200 with `status.result = "error"` means OBS received a refusal. Check the key and app, then the routing and config webhooks. Allow both calls to complete within four seconds. HTTP 413 means the request exceeded 64 KiB.
 4. With `--config-url`, use **Amazon IVS → Auto (RTMPS, Recommended)** for RTMPS. A specific regional server overrides the returned endpoint and receives the key. For **Service → Custom**, follow the [curl and Config Override instructions](../ingest/README.md#custom-service-and-one-time-configuration). OBS skips the download.
 
+### Enhanced Broadcasting on Linux shows black video or falls back from VAAPI textures
+
+Check the OBS log for the OpenGL adapter and each VAAPI encoder's device. OBS needs access to the render node (such as `/dev/dri/renderD128`) and a GPU-backed display for texture sharing. On a software-rendered display (`llvmpipe`), OBS can switch from `ffmpeg_vaapi_tex` to `ffmpeg_vaapi` and still encode multiple tracks in hardware. Check the picture on [every rendition](../ingest/README.md#check-every-rendition). To isolate the GPU path, try the [x264 Config Override](../ingest/README.md#custom-service-and-one-time-configuration).
+
 ### Enhanced Broadcasting failover drops renditions
 
 RTMP(S) failover targets must support Enhanced-RTMP multitrack. The splitter replays each track’s sequence header and forwards all renditions verbatim. Check the destination’s multitrack support before promoting a standby.

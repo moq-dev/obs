@@ -25,7 +25,3 @@ Follow "Releasing `moq-ingest`" in `CONTRIBUTING.md` (`.github/workflows/release
    - Update the three versioned `0.1.0` examples in `ingest/README.md` (Docker image pin, tarball `VERSION`, and CloudFormation `BinaryUrl`) to `0.2.0` and delete this quest.
 
 Public API: none (version bump and release publication of changes already landed on `main`). Wire: none.
-
-## Required
-
-- [Verify OBS Studio 33 Enhanced Broadcasting end-to-end against moq-ingest](/quest/m1/ingest-enhanced-broadcasting-obs33-verification.md) - verifies Enhanced Broadcasting against stock OBS 33 before cutting `v0.2.0`

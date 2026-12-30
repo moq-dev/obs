@@ -178,6 +178,28 @@ unset key
 
 Paste the successful JSON into **Settings → Stream → Enable Multitrack Video → Enable Config Override → Config Override (JSON)**. OBS saves and logs custom overrides, so never paste a configuration containing credentials. Fetch a fresh configuration after changing the encoder, resolution, frame rate or bandwidth settings.
 
+#### Check every rendition
+
+Both setup paths and live promotion to a second `moq-ingest` were [verified with OBS 33.0.0 and 33.0.3](https://github.com/moq-dev/obs/pull/226) on Linux with Intel VAAPI (`ffmpeg_vaapi_tex`) and x264 (`obs_x264`). Before production, smoke-test unverified encoders on your target hardware—NVENC on Windows or Linux (`obs_nvenc_h264_tex`), Windows AMD AMF (`h264_texture_amf`) or Intel QSV (`obs_qsv11_v2`), macOS Apple Silicon VideoToolbox (`com.apple.videotoolbox.videoencoder.ave.avc`) or Linux AMD VAAPI—and fall back to `obs_x264` via `config_webhook_url` or Custom Config Override if the encoder and driver are incompatible.
+
+Start streaming a moving scene with audio. In the OBS log, check the encoder, CBR bitrate and keyframe interval for each video track. At 30 fps the built-in two-second interval is 60 frames. With the 1080p example above, expect 1920×1080, 1280×720 and 852×480 plus stereo AAC.
+
+Use your target's relay URL and broadcast name. Compare the dimensions in `video.renditions` and the AAC track in `audio.renditions` with the OBS log. Catalog `bitrate` can be absent or reflect a measured peak. Use the log for the configured rates.
+
+```sh
+moq --connect "$MOQ_URL" --broadcast "$BROADCAST" fetch catalog.json
+moq --connect "$MOQ_URL" --broadcast "$BROADCAST" export ts |
+  ffmpeg -v error -xerror -abort_on empty_output_stream -i - \
+    -map 0:v:0 -frames:v 60 -f null - \
+    -map 0:v:1 -frames:v 60 -f null - \
+    -map 0:v:2 -frames:v 60 -f null - \
+    -map 0:a:0 -frames:a 60 -f null -
+```
+
+Use one output per expected track so each has its own frame limit, even when the tracks start at different times. Naming each stream makes FFmpeg fail if one is missing. When FFmpeg exits at its frame limits, `moq` may report a broken pipe. Also watch for motion in each rendition since black frames can decode successfully.
+
+To check [break-glass promotion](#break-glass--admin-api) through a second `moq-ingest`, start the export against its fresh standby broadcast **before** promoting it. A later join can miss errors in the first group. Check its catalog once live. For an RTMP provider, use its own playback instead. In either case, confirm the original stream ID in `GET /v1/streams` stays the same.
+
 If something fails, see [Troubleshooting](../docs/troubleshooting.md#moq-ingest-problems).
 
 ## Command Line
