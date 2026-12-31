@@ -41,5 +41,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix flaky RTMP rotation race test and Windows healthcheck test](/quest/m0/ingest-deterministic-lifecycle-and-windows-tests.md) - adds the deterministic synchronizing-dialer harness in `ingest/src/stream/test.rs`
 - [Replace moq-ingest local E-RTMP track-ID parser with upstream moq-rtmp API](/quest/m1/simplify/ertmp-track-ids-upstream.md) - deletes local E-RTMP framing once upstream ships
