@@ -397,6 +397,138 @@ test("puts an RTMP destination in the profile with one rendition", async () => {
 	client.close();
 });
 
+test("writes and reloads an Enhanced Broadcasting Custom Config Override", async () => {
+	obs({ plugin: false });
+	const client = await connect();
+	const multitrack = {
+		status: { result: "success" },
+		encoder_configurations: [{ type: "obs_x264", width: 1280, height: 720, settings: {} }],
+		audio_configurations: { live: [{ codec: "aac", settings: {} }] },
+		ingest_endpoints: [{ protocol: "RTMPS", url_template: "rtmps://live.example/app/{stream_key}" }],
+	};
+	const configured = await client.configure({ destination: { ...RTMP, multitrack }, video: { fps: 60 } });
+	expect(configured).toEqual({ profile: "MoQ", ignored: [] });
+	expect(fake.param("Stream1", "EnableMultitrackVideo")).toBe("true");
+	expect(fake.param("Stream1", "MultitrackVideoConfigOverrideEnabled")).toBe("true");
+	expect(fake.multitrackOverride).toEqual(multitrack);
+	expect(fake.log.filter((entry) => entry.type === "SetCurrentProfile").length).toBeGreaterThan(0);
+	await client.configure({ destination: RTMP });
+	expect(fake.param("Stream1", "EnableMultitrackVideo")).toBe("false");
+	expect(fake.param("Stream1", "MultitrackVideoConfigOverrideEnabled")).toBe("false");
+	expect(fake.param("Stream1", "MultitrackVideoConfigOverride")).toBeNull();
+	expect(fake.multitrackOverride).toBeUndefined();
+	client.close();
+});
+
+test("rejects invalid multitrack overrides before touching OBS", async () => {
+	obs();
+	const client = await connect();
+	const base = { destination: { ...RTMP, multitrack: {} } } as Config;
+	for (const multitrack of [
+		null,
+		[],
+		1,
+		{ encoder_configurations: [], audio_configurations: { live: [{}] } },
+		{ encoder_configurations: [{}], audio_configurations: { live: [] } },
+		{ encoder_configurations: [{}], audio_configurations: { live: [{}] }, status: { result: "error" } },
+		{
+			encoder_configurations: [{}],
+			audio_configurations: { live: [{}] },
+			ingest_endpoints: [{ authentication: "secret", url_template: "rtmps://live.example/{stream_key}" }],
+		},
+		{
+			encoder_configurations: [{}],
+			audio_configurations: { live: [{}] },
+			ingest_endpoints: [{ url_template: "rtmps://user:pass@live.example/{stream_key}" }],
+		},
+	] as unknown[]) {
+		fake.log = [];
+		await expect(client.configure({ ...base, destination: { ...RTMP, multitrack } } as Config)).rejects.toThrow(
+			RangeError,
+		);
+		expect(fake.log).toEqual([]);
+	}
+	await expect(client.configure({ ...base, video: { bitrate: 100_000 } })).rejects.toThrow(RangeError);
+	await expect(client.configure({ ...base, video: { size: { width: 640, height: 360 } } })).rejects.toThrow(
+		RangeError,
+	);
+	await expect(client.configure({ ...base, audio: { bitrate: 128_000 } })).rejects.toThrow(RangeError);
+	await fc.assert(
+		fc.asyncProperty(
+			fc.constantFrom<unknown>(
+				{
+					encoder_configurations: [{}],
+					audio_configurations: { live: [{}] },
+					ingest_endpoints: [{ url_template: "rtmps://user:pass@live.example/{stream_key}" }],
+				},
+				{
+					encoder_configurations: [{}],
+					audio_configurations: { live: [{}] },
+					ingest_endpoints: [{ url_template: "rtmps://live.example/{stream_key}?token=secret" }],
+				},
+				{ encoder_configurations: [{}], audio_configurations: { live: [{}] }, status: { result: "error" } },
+			),
+			async (multitrack) => {
+				fake.log = [];
+				await expect(
+					client.configure({ ...base, destination: { ...RTMP, multitrack } } as Config),
+				).rejects.toThrow(RangeError);
+				expect(fake.log).toEqual([]);
+			},
+		),
+	);
+	client.close();
+});
+
+test("always reloads an already-enabled multitrack profile", async () => {
+	obs({ plugin: false });
+	const multitrack = {
+		encoder_configurations: [{ type: "obs_x264", settings: {} }],
+		audio_configurations: { live: [{ codec: "aac", settings: {} }] },
+		ingest_endpoints: [{ url_template: "rtmps://live.example/app/{stream_key}" }],
+	};
+	fake.profiles.set(
+		"MoQ",
+		new Map([
+			["Stream1.WHIPSimulcastTotalLayers", "1"],
+			["Stream1.EnableMultitrackVideo", "true"],
+			["Stream1.MultitrackVideoConfigOverrideEnabled", "true"],
+			["Stream1.MultitrackVideoConfigOverride", JSON.stringify({ text: JSON.stringify(multitrack) })],
+		]),
+	);
+	fake.current = "MoQ";
+	const client = await connect();
+	fake.log = [];
+	await client.configure({ destination: { ...RTMP, multitrack } });
+	expect(
+		fake.log.filter((entry) => entry.type === "SetCurrentProfile").map((entry) => entry.data?.profileName),
+	).toEqual(["Untitled", "MoQ"]);
+	client.close();
+});
+
+test("cleans the multitrack override when switching to MoQ", async () => {
+	obs({ plugin: true });
+	const client = await connect();
+	const multitrack = {
+		encoder_configurations: [{ type: "obs_x264", settings: {} }],
+		audio_configurations: { live: [{ codec: "aac", settings: {} }] },
+		ingest_endpoints: [{ url_template: "rtmps://live.example/app/{stream_key}" }],
+	};
+	await client.configure({ destination: { ...RTMP, multitrack } });
+	fake.log = [];
+	await client.configure(MOQ);
+	expect(fake.param("Stream1", "EnableMultitrackVideo")).toBe("false");
+	expect(fake.param("Stream1", "MultitrackVideoConfigOverrideEnabled")).toBe("false");
+	expect(fake.param("Stream1", "MultitrackVideoConfigOverride")).toBeNull();
+	expect(
+		fake.log.some(
+			(entry) =>
+				entry.data?.parameterName === "MultitrackVideoConfigOverride" && entry.data.parameterValue === null,
+		),
+	).toBe(true);
+	client.close();
+});
+
 test("switching from RTMP to MoQ refreshes the x264 keyframe interval", async () => {
 	obs();
 	const client = await connect();

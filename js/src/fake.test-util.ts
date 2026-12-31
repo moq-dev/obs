@@ -66,6 +66,8 @@ export class FakeObs {
 	frames = 0;
 	skipped = 0;
 	outputs = [{ outputName: "simple_stream", outputActive: false }];
+	/** Parsed value OBS would hand to DeserializeConfigText. */
+	multitrackOverride: Json | undefined;
 	inputs = new Map<string, { inputKind: string; settings: Json }>();
 	sceneItems = new Map<string, Map<string, { id: number; enabled: boolean }>>();
 	defaults: Record<string, string | null> = { ...DEFAULTS };
@@ -205,9 +207,25 @@ export class FakeObs {
 				const params = this.profiles.get(this.current);
 				const key = `${data.parameterCategory}.${data.parameterName}`;
 				if (data.parameterValue !== null && data.parameterValue !== undefined) {
-					params?.set(key, String(data.parameterValue));
+					const value = String(data.parameterValue);
+					if (key === "Stream1.MultitrackVideoConfigOverride") {
+						let parsed: unknown;
+						try {
+							const wrapper = JSON.parse(value) as { text?: unknown };
+							if (typeof wrapper.text !== "string") throw new Error();
+							parsed = JSON.parse(wrapper.text);
+						} catch {
+							throw [400, "invalid MultitrackVideoConfigOverride"];
+						}
+						if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+							throw [400, "invalid MultitrackVideoConfigOverride"];
+						this.multitrackOverride = parsed as Json;
+					}
+					params?.set(key, value);
 				} else if (!params?.delete(key)) {
 					throw [600, "There are no existing instances of that profile parameter."];
+				} else if (key === "Stream1.MultitrackVideoConfigOverride") {
+					this.multitrackOverride = undefined;
 				}
 				return undefined;
 			}

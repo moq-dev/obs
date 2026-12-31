@@ -35,6 +35,3 @@ Steps:
 
 Public API: additive `{ kind: "whip", url, token? }` branch on `Destination`. Wire: none.
 
-## Required
-
-- [Add Enhanced Broadcasting Config Override support to @moq/obs](/quest/m1/js-enhanced-broadcasting-override.md) - shares edits to `Destination`, `#configure`, reload parameters, and `FakeObs`

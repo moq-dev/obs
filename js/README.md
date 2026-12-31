@@ -87,6 +87,24 @@ path cannot contain whitespace or empty slash-separated segments.
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
 and native MoQ sources need the [MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install).
 
+OBS 33 Enhanced Broadcasting can use a key-free GoLiveConfig fetched by your backend and passed as
+`multitrack` on an RTMP destination. Fetch the JSON server-side because the ingest config listener
+does not serve CORS, and populate the GoLiveAPI request with the creator's OS, GPU vendor ID
+(`capabilities.gpu`), and canvas dimensions and frame rate. Sending `gpu: []` selects multi-track
+`obs_x264` software encoding on the creator's CPU. `video.fps` may still be supplied, while output
+size and bitrate options are taken from the override. OBS saves and logs the override, so it must be
+key-free and its ingest endpoints cannot contain credentials, queries, or fragments.
+
+```ts
+await obs.configure({
+	destination: { kind: "rtmp", server: "rtmps://ingest.example/live", key, multitrack: goLiveConfig },
+	video: { fps: 30 },
+});
+```
+
+If OBS cannot initialize a requested encoder, it prompts to continue without multitrack. Accepting
+that prompt lets `start()` resolve on a single-track stream.
+
 ### Sources
 
 To stage a remote guest in stock OBS, use a Browser Source. The equivalent manual URL is

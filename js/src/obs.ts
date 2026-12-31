@@ -75,6 +75,8 @@ export type Destination =
 			server: string | URL;
 			/** The stream key. */
 			key: string;
+			/** OBS 33 Enhanced Broadcasting Custom Config Override. */
+			multitrack?: Record<string, unknown>;
 	  };
 
 /** What `configure` writes to the profile. Anything left out keeps the profile's value. */
@@ -104,7 +106,7 @@ export interface Configured {
 	/** The OBS profile now active. */
 	profile: string;
 	/** The profile's Simple output encoder, such as `x264` or `nvenc`. */
-	encoder: string;
+	encoder?: string;
 	/** Low-latency settings this encoder keeps at its own defaults. */
 	ignored: Ignored[];
 }
@@ -340,6 +342,7 @@ export class Obs {
 
 	async #configure(config: Config): Promise<Configured> {
 		const destination = config.destination;
+		const multitrack = destination.kind === "rtmp" ? destination.multitrack : undefined;
 		const renditions = destination.kind === "moq" ? (destination.renditions ?? 1) : 1;
 		if (destination.kind === "moq") {
 			validateBroadcast(destination.broadcast);
@@ -428,10 +431,19 @@ export class Obs {
 		const reload: [string, string, string][] = [
 			["Output", "Mode", "Simple"],
 			["Stream1", "WHIPSimulcastTotalLayers", String(renditions)],
-			// Enhanced Broadcasting would replace an RTMP destination's encoders with its own.
-			["Stream1", "EnableMultitrackVideo", "false"],
+			["Stream1", "EnableMultitrackVideo", multitrack ? "true" : "false"],
+			["Stream1", "MultitrackVideoConfigOverrideEnabled", multitrack ? "true" : "false"],
 		];
-		let stale = changed && renditions > 1;
+		if (multitrack) {
+			reload.push([
+				"Stream1",
+				"MultitrackVideoConfigOverride",
+				JSON.stringify({ text: JSON.stringify(multitrack) }),
+			]);
+		}
+		let stale = Boolean(multitrack) || (changed && renditions > 1);
+		if (!multitrack && (await this.#parameter("Stream1", "MultitrackVideoConfigOverride")) !== null)
+			reload.push(["Stream1", "MultitrackVideoConfigOverride", ""]);
 		if (inherited?.encoder && inherited.encoder !== ((await this.#parameter(...ENCODER)) || "x264")) {
 			reload.push([...ENCODER, inherited.encoder]);
 			stale = true;
@@ -479,7 +491,11 @@ export class Obs {
 			});
 		}
 		if (changed) await this.#session.request("SetVideoSettings", change);
-		for (const [category, name, value] of [...reload, ...live]) await this.#setParameter(category, name, value);
+		for (const [category, name, value] of [...reload, ...live]) {
+			if (name === "MultitrackVideoConfigOverride" && !multitrack) {
+				await this.#setParameter(category, name, null);
+			} else await this.#setParameter(category, name, value);
+		}
 		if (inherited) {
 			const { [profile]: _, ...rest } = pending;
 			await this.#setInherited(rest);
@@ -495,7 +511,9 @@ export class Obs {
 		}
 
 		const encoder = (await this.#parameter(...ENCODER)) || "x264";
-		return { profile, encoder, ignored: ignored(destination.kind, encoder) };
+		return multitrack
+			? { profile, ignored: [] }
+			: { profile, encoder, ignored: ignored(destination.kind, encoder) };
 	}
 
 	/** Starts streaming and resolves once OBS is live, or rejects if the output stops first. */
@@ -820,6 +838,7 @@ function validateConfig(config: Config) {
 		validateBroadcast(destination.broadcast);
 	} else if (destination.kind === "rtmp") {
 		validateRtmpServer(destination.server);
+		if (destination.multitrack !== undefined) validateMultitrack(destination.multitrack, config);
 	} else {
 		throw new RangeError(`unsupported destination kind: ${String((destination as { kind?: unknown }).kind)}`);
 	}
@@ -833,6 +852,74 @@ function validateConfig(config: Config) {
 			`invalid size: ${size.width}x${size.height}, each side must be ${MIN_SIDE} to ${MAX_SIDE}`,
 		);
 	}
+}
+
+function validateMultitrack(multitrack: unknown, config: Config) {
+	if (!isPlainObject(multitrack)) throw new RangeError("multitrack must be a plain object");
+	if (
+		config.video?.size !== undefined ||
+		config.video?.bitrate !== undefined ||
+		config.audio?.bitrate !== undefined
+	) {
+		throw new RangeError("video size and bitrate and audio bitrate cannot be set with multitrack");
+	}
+	let serialized: string;
+	try {
+		serialized = JSON.stringify(multitrack);
+	} catch {
+		throw new RangeError("multitrack must be JSON-serializable");
+	}
+	if (serialized === undefined) throw new RangeError("multitrack must be JSON-serializable");
+
+	const value = multitrack as Record<string, unknown>;
+	if (value.status !== undefined && value.status !== null && typeof value.status === "object") {
+		if ((value.status as Record<string, unknown>).result === "error")
+			throw new RangeError("multitrack status is error");
+	}
+	const encoders = value.encoder_configurations;
+	if (
+		!Array.isArray(encoders) ||
+		encoders.length < 1 ||
+		encoders.length > MAX_RENDITIONS ||
+		!encoders.every(isPlainObject)
+	) {
+		throw new RangeError("multitrack encoder_configurations must contain 1 to 10 objects");
+	}
+	const audio = value.audio_configurations;
+	if (
+		!isPlainObject(audio) ||
+		!Array.isArray(audio.live) ||
+		audio.live.length === 0 ||
+		!audio.live.every(isPlainObject)
+	) {
+		throw new RangeError("multitrack audio_configurations.live must be a nonempty array of objects");
+	}
+	const endpoints = value.ingest_endpoints;
+	if (endpoints !== undefined) {
+		if (!Array.isArray(endpoints) || !endpoints.every(isPlainObject))
+			throw new RangeError("invalid multitrack ingest_endpoints");
+		for (const endpoint of endpoints) {
+			const authentication = endpoint.authentication;
+			if (authentication !== undefined && authentication !== null && authentication !== "")
+				throw new RangeError("multitrack ingest endpoints must not contain authentication");
+			const raw = endpoint.url_template;
+			if (typeof raw !== "string") throw new RangeError("invalid multitrack ingest endpoint URL");
+			let url: URL;
+			try {
+				url = new URL(raw);
+			} catch {
+				throw new RangeError("invalid multitrack ingest endpoint URL");
+			}
+			if (url.username || url.password || url.search || url.hash || /\/\/[^/?#]*@/.test(raw))
+				throw new RangeError("multitrack ingest endpoints must not contain URL credentials");
+		}
+	}
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const prototype = Object.getPrototypeOf(value);
+	return prototype === Object.prototype || prototype === null;
 }
 
 function validateSource(source: Source) {

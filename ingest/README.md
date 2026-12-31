@@ -128,6 +128,8 @@ To compare MoQ and RTMP → HLS side by side locally with two active legs, run `
 
 Stock OBS 33+ can encode multiple resolutions locally and publish them over a single Enhanced-RTMP connection. Viewers can select a rendition in the MoQ catalog. RTMP(S) failover targets **must support Enhanced-RTMP multitrack** because forwarding preserves every tag.
 
+Dashboards can fetch the key-free GoLiveConfig on their backend and pass it to OBS as a Custom Config Override. The configuration listener does not serve CORS. Include the creator's OS, GPU vendor ID (`capabilities.gpu`), and canvas dimensions and frame rate in the GoLiveAPI request. An empty `gpu` list selects multi-track `obs_x264` software encoding on the creator's CPU.
+
 The configuration listener is disabled until you set `multitrack.bind`. Add this section alongside your normal routes and replace the public server address with your RTMPS endpoint.
 
 ```toml

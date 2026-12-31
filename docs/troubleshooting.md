@@ -208,6 +208,8 @@ Set `webhook.route_url` before enabling `fallback_to_static`. A `webhook.bearer_
 
 ### OBS Enhanced Broadcasting cannot download a config
 
+When using `@moq/obs`'s RTMP `multitrack` option, fetch the key-free GoLiveConfig from the backend because the ingest listener does not provide CORS. If OBS cannot initialize a requested encoder, it prompts to continue without multitrack. Accepting that prompt starts a single-track stream.
+
 1. Check `[multitrack].bind`, `--multitrack-bind` or `MOQ_INGEST_MULTITRACK_BIND`. With no bind address the feature stays off. Probe `GET /healthz` on that listener and route `POST /v1/multitrack-config` there. Keep it on loopback or a private interface behind HTTPS because the request carries the stream key. Never proxy the admin listener publicly.
 2. Run `--check-config`. Set `ingest_urls` to one base per RTMP(S) scheme with a single path segment matching `app` (default `live`), or configure `config_webhook_url`. Set `max_video_tracks` to 1–10 and `max_aggregate_bitrate_kbps` to a positive Kbps value. Allow 128 Kbps per AAC track plus video.
 3. An HTTP 200 with `status.result = "error"` means OBS received a refusal. Check the key and app, then the routing and config webhooks. Allow both calls to complete within four seconds. HTTP 413 means the request exceeded 64 KiB.
