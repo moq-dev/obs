@@ -34,6 +34,8 @@ just fix
 
 ## Releasing `@moq/obs`
 
+`@moq/obs` shares moq's minor version (`version.json` in `moq-dev/moq`). Bump only the patch here, and move the minor only when moq cuts a new one and the `@moq/*` dependencies move with it. `js/release.sh` refuses any other minor. `0.23.0` and `0.24.0` were published out of step and npm never reuses a version, so those minors start at `.1`.
+
 Bump `version` in `js/package.json`, merge it, then push a matching `js-v<version>` tag from `main`.
 `.github/workflows/release-js.yml` publishes it to npm with trusted publishing and provenance; running that workflow by hand only builds and packs (`js/release.sh dry-run`, also part of `just ci`).
 

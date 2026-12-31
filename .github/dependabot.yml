@@ -42,8 +42,12 @@ updates:
     cooldown:
       default-days: 7
     groups:
+      # A new moq minor also needs a @moq/obs version bump, so it must not hold up the other updates.
+      moq:
+        patterns: ["@moq/*"]
       bun:
         patterns: ["*"]
+        exclude-patterns: ["@moq/*"]
 
   - package-ecosystem: bun
     directory: /ingest/demo

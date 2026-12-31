@@ -6,6 +6,17 @@ cd "$(dirname "$0")"
 name=$(node -p 'require("./package.json").name')
 version=$(node -p 'require("./package.json").version')
 
+# @moq/obs shares moq's minor version, which its @moq/* dependencies name. Only the patch is its own.
+node -e '
+const { version, dependencies } = require("./package.json");
+const minor = (v) => v.replace(/^[~^]/, "").split(".").slice(0, 2).join(".");
+const moq = Object.entries(dependencies).filter(([name]) => name.startsWith("@moq/"));
+const off = moq.filter(([, range]) => minor(range) !== minor(version));
+if (!moq.length || off.length) {
+    console.error(`@moq/obs ${version} must share the minor version of its @moq/* dependencies: ${moq.map((d) => d.join(" ")).join(", ") || "none found"}`);
+    process.exit(1);
+}'
+
 # Build beside js/ so the shared tsconfig and workspace dependencies resolve.
 stage=$(mktemp -d "$PWD/../.release.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -50,5 +61,6 @@ if [[ $mode == dry-run ]]; then
     npm pack --dry-run
 else
     # Trusted publishing: npm exchanges the workflow's OIDC token, and publishConfig adds provenance.
-    npm publish
+    # Name the tag: by default npm refuses to move `latest` to a version lower than one already published.
+    npm publish --tag latest
 fi
