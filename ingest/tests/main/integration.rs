@@ -1151,6 +1151,13 @@ async fn healthcheck_cli_reports_healthy_and_unhealthy_admin_endpoints() {
 			if let Some(certs) = std::env::var_os("SSL_CERT_FILE") {
 				cmd.env("SSL_CERT_FILE", certs);
 			}
+			#[cfg(windows)]
+			{
+				// Winsock requires SystemRoot to load mswsock.dll (os error 10106).
+				if let Some(system_root) = std::env::var_os("SystemRoot") {
+					cmd.env("SystemRoot", system_root);
+				}
+			}
 			cmd.args(["--healthcheck", "--admin-bind", &bind]).output().unwrap()
 		})
 		.await
