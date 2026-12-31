@@ -51,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/moq-dev/obs/main/ingest/config.exam
 
 ### Docker
 
-Supports `linux/amd64` and `linux/arm64`. Pin a version such as `:v0.1.0` in production:
+Supports `linux/amd64` and `linux/arm64`. Pin a version such as `:v0.2.0` in production:
 
 ```bash
 docker pull ghcr.io/moq-dev/moq-ingest:latest
@@ -70,7 +70,7 @@ The image runs as uid 10001, which must be able to read the mounted config.
 Available for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` (both need glibc 2.34 or newer), and `aarch64-apple-darwin`:
 
 ```bash
-VERSION=0.1.0 TARGET=x86_64-unknown-linux-gnu
+VERSION=0.2.0 TARGET=x86_64-unknown-linux-gnu
 curl -fsSL "https://github.com/moq-dev/obs/releases/download/ingest-v$VERSION/moq-ingest-v$VERSION-$TARGET.tar.gz" | tar -xz moq-ingest
 ./moq-ingest --config ./config.toml
 ```
@@ -469,7 +469,7 @@ aws cloudformation deploy \
   --capabilities CAPABILITY_IAM \
   --parameter-overrides \
     InstanceType=c7g.medium \
-    BinaryUrl=https://github.com/moq-dev/obs/releases/download/ingest-v0.1.0/moq-ingest-v0.1.0-aarch64-unknown-linux-gnu.tar.gz \
+    BinaryUrl=https://github.com/moq-dev/obs/releases/download/ingest-v0.2.0/moq-ingest-v0.2.0-aarch64-unknown-linux-gnu.tar.gz \
     AdminToken="$ADMIN_TOKEN" \
     IngestStreamKey="$INGEST_KEY" \
     MoqTargetUrl="https://cdn.kixel.ai/my-project?jwt=$PUBLISH_JWT" \
