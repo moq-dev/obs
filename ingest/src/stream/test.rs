@@ -1,5 +1,12 @@
 use super::*;
+use crate::config::WebhookConfig;
+use axum::Json;
+use axum::routing::post;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use axum::Router as AxumRouter;
 
 #[tokio::test(start_paused = true)]
 async fn stalled_publish_and_play_rejections_release_the_connection() {
@@ -103,6 +110,157 @@ fn target(id: &str, key: &str, role: TargetRole) -> TargetSpec {
 			stream_key: Some(key.into()),
 		},
 	}
+}
+
+type MemorySessionDialer = Box<dyn for<'a> Fn(&'a TargetSpec) -> Dialer + Send + Sync>;
+
+fn memory_session(
+	router: Arc<Router>,
+	registry: Arc<StreamRegistry>,
+	shutdown_rx: watch::Receiver<bool>,
+	dialed: mpsc::UnboundedSender<mpsc::Receiver<Message>>,
+	previous: Arc<Mutex<Option<mpsc::Receiver<Message>>>>,
+	dials: Arc<AtomicUsize>,
+) -> Session<MemorySessionDialer> {
+	Session {
+		router,
+		registry,
+		failover: FailoverConfig::default(),
+		metrics: Arc::default(),
+		shutdown_rx,
+		dial: Box::new(move |_| {
+			let count = dials.fetch_add(1, Ordering::Relaxed);
+			if count > 0 {
+				assert!(
+					previous
+						.lock()
+						.unwrap()
+						.as_ref()
+						.is_some_and(|receiver| receiver.is_closed()),
+					"replacement dial started before the previous publisher closed"
+				);
+			}
+			Dialer::Memory(dialed.clone())
+		}),
+	}
+}
+
+async fn start_memory_publish<D>(
+	session: Session<D>,
+	stream_key: &str,
+) -> (moq_rtmp::Forward<tokio::io::DuplexStream>, tokio::task::JoinHandle<()>)
+where
+	D: for<'a> Fn(&'a TargetSpec) -> Dialer + Send + Sync + 'static,
+{
+	let (client, server) = tokio::io::duplex(4096);
+	let task = tokio::spawn(async move {
+		let peer = "127.0.0.1:1935".parse().unwrap();
+		let Some(moq_rtmp::Request::Publish(publish)) = moq_rtmp::Request::handshake(server, peer).await.unwrap()
+		else {
+			panic!("expected publisher");
+		};
+		run_publish(publish, session).await;
+	});
+	let client = moq_rtmp::Client::with_stream(client, &"rtmp://localhost/live".parse().unwrap())
+		.await
+		.unwrap();
+	let encoder = client.forward(stream_key).await.unwrap();
+	(encoder, task)
+}
+
+#[tokio::test]
+async fn credential_rotation_closes_the_old_memory_publisher_before_redial() {
+	moq_tokio::crypto::install_default();
+	let config: crate::config::Config = toml::from_str(
+		r#"
+		[[routes]]
+		stream_key = "*"
+		targets = [{ id = "publisher", kind = "rtmp", url = "rtmp://example.org/live", stream_key = "live?token=old" }]
+		"#,
+	)
+	.unwrap();
+	let registry = StreamRegistry::new(1);
+	let router = Router::new(config.routes, config.webhook, reqwest::Client::new());
+	let (_stop, shutdown_rx) = watch::channel(false);
+	let (dialed_tx, mut dialed_rx) = mpsc::unbounded_channel();
+	let previous = Arc::new(Mutex::new(None));
+	let session = memory_session(
+		router,
+		registry.clone(),
+		shutdown_rx,
+		dialed_tx,
+		previous.clone(),
+		Arc::new(AtomicUsize::new(0)),
+	);
+	let (encoder, task) = start_memory_publish(session, "key").await;
+	*previous.lock().unwrap() = Some(dialed_rx.recv().await.unwrap());
+	let stream_id = registry.list().await.pop().unwrap().id;
+	assert!(
+		registry
+			.update_targets(
+				&stream_id,
+				vec![target("replacement", "live?token=new", TargetRole::Active)]
+			)
+			.await
+	);
+	let _replacement = dialed_rx.recv().await.unwrap();
+	drop(encoder);
+	task.await.unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_stream_id_closes_the_old_memory_publisher_before_redial() {
+	moq_tokio::crypto::install_default();
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let webhook_url = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+	let app = AxumRouter::new().route(
+		"/",
+		post(|| async {
+			Json(serde_json::json!({
+				"allow": true,
+				"stream_id": "cam",
+				"targets": [{
+					"id": "publisher",
+					"kind": "rtmp",
+					"url": "rtmp://example.org/live",
+					"stream_key": "key"
+				}]
+			}))
+		}),
+	);
+	let webhook = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+	let router = Router::new(
+		Vec::new(),
+		WebhookConfig {
+			route_url: Some(webhook_url),
+			..Default::default()
+		},
+		reqwest::Client::new(),
+	);
+	let registry = StreamRegistry::new(1);
+	let (_stop, shutdown_rx) = watch::channel(false);
+	let (dialed_tx, mut dialed_rx) = mpsc::unbounded_channel();
+	let previous = Arc::new(Mutex::new(None));
+	let dials = Arc::new(AtomicUsize::new(0));
+	let first_session = memory_session(
+		router.clone(),
+		registry.clone(),
+		shutdown_rx.clone(),
+		dialed_tx.clone(),
+		previous.clone(),
+		dials.clone(),
+	);
+	let (first, first_task) = start_memory_publish(first_session, "a").await;
+	*previous.lock().unwrap() = Some(dialed_rx.recv().await.unwrap());
+
+	let second_session = memory_session(router, registry, shutdown_rx, dialed_tx, previous, dials);
+	let (second, second_task) = start_memory_publish(second_session, "b").await;
+	let _replacement = dialed_rx.recv().await.unwrap();
+	drop(second);
+	second_task.await.unwrap();
+	drop(first);
+	first_task.await.unwrap();
+	webhook.abort();
 }
 
 // Two groups, three publisher slots. PUT can replace the primary under the

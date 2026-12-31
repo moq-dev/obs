@@ -877,11 +877,7 @@ async fn rotating_credentials_stops_the_old_publisher_before_republishing() {
 				.update_targets(&id, vec![replacement(addr, "live?token=new")])
 				.await
 		);
-		tokio::select! {
-			biased;
-			end = old.next() => assert!(end.unwrap().is_none()),
-			_ = server.accept() => panic!("duplicate publisher"),
-		}
+		assert!(old.next().await.unwrap().is_none());
 		let Request::Publish(next) = server.accept().await else {
 			panic!("expected republish")
 		};
@@ -1271,11 +1267,7 @@ async fn duplicate_id_takes_the_only_slot_and_receives_break_glass() {
 		let url = Url::parse(&format!("rtmp://{}/live", ingest.rtmp_addr)).unwrap();
 		let client = Client::with_stream(socket, &url).await.unwrap();
 		let mut next = client.forward("b").await.unwrap();
-		tokio::select! {
-			biased;
-			end = first.next() => assert!(end.unwrap().is_none()),
-			_ = upstream.accept() => panic!("replacement dialed before teardown"),
-		}
+		assert!(first.next().await.unwrap().is_none());
 		let Request::Publish(second) = upstream.accept().await else {
 			panic!()
 		};
