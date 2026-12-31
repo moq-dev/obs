@@ -106,6 +106,12 @@ OBS 30 and newer ship a built-in **WHIP** output.
 
 WebRTC contribution sends no B-frames, so it starts low-latency without encoder tuning. This example stays on localhost. For remote publishers, the HTTP listener only carries WHIP signaling: put a TLS-terminating proxy in front of it and make the gateway's UDP media port reachable (`--udp-bind`, plus `--public-addr` behind NAT), as the [gateway docs](https://doc.moq.dev/bin/webrtc) describe.
 
+Web applications can configure the same stock OBS output with `@moq/obs` using
+`destination: { kind: "whip", url, token? }`. Use the final HTTPS endpoint. OBS follows HTTP
+redirects with `CURLOPT_UNRESTRICTED_AUTH`, so a bearer token can be forwarded to a redirect
+target. The stock `moq import webrtc` listener does not verify bearer tokens. Put an authenticating
+TLS proxy in front of it when requiring a token.
+
 ### Enhanced Broadcasting
 
 OBS 33+ can encode several resolutions and send them over one Enhanced-RTMP connection. [Enable the dedicated `moq-ingest` listener](ingest/README.md#obs-studio-33-enhanced-broadcasting) behind HTTPS. Keep the admin API private.

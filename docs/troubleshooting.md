@@ -152,6 +152,7 @@ Once connected:
 | `stop OBS's running outputs first` | Stop the stream, recording, replay buffer, and virtual camera before `configure`. |
 | `connected streaming account` | The target profile has `Auth/Type` set. Disconnect the account in **Settings → Stream**, or configure a separate profile. |
 | `invalid relay URL`, `Unsupported relay URL scheme`, or `relay URL must include` | Use a complete MoQ URL with one of `http`, `https`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, or `unix`. Include a host for network schemes, a port for `tcp` and `tls`, and a path for `unix`. |
+| `WHIP URL` or `Bearer token requires a secure WHIP URL` | WHIP endpoints must use HTTPS. Loopback HTTP is allowed only without a token. Pass the final HTTPS endpoint because OBS can forward a bearer token across redirects. |
 | `remove the jwt parameter` | Remove `?jwt=` from the URL and pass the credential as `token`. The SDK rejects mixed-case and encoded JWT keys too, even when no token field is set. |
 | `token must not be blank or padded` | Pass a non-empty token without leading or trailing whitespace. Cleartext relay schemes cannot carry bearer tokens. |
 | `invalid MoQ broadcast path` | Remove whitespace and leading, trailing, or doubled slashes. Native sources and destinations also allow an empty broadcast. |
@@ -163,6 +164,10 @@ Once connected:
 | `OBS stopped the stream before it went live`, `OBS did not go live within 30 s` | The stream failed inside OBS. Check **Help → Log Files** and [connection problems](#the-connection-fails-or-keeps-reconnecting). |
 
 `start()` resolves after the relay accepts the MoQ session and rejects when the initial connection fails. Watch `obs.stream` and [check playback](../README.md#check-playback) before telling the user they are live.
+
+The stock `moq import webrtc` WHIP listener does not verify bearer tokens. When a WHIP destination
+uses `token`, put an authenticating TLS proxy in front of the listener and configure the SDK with
+the proxy's final HTTPS URL.
 
 While the first connection is pending, OBS 33 rejects ordinary Stop and `StopStream` with code 501 because the output is inactive. The dock enables Stop once streaming starts; force-stopping or destroying the output cancels the dial. `start()` waits 30 seconds for OBS to go live—if a slow dial finishes after that deadline, OBS can still connect on its own.
 

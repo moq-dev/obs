@@ -87,6 +87,19 @@ path cannot contain whitespace or empty slash-separated segments.
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
 and native MoQ sources need the [MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install).
 
+A WHIP destination (`{ kind: "whip", url, token? }`) also works with stock OBS and configures its
+built-in `whip_custom` service. Use HTTPS for remote endpoints. Loopback `http://localhost`,
+`http://127.0.0.1`, and `http://[::1]` are allowed without a token. A token always requires HTTPS.
+Pass the final HTTPS endpoint because OBS follows redirects with `CURLOPT_UNRESTRICTED_AUTH`, which
+can forward the bearer token to a redirect target. The stock `moq import webrtc` listener does not
+verify bearer tokens, so put an authenticating TLS proxy in front of it when using `token`.
+
+```ts
+await obs.configure({
+	destination: { kind: "whip", url: "https://whip.example/live", token },
+});
+```
+
 OBS 33 Enhanced Broadcasting can use a key-free GoLiveConfig fetched by your backend and passed as
 `multitrack` on an RTMP destination. Fetch the JSON server-side because the ingest config listener
 does not serve CORS, and populate the GoLiveAPI request with the creator's OS, GPU vendor ID

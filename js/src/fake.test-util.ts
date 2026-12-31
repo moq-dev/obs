@@ -325,6 +325,7 @@ export class FakeObs {
 const DEFAULTS: Record<string, string> = {
 	"Output.Mode": "Simple",
 	"SimpleOutput.StreamEncoder": "x264",
+	"SimpleOutput.StreamAudioEncoder": "aac",
 	"Stream1.EnableMultitrackVideo": "false",
 };
 

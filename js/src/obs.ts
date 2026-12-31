@@ -77,6 +77,13 @@ export type Destination =
 			key: string;
 			/** OBS 33 Enhanced Broadcasting Custom Config Override. */
 			multitrack?: Record<string, unknown>;
+	  }
+	| {
+			kind: "whip";
+			/** The WHIP endpoint. HTTPS is required except for loopback HTTP without a token. */
+			url: string | URL;
+			/** Optional bearer token sent to the WHIP endpoint. */
+			token?: string;
 	  };
 
 /** What `configure` writes to the profile. Anything left out keeps the profile's value. */
@@ -430,10 +437,12 @@ export class Obs {
 		// OBS reads these when it builds its outputs, which only a profile load does.
 		const reload: [string, string, string][] = [
 			["Output", "Mode", "Simple"],
-			["Stream1", "WHIPSimulcastTotalLayers", String(renditions)],
+			["Stream1", "WHIPSimulcastTotalLayers", destination.kind === "whip" ? "1" : String(renditions)],
 			["Stream1", "EnableMultitrackVideo", multitrack ? "true" : "false"],
 			["Stream1", "MultitrackVideoConfigOverrideEnabled", multitrack ? "true" : "false"],
 		];
+		if (destination.kind === "whip") reload.push(["SimpleOutput", "StreamAudioEncoder", "opus"]);
+		if (destination.kind === "rtmp") reload.push(["SimpleOutput", "StreamAudioEncoder", "aac"]);
 		if (multitrack) {
 			reload.push([
 				"Stream1",
@@ -484,10 +493,15 @@ export class Obs {
 					protocol_version: "",
 				},
 			});
-		} else {
+		} else if (destination.kind === "rtmp") {
 			await this.#session.request("SetStreamServiceSettings", {
 				streamServiceType: "rtmp_custom",
 				streamServiceSettings: { server: String(destination.server), key: destination.key, use_auth: false },
+			});
+		} else {
+			await this.#session.request("SetStreamServiceSettings", {
+				streamServiceType: "whip_custom",
+				streamServiceSettings: { server: String(destination.url), bearer_token: destination.token ?? "" },
 			});
 		}
 		if (changed) await this.#session.request("SetVideoSettings", change);
@@ -839,6 +853,8 @@ function validateConfig(config: Config) {
 	} else if (destination.kind === "rtmp") {
 		validateRtmpServer(destination.server);
 		if (destination.multitrack !== undefined) validateMultitrack(destination.multitrack, config);
+	} else if (destination.kind === "whip") {
+		validateWhipUrl(destination.url, destination.token);
 	} else {
 		throw new RangeError(`unsupported destination kind: ${String((destination as { kind?: unknown }).kind)}`);
 	}
@@ -1063,6 +1079,27 @@ function validateRtmpServer(server: string | URL) {
 	if (url.href.includes("#")) throw new RangeError("RTMP server URL must not include a fragment");
 }
 
+function validateWhipUrl(value: string | URL, token: string | undefined) {
+	if (typeof value === "string" && /[\s\\]/.test(value))
+		throw new RangeError("WHIP URL must not contain whitespace or backslashes");
+	let url: URL;
+	try {
+		url = new URL(value);
+	} catch {
+		throw new RangeError("invalid WHIP URL: expected an absolute URL");
+	}
+	const loopback = url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+	if (url.protocol !== "https:" && !loopback) throw new RangeError("WHIP URL must use HTTPS or loopback HTTP");
+	if (url.username || url.password || (typeof value === "string" && /^[a-z][a-z\d+.-]*:\/\/[^/?#]*@/i.test(value)))
+		throw new RangeError("WHIP URL must not contain credentials");
+	if (url.href.includes("#")) throw new RangeError("WHIP URL must not contain a fragment");
+	if (token !== undefined) {
+		if (typeof token !== "string" || token.length === 0 || token.trim() !== token)
+			throw new RangeError("token must not be blank or padded");
+		if (url.protocol !== "https:") throw new RangeError("Bearer token requires a secure WHIP URL");
+	}
+}
+
 // obs-websocket's bounds on each side of a canvas or output size.
 const MIN_SIDE = 8;
 const MAX_SIDE = 4096;
@@ -1101,9 +1138,13 @@ function outputName(name: string): string {
 
 // The low-latency settings a Simple output encoder keeps. The MoQ service applies the keyframe
 // cap to every encoder, tunes the supported families, and leaves unknown vendor settings alone.
-// VideoToolbox has no lookahead control. Over RTMP only x264 takes the settings.
+// WHIP's service only applies B-frame and header settings. Non-x264 encoders keep the
+// keyframe interval and lookahead because the profile's x264Settings do not reach them.
 function ignored(destination: Destination["kind"], encoder: string): Ignored[] {
 	if (encoder.startsWith("x264")) return [];
+	if (destination === "whip") {
+		return ["keyint", "lookahead"];
+	}
 	if (destination === "moq") {
 		if (["nvenc", "qsv", "amd"].some((prefix) => encoder.startsWith(prefix))) return [];
 		if (encoder.startsWith("apple")) return ["lookahead"];

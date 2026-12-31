@@ -50,6 +50,7 @@ const MOQ: Config = {
 };
 
 const RTMP: Config["destination"] = { kind: "rtmp", server: "rtmps://live.example/app", key: "key" };
+const WHIP: Config["destination"] = { kind: "whip", url: "https://whip.example/live" };
 
 test("authenticates with the password", async () => {
 	obs({ password: "secret" });
@@ -397,6 +398,74 @@ test("puts an RTMP destination in the profile with one rendition", async () => {
 	client.close();
 });
 
+test("puts a WHIP destination in stock OBS and owns its audio encoder", async () => {
+	obs({ plugin: false });
+	const client = await connect();
+	await client.configure({ destination: WHIP });
+	expect(fake.service).toEqual({
+		type: "whip_custom",
+		settings: { server: "https://whip.example/live", bearer_token: "" },
+	});
+	expect(fake.param("Stream1", "WHIPSimulcastTotalLayers")).toBe("1");
+	expect(fake.param("Stream1", "EnableMultitrackVideo")).toBe("false");
+	expect(fake.param("Stream1", "MultitrackVideoConfigOverrideEnabled")).toBe("false");
+	expect(fake.param("SimpleOutput", "StreamAudioEncoder")).toBe("opus");
+	await client.configure({ destination: RTMP });
+	expect(fake.param("SimpleOutput", "StreamAudioEncoder")).toBe("aac");
+	await client.configure({ destination: WHIP });
+	expect(fake.param("SimpleOutput", "StreamAudioEncoder")).toBe("opus");
+	client.close();
+});
+
+test("validates WHIP URLs and tokens before touching OBS", async () => {
+	obs();
+	const client = await connect();
+	fake.log = [];
+	for (const [url, token] of [
+		["http://whip.example/live", undefined],
+		["https://user:pass@whip.example/live", undefined],
+		["https://whip.example/live#", undefined],
+		["https://whip.example/live", ""],
+		["https://whip.example/live", " token"],
+		["http://localhost/live", "token"],
+		["https://whip.example/live\\path", undefined],
+	] as [string, string | undefined][]) {
+		await expect(
+			client.configure({ destination: { kind: "whip", url, ...(token === undefined ? {} : { token }) } }),
+		).rejects.toThrow(RangeError);
+	}
+	await client.configure({ destination: { kind: "whip", url: "http://localhost/live" } });
+	await client.configure({ destination: { kind: "whip", url: "https://whip.example/live", token: "secret" } });
+	expect(fake.log.filter((entry) => entry.type === "SetStreamServiceSettings")).toHaveLength(2);
+	client.close();
+});
+
+test("BFS replays destination transitions and inherited audio encoders", async () => {
+	type ProfileState = { destination: Config["destination"]["kind"] | "initial"; audio: "aac" | "opus" };
+	const destinations: Config["destination"][] = [WHIP, RTMP, MOQ.destination];
+	const queue: { state: ProfileState; path: Config["destination"][] }[] = [
+		{ state: { destination: "initial", audio: "aac" }, path: [] },
+	];
+	const seen = new Set([JSON.stringify(queue[0].state)]);
+	for (const { state, path } of queue) {
+		for (const destination of destinations) {
+			const nextAudio = destination.kind === "whip" ? "opus" : destination.kind === "rtmp" ? "aac" : state.audio;
+			const next: ProfileState = { destination: destination.kind, audio: nextAudio };
+			const nextPath = [...path, destination];
+			obs({ plugin: true });
+			const client = await connect();
+			for (const step of nextPath) await client.configure({ destination: step });
+			expect(fake.param("SimpleOutput", "StreamAudioEncoder")).toBe(next.audio);
+			client.close();
+			const key = JSON.stringify(next);
+			if (path.length < 3 && !seen.has(key)) {
+				seen.add(key);
+				queue.push({ state: next, path: nextPath });
+			}
+		}
+	}
+});
+
 test("writes and reloads an Enhanced Broadcasting Custom Config Override", async () => {
 	obs({ plugin: false });
 	const client = await connect();
@@ -550,6 +619,8 @@ test("names the low-latency settings an encoder keeps", async () => {
 		[MOQ.destination, "third_party", ["bframes", "lookahead"]],
 		[RTMP, "x264", []],
 		[RTMP, "nvenc", ["bframes", "keyint", "lookahead"]],
+		[WHIP, "x264", []],
+		[WHIP, "nvenc", ["keyint", "lookahead"]],
 	];
 	for (const [destination, encoder, ignored] of cases) {
 		restore?.[Symbol.dispose]();
@@ -1289,6 +1360,13 @@ test("generated invalid endpoints, paths and credentials reject before any RPC",
 					await invalid(client.configure({ destination: { kind: "moq", url, broadcast, token } }));
 					await invalid(client.addSource({ url, broadcast, token }));
 				};
+				const rejectWhip = async (url: string, token?: string) => {
+					await invalid(
+						client.configure({
+							destination: { kind: "whip", url, ...(token === undefined ? {} : { token }) },
+						}),
+					);
+				};
 				for (const url of [
 					`${relay}?${query}`,
 					`${relay}?j%09wt=${payload}`,
@@ -1301,6 +1379,10 @@ test("generated invalid endpoints, paths and credentials reject before any RPC",
 					`unix://${host}`,
 				])
 					await reject(url);
+				for (const url of [`${clear}://${host}:4443`, `${relay}#${payload}`, `${relay}${space}${part}`])
+					await rejectWhip(url);
+				for (const token of ["", space, space + part, part + space]) await rejectWhip(relay, token);
+				await rejectWhip(`http://${host}:8080`, part);
 				await reject(`${clear}://${host}:4443`, part, part);
 				for (const path of [`/${part}`, `${part}/`, `${part}//${part}`, `${part}${space}${part}`, space]) {
 					await reject(relay, path);
@@ -1632,7 +1714,12 @@ function applyRpc(state: Journal, target: string, { type, data = {} }: Logged): 
 }
 
 type Fault = { at: number; kind: "reject" | "disconnect" | "miss" | "close" | "stream" };
-async function attempt(from: Snapshot, target: string, fault?: Fault) {
+async function attempt(
+	from: Snapshot,
+	target: string,
+	destination: Config["destination"] = MOQ.destination,
+	fault?: Fault,
+) {
 	const server = Object.assign(new FakeObs(), structuredClone(from));
 	using _ = server.install();
 	const client = await connect();
@@ -1675,7 +1762,12 @@ async function attempt(from: Snapshot, target: string, fault?: Fault) {
 		return result;
 	};
 	const result = client
-		.configure({ ...MOQ, profile: target, video: { fps: 60, bitrate: 1_000_000 }, audio: { bitrate: 128_000 } })
+		.configure({
+			destination,
+			profile: target,
+			video: { fps: 60, bitrate: 1_000_000 },
+			audio: { bitrate: 128_000 },
+		})
 		.catch((error: unknown) => error);
 	if (fault?.kind === "close" || fault?.kind === "miss") {
 		await clock.advance(Duration.ZERO);
@@ -1726,7 +1818,7 @@ async function attempt(from: Snapshot, target: string, fault?: Fault) {
 		expect(server.video).toMatchObject({ baseWidth: 1080, baseHeight: 1920, fpsNumerator: 60 });
 		expect(server.param("Audio", "SampleRate")).toBe("44100");
 		expect(server.param("Audio", "ChannelSetup")).toBe("Mono");
-		expect(server.param("Stream1", "WHIPSimulcastTotalLayers")).toBe("3");
+		expect(server.param("Stream1", "WHIPSimulcastTotalLayers")).toBe(destination.kind === "whip" ? "1" : "3");
 	}
 	server.log = [];
 	server.handle = handle;
@@ -1751,42 +1843,43 @@ test("pending reload and a matching name do not authorize deleting an existing p
 	client.close();
 });
 
-test.each(["MoQ", "Untitled"])(
-	"BFS retries every reachable profile journal after each RPC interruption (%s)",
-	async (target) => {
-		const server = new FakeObs();
-		server.profiles.set(
-			"Untitled",
-			new Map([
-				["SimpleOutput.StreamEncoder", "nvenc"],
-				["Audio.SampleRate", "44100"],
-				["Audio.ChannelSetup", "Mono"],
-			]),
-		);
-		const queue = [snapshot(server)];
-		const seen = new Set([profileKey(queue[0])]);
-		function enqueue(state: Snapshot) {
-			const key = profileKey(state);
-			if (seen.has(key)) return;
-			seen.add(key);
-			queue.push(state);
-		}
-		for (const state of queue) {
-			// Discover the RPC alphabet for this concrete retry (including short-circuited reads).
-			const { after, log } = await attempt(state, target);
-			enqueue(after);
-			for (const [at, { type }] of log.entries()) {
-				const kinds: Fault["kind"][] = ["reject", "disconnect"];
-				if (type !== "GetOutputList") kinds.push("stream");
-				if (type === "CreateProfile" || type === "SetCurrentProfile") kinds.push("miss", "close");
-				for (const kind of kinds) {
-					try {
-						enqueue((await attempt(state, target, { at, kind })).after);
-					} catch (cause) {
-						throw new Error(`${kind} #${at} ${type} from ${profileKey(state)}`, { cause });
-					}
+test.each([
+	["MoQ", MOQ.destination],
+	["Untitled", MOQ.destination],
+	["MoQ", WHIP],
+])("BFS retries every reachable profile journal after each RPC interruption (%s, %s)", async (target, destination) => {
+	const server = new FakeObs();
+	server.profiles.set(
+		"Untitled",
+		new Map([
+			["SimpleOutput.StreamEncoder", "nvenc"],
+			["Audio.SampleRate", "44100"],
+			["Audio.ChannelSetup", "Mono"],
+		]),
+	);
+	const queue = [snapshot(server)];
+	const seen = new Set([profileKey(queue[0])]);
+	function enqueue(state: Snapshot) {
+		const key = profileKey(state);
+		if (seen.has(key)) return;
+		seen.add(key);
+		queue.push(state);
+	}
+	for (const state of queue) {
+		// Discover the RPC alphabet for this concrete retry (including short-circuited reads).
+		const { after, log } = await attempt(state, target, destination);
+		enqueue(after);
+		for (const [at, { type }] of log.entries()) {
+			const kinds: Fault["kind"][] = ["reject", "disconnect"];
+			if (type !== "GetOutputList") kinds.push("stream");
+			if (type === "CreateProfile" || type === "SetCurrentProfile") kinds.push("miss", "close");
+			for (const kind of kinds) {
+				try {
+					enqueue((await attempt(state, target, destination, { at, kind })).after);
+				} catch (cause) {
+					throw new Error(`${kind} #${at} ${type} from ${profileKey(state)}`, { cause });
 				}
 			}
 		}
-	},
-);
+	}
+});
