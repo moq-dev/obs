@@ -166,6 +166,13 @@ Once connected:
 
 While the first connection is pending, OBS 33 rejects ordinary Stop and `StopStream` with code 501 because the output is inactive. The dock enables Stop once streaming starts; force-stopping or destroying the output cancels the dial. `start()` waits 30 seconds for OBS to go live—if a slow dial finishes after that deadline, OBS can still connect on its own.
 
+If `configure` is interrupted while reloading OBS's only profile, a temporary `__moq_reload_<uuid>` profile can stay in the **Profile** menu. The SDK never deletes one left by an earlier session, because it cannot tell whether you have since put settings in it. To remove it:
+
+1. Rerun `configure()` with the same `profile`, so your own profile finishes reloading.
+2. Stop all outputs, select the `__moq_reload_<uuid>` profile in the **Profile** menu, and check that it has no settings you want to keep.
+3. Choose **Profile → Remove**. OBS removes the *selected* profile, so confirm only if the prompt names `__moq_reload_<uuid>`.
+4. Select your own profile again. OBS switches to the first one left, which may be a different one.
+
 ## `moq-ingest` problems
 
 Check the config first. This starts no listeners:
