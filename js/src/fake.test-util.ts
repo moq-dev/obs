@@ -9,6 +9,10 @@ export interface FakeOptions {
 	obsVersion?: string;
 	plugin?: boolean;
 	browser?: boolean;
+	// What OBS reports as its operating system.
+	platform?: string;
+	// Whether scenes have UUIDs, as from OBS 30.
+	sceneUuids?: boolean;
 	sourceToken?: boolean;
 	encoder?: string | null;
 	// How the socket fails before it opens: nothing listening, or the constructor refusing.
@@ -69,7 +73,18 @@ export class FakeObs {
 	/** Parsed value OBS would hand to DeserializeConfigText. */
 	multitrackOverride: Json | undefined;
 	inputs = new Map<string, { inputKind: string; settings: Json }>();
-	sceneItems = new Map<string, Map<string, { id: number; enabled: boolean }>>();
+	sceneItems = new Map<string, Map<string, { id: number; enabled: boolean; x: number; y: number }>>();
+	programScene = "Scene";
+	previewScene = "Preview";
+	// Names of removed sources OBS has not freed yet, which it does on a later frame.
+	#freeing = new Set<string>();
+	collection = "Untitled";
+	// OBS answers nothing while it switches scene collections.
+	#ready = true;
+	#nextItem = 1;
+	// OBS starts its browser engine with the first Browser Source. On macOS that sticks forever when the
+	// source comes from a request rather than the scene collection OBS loads at launch.
+	engine: "idle" | "running" | "stuck" = "idle";
 	defaults: Record<string, string | null> = { ...DEFAULTS };
 	sockets: FakeSocket[] = [];
 	// obs-websocket's global persistent data, which outlives connections and profile switches.
@@ -111,10 +126,25 @@ export class FakeObs {
 	#addItem(sceneName: string, inputName: string, enabled: boolean) {
 		const scene = this.sceneItems.get(sceneName) ?? new Map();
 		if (scene.has(inputName)) throw [601, "exists"];
-		const sceneItemId = scene.size + 1;
-		scene.set(inputName, { id: sceneItemId, enabled });
+		const sceneItemId = this.#nextItem++;
+		scene.set(inputName, { id: sceneItemId, enabled, x: 0, y: 0 });
 		this.sceneItems.set(sceneName, scene);
 		return { sceneItemId };
+	}
+
+	#item(data: Json) {
+		const item = this.sceneItems
+			.get(this.#sceneName(data))
+			?.values()
+			.find((item) => item.id === data.sceneItemId);
+		if (!item) throw [600, "not found"];
+		return item;
+	}
+
+	/** Whether the source is in the scene being shown. In Studio Mode the program shows a copy of its scene. */
+	showing(inputName: string): boolean {
+		const scene = this.studioMode ? this.previewScene : this.programScene;
+		return this.sceneItems.get(scene)?.get(inputName)?.enabled ?? false;
 	}
 
 	/** Pushes an event to every identified socket. */
@@ -125,6 +155,37 @@ export class FakeObs {
 	/** Closes every socket from the server side, like OBS quitting. */
 	quit() {
 		for (const socket of this.sockets) socket.serverClose(1001, "OBS is exiting");
+	}
+
+	/** Switches to a scene collection holding `items`, as OBS does: announced, unavailable, then replaced. */
+	switchCollection(name: string, items: FakeObs["sceneItems"]) {
+		this.emit("CurrentSceneCollectionChanging", { sceneCollectionName: this.collection });
+		this.#ready = false;
+		setImmediate(() => {
+			this.collection = name;
+			this.sceneItems = items;
+			this.inputs = new Map(
+				items
+					.values()
+					.flatMap((scene) =>
+						[...scene.keys()].map((name) => [name, { inputKind: "theirs", settings: {} }] as const),
+					),
+			);
+			this.#ready = true;
+		});
+	}
+
+	#sceneName(data: Json): string {
+		if (data.sceneUuid === undefined) return String(data.sceneName);
+		const [collection, name] = String(data.sceneUuid).split("/");
+		if (collection !== this.collection) throw [600, "not found"];
+		return name;
+	}
+
+	/** Quits OBS and launches it again with the saved scene collection. */
+	restart() {
+		this.quit();
+		this.engine = this.inputs.values().some((input) => input.inputKind === "browser_source") ? "running" : "idle";
 	}
 
 	activate(name: string) {
@@ -144,9 +205,15 @@ export class FakeObs {
 	// Returns response data, or throws [code, comment] for a failed status.
 	handle(type: string, data: Json = {}): Json | undefined {
 		this.log.push({ type, data });
+		if (!this.#ready) throw [207, "OBS is not ready to perform the request."];
 		switch (type) {
 			case "GetVersion":
-				return { obsVersion: this.options.obsVersion ?? "33.0.3", obsWebSocketVersion: "5.7.4", rpcVersion: 1 };
+				return {
+					obsVersion: this.options.obsVersion ?? "33.0.3",
+					obsWebSocketVersion: "5.7.4",
+					rpcVersion: 1,
+					platform: this.options.platform ?? "windows",
+				};
 			case "GetInputDefaultSettings":
 				return { defaultInputSettings: this.options.sourceToken === false ? {} : { bearer_token: "" } };
 			case "GetInputKindList":
@@ -272,20 +339,73 @@ export class FakeObs {
 				});
 				return undefined;
 			case "GetCurrentProgramScene":
-				return { currentProgramSceneName: "Scene", sceneName: "Scene" };
+				return { currentProgramSceneName: this.programScene, sceneName: this.programScene };
 			case "GetStudioModeEnabled":
 				return { studioModeEnabled: this.studioMode };
 			case "GetCurrentPreviewScene":
 				if (!this.studioMode) throw [506, "Studio mode is not active."];
-				return { currentPreviewSceneName: "Preview", sceneName: "Preview" };
+				return { currentPreviewSceneName: this.previewScene, sceneName: this.previewScene };
 			case "CreateInput": {
 				const inputName = String(data.inputName);
-				if (this.inputs.has(inputName)) throw [601, "exists"];
+				if (this.inputs.has(inputName) || this.#freeing.has(inputName)) throw [601, "exists"];
+				if (data.inputKind === "browser_source" && this.engine === "idle")
+					this.engine = this.options.platform === "macos" ? "stuck" : "running";
 				this.inputs.set(inputName, {
 					inputKind: String(data.inputKind),
 					settings: (data.inputSettings as Json) ?? {},
 				});
-				return this.#addItem(String(data.sceneName), inputName, data.sceneItemEnabled !== false);
+				return this.#addItem(this.#sceneName(data), inputName, data.sceneItemEnabled !== false);
+			}
+			case "GetSceneList":
+				return {
+					scenes: [...new Set([this.programScene, this.previewScene, ...this.sceneItems.keys()])].map(
+						(sceneName) => ({
+							sceneName,
+							...(this.options.sceneUuids === false
+								? {}
+								: { sceneUuid: `${this.collection}/${sceneName}` }),
+						}),
+					),
+				};
+			case "GetSourceActive": {
+				const name = String(data.sourceName);
+				if (!this.inputs.has(name)) throw [600, "not found"];
+				return { videoActive: !this.studioMode && this.showing(name), videoShowing: this.showing(name) };
+			}
+			case "RemoveSceneItem": {
+				this.#item(data);
+				const scene = this.sceneItems.get(this.#sceneName(data));
+				for (const [name, item] of scene ?? []) {
+					if (item.id !== data.sceneItemId) continue;
+					scene?.delete(name);
+					// OBS frees a source with its last scene item.
+					if (this.sceneItems.values().some((items) => items.has(name))) continue;
+					this.inputs.delete(name);
+					this.#freeing.add(name);
+					setImmediate(() => this.#freeing.delete(name));
+				}
+				return undefined;
+			}
+			case "SetSceneItemTransform": {
+				const { positionX, positionY } = data.sceneItemTransform as { positionX: number; positionY: number };
+				if (Math.min(positionX, positionY) < -90001) throw [402, "position"];
+				Object.assign(this.#item(data), { x: positionX, y: positionY });
+				return undefined;
+			}
+			case "GetSourceScreenshot": {
+				const name = String(data.sourceName);
+				const input = this.inputs.get(name);
+				if (!input) throw [600, "not found"];
+				if (data.imageFormat !== "ppm") throw [400, "imageFormat"];
+				// Only a solid page is modeled: its color, or nothing while the engine is stuck or the source is
+				// not showing, when OBS tells the engine not to paint.
+				const color = /background:rgb\((\d+),(\d+),(\d+)\)/.exec(String(input.settings.url));
+				const pixel =
+					color && this.engine === "running" && this.showing(name) ? color.slice(1).map(Number) : [0, 0, 0];
+				const [width, height] = [Number(data.imageWidth), Number(data.imageHeight)];
+				const pixels = Array.from({ length: width * height }, () => pixel).flat();
+				const image = Buffer.concat([Buffer.from(`P6\n${width} ${height}\n255\n`), Buffer.from(pixels)]);
+				return { imageData: `data:image/ppm;base64,${image.toString("base64")}` };
 			}
 			case "GetInputSettings": {
 				const input = this.inputs.get(String(data.inputName));
@@ -300,7 +420,7 @@ export class FakeObs {
 				return undefined;
 			}
 			case "GetSceneItemId": {
-				const item = this.sceneItems.get(String(data.sceneName))?.get(String(data.sourceName));
+				const item = this.sceneItems.get(this.#sceneName(data))?.get(String(data.sourceName));
 				if (!item) throw [600, "not found"];
 				return { sceneItemId: item.id };
 			}
@@ -310,10 +430,7 @@ export class FakeObs {
 				return this.#addItem(String(data.sceneName), sourceName, data.sceneItemEnabled !== false);
 			}
 			case "SetSceneItemEnabled": {
-				const scene = this.sceneItems.get(String(data.sceneName));
-				const item = scene?.values().find((item) => item.id === data.sceneItemId);
-				if (!item) throw [600, "not found"];
-				item.enabled = Boolean(data.sceneItemEnabled);
+				this.#item(data).enabled = Boolean(data.sceneItemEnabled);
 				return undefined;
 			}
 			default:

@@ -5,6 +5,7 @@ import { Manual } from "@moq/clock/test";
 import * as fc from "fast-check";
 import { FakeObs, type FakeOptions, type Logged } from "./fake.test-util.ts";
 import {
+	BrowserStallError,
 	type Config,
 	ConnectError,
 	connect,
@@ -1023,6 +1024,330 @@ test("stock OBS stages a Browser Source hidden with mixer audio and shuts it dow
 	]);
 	await expect(client.addSource({ kind: "moq", url: guest.url })).rejects.toThrow("MoQ plugin");
 	client.close();
+});
+
+const PROBE = "MoQ browser check (temporary)";
+
+function requests(type: string) {
+	return fake.log.filter((entry) => entry.type === type);
+}
+
+// The guest is saved, and nothing the check made is.
+function expectOnlyGuest() {
+	expect([...fake.inputs.keys()]).toEqual(["MoQ live/guest.hang"]);
+	expect([...(fake.sceneItems.get("Scene")?.keys() ?? [])]).toEqual(["MoQ live/guest.hang"]);
+}
+
+test("a stuck macOS browser engine rejects but keeps the guest, which plays after a restart", async () => {
+	obs({ plugin: false, platform: "macos" });
+	const client = await connect();
+	const error = await clock.drive(client.addSource(guest).catch((error: unknown) => error));
+	if (!(error instanceof BrowserStallError)) throw new Error(`expected a BrowserStallError, got ${String(error)}`);
+	expect(error.source).toBe("MoQ live/guest.hang");
+	expect(error.message).toContain("quit and reopen OBS");
+	expectOnlyGuest();
+
+	// The engine stays stuck until OBS restarts, so later guests are kept and rejected without another check.
+	const checks = requests("GetSourceScreenshot").length;
+	await expect(client.addSource({ ...guest, name: "Second" })).rejects.toThrow('"Second" was added');
+	expect(requests("GetSourceScreenshot")).toHaveLength(checks);
+	expect(fake.inputs.has("Second")).toBe(true);
+
+	fake.restart();
+	const restarted = await connect();
+	await clock.drive(restarted.addSource({ ...guest, upsert: true }));
+	expect([...fake.inputs.keys()]).toEqual(["MoQ live/guest.hang", "Second"]);
+	restarted.close();
+});
+
+test("a running macOS browser engine is checked once, outside the canvas of the program scene", async () => {
+	obs({ plugin: false, platform: "macos" });
+	fake.engine = "running";
+	const client = await connect();
+	await client.addSource({ ...guest, scene: { name: "Backstage" } });
+	expect([...fake.inputs.keys()]).toEqual(["MoQ live/guest.hang"]);
+	expect(created()[1]).toMatchObject({ sceneUuid: "Untitled/Scene", inputName: PROBE, sceneItemEnabled: false });
+	// It moves away before it is enabled.
+	const order = fake.log.map((entry) => entry.type).filter((type) => type.startsWith("SetSceneItem"));
+	expect(order).toEqual(["SetSceneItemTransform", "SetSceneItemEnabled"]);
+	expect(requests("SetSceneItemTransform")[0].data?.sceneItemTransform).toEqual({
+		positionX: -90000,
+		positionY: -90000,
+	});
+	await client.addSource({ ...guest, name: "Second" });
+	expect(created()).toHaveLength(3);
+	client.close();
+});
+
+test("Studio Mode is checked in the preview scene, which is off air", async () => {
+	obs({ plugin: false, platform: "macos" });
+	fake.engine = "running";
+	fake.studioMode = true;
+	const client = await connect();
+	await client.addSource({ ...guest, scene: "program" });
+	expect(created().map((data) => data?.sceneName ?? data?.sceneUuid)).toEqual(["Scene", "Untitled/Preview"]);
+	expectOnlyGuest();
+	await client.addSource({ ...guest, name: "Second" });
+	expect(created()).toHaveLength(3);
+	client.close();
+});
+
+test("a macOS browser engine that starts slowly passes", async () => {
+	obs({ plugin: false, platform: "macos" });
+	fake.engine = "stuck";
+	const client = await connect();
+	const added = client.addSource(guest);
+	await clock.advance(Duration.secs(4));
+	expect(fake.inputs.has(PROBE)).toBe(true);
+	fake.engine = "running";
+	await clock.drive(added);
+	expectOnlyGuest();
+	client.close();
+});
+
+test("a macOS guest added while any output runs leaves the scene alone and is checked later", async () => {
+	obs({ plugin: false, platform: "macos" });
+	// One without an event of its own, as a plugin adds.
+	const output = { outputName: "plugin_output", outputActive: true };
+	fake.outputs.push(output);
+	const client = await connect();
+	await client.addSource(guest);
+	expect(created()).toHaveLength(1);
+	expectOnlyGuest();
+
+	output.outputActive = false;
+	const error = await clock.drive(client.addSource({ ...guest, upsert: true }).catch((error: unknown) => error));
+	expect(error).toBeInstanceOf(BrowserStallError);
+	expectOnlyGuest();
+	client.close();
+});
+
+const INTERRUPTIONS: [string, () => void, () => void][] = [
+	["the stream starts", () => fake.stream("STARTING", false), () => {}],
+	[
+		"recording starts",
+		() => fake.emit("RecordStateChanged", { outputActive: false, outputState: "OBS_WEBSOCKET_OUTPUT_STARTING" }),
+		() => {},
+	],
+	[
+		"the replay buffer starts",
+		() =>
+			fake.emit("ReplayBufferStateChanged", { outputActive: true, outputState: "OBS_WEBSOCKET_OUTPUT_STARTED" }),
+		() => {},
+	],
+	[
+		"the virtual camera starts",
+		() => fake.emit("VirtualcamStateChanged", { outputActive: true, outputState: "OBS_WEBSOCKET_OUTPUT_STARTED" }),
+		() => {},
+	],
+	[
+		"an output without an event starts",
+		() => fake.outputs.push({ outputName: "plugin_output", outputActive: true }),
+		() => fake.outputs.pop(),
+	],
+	[
+		"the program scene changes",
+		() => {
+			fake.programScene = "Other";
+			fake.emit("CurrentProgramSceneChanged", { sceneName: "Other" });
+		},
+		() => {
+			fake.programScene = "Scene";
+		},
+	],
+	[
+		"Studio Mode turns on",
+		() => {
+			fake.studioMode = true;
+			fake.emit("StudioModeStateChanged", { studioModeEnabled: true });
+		},
+		() => {
+			fake.studioMode = false;
+		},
+	],
+	[
+		"the user hides the page",
+		() => {
+			const item = fake.sceneItems.get("Scene")?.get(PROBE);
+			if (item) item.enabled = false;
+		},
+		() => {},
+	],
+	[
+		"the user removes the page",
+		() => {
+			fake.inputs.delete(PROBE);
+			fake.sceneItems.get("Scene")?.delete(PROBE);
+		},
+		() => {},
+	],
+];
+
+test.each(INTERRUPTIONS)("a macOS check ends without a verdict when %s", async (_, interrupt, undo) => {
+	obs({ plugin: false, platform: "macos" });
+	const client = await connect();
+	const added = client.addSource(guest);
+	await clock.advance(Duration.secs(4));
+	expect(fake.inputs.has(PROBE)).toBe(true);
+	interrupt();
+	// Within one poll, well before the deadline.
+	await clock.advance(Duration.millis(100));
+	await added;
+	expectOnlyGuest();
+
+	// Nothing was learned, so the next call checks again.
+	undo();
+	const error = await clock.drive(client.addSource({ ...guest, upsert: true }).catch((error: unknown) => error));
+	expect(error).toBeInstanceOf(BrowserStallError);
+	expectOnlyGuest();
+	client.close();
+});
+
+test("going live while the page is being placed never enables it", async () => {
+	obs({
+		plugin: false,
+		platform: "macos",
+		beforeRequest: (type) => {
+			if (type === "SetSceneItemTransform") fake.stream("STARTING", false);
+			return undefined;
+		},
+	});
+	const client = await connect();
+	await client.addSource(guest);
+	expect(requests("SetSceneItemEnabled")).toHaveLength(0);
+	expectOnlyGuest();
+	client.close();
+});
+
+test("switching scene collections during a macOS check leaves the new collection alone", async () => {
+	obs({ plugin: false, platform: "macos" });
+	const client = await connect();
+	const added = client.addSource(guest);
+	await clock.advance(Duration.secs(1));
+	const id = fake.sceneItems.get("Scene")?.get(PROBE)?.id ?? 0;
+	// A scene of the same name, with an item of the same id.
+	const theirs = new Map([["Scene", new Map([["Camera", { id, enabled: true, x: 0, y: 0 }]])]]);
+	fake.switchCollection("Theirs", theirs);
+	await added;
+	await new Promise((resolve) => setImmediate(resolve));
+	expect(fake.collection).toBe("Theirs");
+	expect([...(fake.sceneItems.get("Scene")?.keys() ?? [])]).toEqual(["Camera"]);
+	client.close();
+	expect([...(fake.sceneItems.get("Scene")?.keys() ?? [])]).toEqual(["Camera"]);
+});
+
+test("OBS without scene UUIDs is checked by scene name", async () => {
+	obs({ plugin: false, platform: "macos", sceneUuids: false });
+	const client = await connect();
+	const error = await clock.drive(client.addSource(guest).catch((error: unknown) => error));
+	expect(error).toBeInstanceOf(BrowserStallError);
+	expect(created()[1]?.sceneName).toBe("Scene");
+	expectOnlyGuest();
+	client.close();
+});
+
+test("concurrent macOS guests share one check", async () => {
+	obs({ plugin: false, platform: "macos" });
+	const client = await connect();
+	const results = await clock.drive(
+		Promise.allSettled(["A", "B", "C"].map((name) => client.addSource({ ...guest, name }))),
+	);
+	expect(results.map((result) => result.status === "rejected" && result.reason.source)).toEqual(["A", "B", "C"]);
+	expect(created().filter((data) => data?.inputName === PROBE)).toHaveLength(1);
+	expect([...fake.inputs.keys()]).toEqual(["A", "B", "C"]);
+	client.close();
+});
+
+test("a second macOS connection takes over the check and neither leaves anything", async () => {
+	obs({ plugin: false, platform: "macos" });
+	const [first, second] = [await connect(), await connect()];
+	const replaced = first.addSource({ ...guest, name: "A" });
+	await clock.advance(Duration.secs(1));
+	const error = await clock.drive(second.addSource({ ...guest, name: "B" }).catch((error: unknown) => error));
+	await replaced;
+	expect(error).toBeInstanceOf(BrowserStallError);
+	expect([...fake.inputs.keys()]).toEqual(["A", "B"]);
+	first.close();
+	second.close();
+});
+
+test("a check dropped with the connection surfaces the loss, and the next one clears its leftover", async () => {
+	obs({ plugin: false, platform: "macos" });
+	const client = await connect();
+	const dropped = client.addSource(guest).catch((error: unknown) => error);
+	await clock.advance(Duration.secs(1));
+	fake.restart();
+	const error = await clock.drive(dropped);
+	expect(error).not.toBeInstanceOf(BrowserStallError);
+	expect(String(error)).toContain("OBS closed the connection");
+	expect(fake.inputs.has(PROBE)).toBe(true);
+
+	// Even from a scene that is no longer showing.
+	fake.programScene = "Other";
+	const next = await connect();
+	await clock.drive(next.addSource({ ...guest, name: "Second" }));
+	expect([...fake.inputs.keys()]).toEqual(["MoQ live/guest.hang", "Second"]);
+	next.close();
+});
+
+test("closing the connection ends a check at once and removes its page", async () => {
+	obs({ plugin: false, platform: "macos" });
+	const client = await connect();
+	const added = client.addSource(guest).catch((error: unknown) => error);
+	await clock.advance(Duration.secs(1));
+	expect(fake.inputs.has(PROBE)).toBe(true);
+	client.close();
+	expect(String(await added)).toContain("the OBS connection is closed");
+	expectOnlyGuest();
+});
+
+test.each(["GetOutputList", "SetSceneItemTransform", "SetSceneItemEnabled", "GetSourceScreenshot", "GetSourceActive"])(
+	"a failed %s during the check surfaces as itself, cleans up and is retried",
+	async (failed) => {
+		const server = obs({ plugin: false, platform: "macos" });
+		const client = await connect();
+		const handle = server.handle.bind(server);
+		server.handle = (type, data) => {
+			if (type === failed) throw [702, "failed"];
+			return handle(type, data);
+		};
+		const error = await client.addSource(guest).catch((error: unknown) => error);
+		expect(error).toBeInstanceOf(RequestError);
+		expect(error).toMatchObject({ request: failed, code: 702 });
+		expectOnlyGuest();
+
+		server.handle = handle;
+		server.engine = "running";
+		await clock.drive(client.addSource({ ...guest, upsert: true }));
+		expectOnlyGuest();
+		client.close();
+	},
+);
+
+test("a user's source with the check's name is left alone", async () => {
+	obs({ plugin: false, platform: "macos" });
+	const theirs = { inputKind: "browser_source", settings: { url: "https://example.com" } };
+	fake.inputs.set(PROBE, theirs);
+	fake.engine = "running";
+	const client = await connect();
+	await expect(client.addSource(guest)).rejects.toThrow("rename the OBS source");
+	expect(fake.inputs.get(PROBE)).toEqual(theirs);
+	expect(requests("RemoveSceneItem")).toHaveLength(0);
+	client.close();
+});
+
+test("only macOS Browser Sources are checked", async () => {
+	for (const platform of ["windows", "ubuntu", "macos"]) {
+		restore?.[Symbol.dispose]();
+		obs({ platform });
+		const client = await connect();
+		await client.addSource({ url: "https://relay.example", broadcast: "native" });
+		if (platform !== "macos") await client.addSource(guest);
+		expect(requests("GetSourceScreenshot")).toHaveLength(0);
+		expect(requests("GetOutputList")).toHaveLength(0);
+		expect(fake.inputs.has(PROBE)).toBe(false);
+		client.close();
+	}
 });
 
 test("browser upsert replaces the settings including the fragment, preserving visibility", async () => {

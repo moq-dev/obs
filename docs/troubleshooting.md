@@ -135,7 +135,7 @@ These lines in **Help → Log Files** explain the rest:
 A `moq.watch?obs=1` page is transparent until video arrives, so a wrong address looks like an empty source with no error.
 
 - **No `relay` in the URL:** the page connects to `https://cdn.kixel.ai`. Add `&relay=` with the relay the guest publishes to, such as `&relay=https%3A%2F%2Fcdn.moq.dev`. `@moq/obs` adds it for you.
-- **Added over obs-websocket on macOS, including with `@moq/obs`:** the first Browser Source since OBS started can stay blank and silent, even though adding it succeeded. Quit and reopen OBS; the saved source then plays. This does not happen if the scene collection already had a Browser Source when OBS started. See [moq-dev/obs#250](https://github.com/moq-dev/obs/issues/250).
+- **Added over obs-websocket on macOS, including with `@moq/obs`:** the first Browser Source since OBS started stays blank and silent, because OBS's browser engine never starts. `@moq/obs` reports it as a `BrowserStallError`, but only when OBS is not live: a guest added while OBS streams, records or runs any other output is not checked, so adding it succeeds and it can still be blank. Other clients always see the request succeed. Quit and reopen OBS; the saved source then plays. This does not happen if the scene collection already had a Browser Source when OBS started. See [moq-dev/obs#250](https://github.com/moq-dev/obs/issues/250).
 - **The relay is right:** compare the project and broadcast name with the publisher's, `.hang` included, then [check playback](../README.md#check-playback).
 - **Picture but no mixer meter:** tick **Control audio via OBS** in the source's properties.
 
@@ -168,6 +168,8 @@ Once connected:
 | `RTMP server URL` | Use an `rtmp:` or `rtmps:` URL with a hostname and no `#fragment`. |
 | `RequestError` with code 601 | A source with that name exists. Pass another `name`, or `upsert: true`. |
 | `OBS Browser Source (browser_source) is unavailable` | Install an OBS build with browser support (CEF). Some Linux packages omit it. See [guest setup](../README.md#bring-in-a-guest). |
+| `OBS's browser engine did not start` (`BrowserStallError`) | The source was added. Quit and reopen OBS to play it. Pass `upsert: true` to add it again. See [a blank guest](#a-browser-source-guest-is-blank). |
+| `rename the OBS source "MoQ browser check (temporary)"` | `@moq/obs` needs that name for a short check on macOS, and a source of yours has it. Rename yours. |
 | `refusing to overwrite non-MoQ source` or `refusing to overwrite non-Browser source` | `upsert: true` matched a different input kind. Pass another `name`. |
 | `Turn on Studio Mode in OBS to add a source to the preview scene` | Turn on Studio Mode, or add the source to the program scene. |
 | `OBS stopped the stream before it went live`, `OBS did not go live within 30 s` | The stream failed inside OBS. Check **Help → Log Files** and [connection problems](#the-connection-fails-or-keeps-reconnecting). |

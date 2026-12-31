@@ -64,7 +64,8 @@ obs.close();
 Safari cannot reach OBS from an HTTPS page: it blocks `ws://` to loopback as mixed content.
 
 A rejected OBS request throws a `RequestError` with the obs-websocket `request` and `code`. Code 601 from
-`addSource` means the source name is taken.
+`addSource` means the source name is taken. A `BrowserStallError` from `addSource` means the source was added but
+[OBS must be restarted](#sources) to play it.
 
 ### Stream lifecycle
 
@@ -132,8 +133,16 @@ await obs.addSource({
 });
 ```
 
-On macOS, the first Browser Source added this way since OBS started can
-[stay blank until OBS restarts](../docs/troubleshooting.md#a-browser-source-guest-is-blank), although `addSource` succeeds.
+On macOS, OBS's browser engine [does not start](../docs/troubleshooting.md#a-browser-source-guest-is-blank) when the
+first Browser Source since launch is added this way. `addSource` then rejects with a `BrowserStallError`, whose `source`
+is the source's name. The source stays in OBS and plays after the user quits and reopens OBS. Pass `upsert: true` to
+add it again.
+
+To find out, `addSource` briefly adds a small page named `MoQ browser check (temporary)` outside the canvas of the
+scene being shown (the preview scene in Studio Mode), for up to 5 seconds. It never does so while OBS streams, records,
+or runs the replay buffer, virtual camera or any other output, and it stops if one starts or the scene changes.
+**A guest added while OBS is live is therefore not checked: `addSource` succeeds, but the guest can still be blank.**
+Add guests before going live, or check their picture.
 
 Choose the trusted watch page origin explicitly. Its JavaScript can read the relay URL and the
 optional watch `token`. OBS saves the full URL, including the token. The SDK builds

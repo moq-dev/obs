@@ -18,8 +18,9 @@ const RPC_VERSION = 1;
 // WebSocketCloseCode values that mean the handshake itself failed.
 const CLOSE_AUTHENTICATION_FAILED = 4009;
 
-// EventSubscription bits: General (ExitStarted), Config (CurrentProfileChanged), Outputs (StreamStateChanged).
-const SUBSCRIPTIONS = 1 | 2 | 64;
+// EventSubscription bits: General (ExitStarted), Config (CurrentProfileChanged), Scenes (CurrentProgramSceneChanged),
+// Outputs (StreamStateChanged), Ui (StudioModeStateChanged).
+const SUBSCRIPTIONS = 1 | 2 | 4 | 64 | 1024;
 
 // obs-websocket sends Hello as soon as the socket opens; anything slower is some other server.
 const HELLO_TIMEOUT = Duration.secs(5);

@@ -10,7 +10,7 @@
  * @module
  */
 
-export { ConnectError, type ConnectReason, RequestError } from "./error.ts";
+export { BrowserStallError, ConnectError, type ConnectReason, RequestError } from "./error.ts";
 export {
 	type Config,
 	type Configured,

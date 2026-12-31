@@ -35,3 +35,20 @@ export class RequestError extends Error {
 		this.code = code;
 	}
 }
+
+/**
+ * OBS's browser engine never started, so the Browser Source `addSource` added stays blank and silent.
+ *
+ * Only on macOS, when the first Browser Source since OBS launched is added over obs-websocket. The source is saved
+ * in OBS and plays once the user quits and reopens OBS. Adding it again needs `upsert: true`.
+ */
+export class BrowserStallError extends Error {
+	/** The name of the source that was added. */
+	readonly source: string;
+
+	constructor(source: string) {
+		super(`"${source}" was added, but OBS's browser engine did not start: quit and reopen OBS to play it`);
+		this.name = "BrowserStallError";
+		this.source = source;
+	}
+}

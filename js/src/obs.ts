@@ -1,7 +1,7 @@
 import { Duration, now, sleep, timeout } from "@moq/clock";
 import { Effect, type GetPromise, type Getter, race, Signal } from "@moq/signals";
 import * as z from "zod/mini";
-import { RequestError } from "./error.ts";
+import { BrowserStallError, RequestError } from "./error.ts";
 import { Session } from "./session.ts";
 
 /** obs-websocket's default port. */
@@ -31,6 +31,36 @@ const INHERITED = { realm: "OBS_WEBSOCKET_DATA_REALM_GLOBAL", slotName: "moq.inh
 // How long `start` waits to hear the stream went live or stopped. A start that fails in OBS
 // before connecting shows an error dialog and emits neither, so this is the only sign of it.
 const START_TIMEOUT = Duration.secs(30);
+
+// A temporary Browser Source that tells whether OBS's browser engine draws anything. The name is fixed so the
+// next check finds one left behind by a dropped connection, and the URL tells it from a user's source.
+const PROBE = "MoQ browser check (temporary)";
+const PROBE_SIDE = 16;
+const PROBE_SETTINGS = {
+	// The root element's background, since OBS's default CSS makes the body transparent.
+	url: "data:text/html,<html style='background:rgb(255,0,255)'>",
+	width: PROBE_SIDE,
+	height: PROBE_SIDE,
+	reroute_audio: false,
+};
+// OBS paints a page only while its source is showing, so the probe is enabled but far outside any canvas.
+// obs-websocket takes positions down to -90001.
+const PROBE_POSITION = { positionX: -90_000, positionY: -90_000 };
+// Events after which the probe may be on air, or no longer showing.
+const PROBE_ENDS = [
+	"StreamStateChanged",
+	"RecordStateChanged",
+	"ReplayBufferStateChanged",
+	"VirtualcamStateChanged",
+	"CurrentProgramSceneChanged",
+	"CurrentPreviewSceneChanged",
+	"StudioModeStateChanged",
+	"CurrentSceneCollectionChanging",
+];
+const PROBE_POLL = Duration.millis(100);
+// The slowest draw was 186 ms on OBS 33.1.0 (M5 Pro, right after launch, while the merge gate ran). A wrong verdict
+// costs a needless restart, so this leaves slower Macs plenty of room.
+const PROBE_TIMEOUT = Duration.secs(5);
 
 // libobs holds at most this many video encoders per output (MAX_OUTPUT_VIDEO_ENCODERS), one per rendition.
 const MAX_RENDITIONS = 10;
@@ -192,8 +222,16 @@ interface BrowserSource extends SourceOptions {
 /** The scene an added source targets. Objects address literal scene names. */
 export type SceneTarget = "program" | "preview" | { name: string };
 
-const VersionResponse = z.object({ obsVersion: z.string(), obsWebSocketVersion: z.string() });
-const InputSettings = z.object({ inputKind: z.string() });
+const VersionResponse = z.object({ obsVersion: z.string(), obsWebSocketVersion: z.string(), platform: z.string() });
+const InputSettings = z.object({ inputKind: z.string(), inputSettings: z.record(z.string(), z.unknown()) });
+const Screenshot = z.object({ imageData: z.string() });
+const SourceActive = z.object({ videoShowing: z.boolean() });
+const Scenes = z.object({
+	scenes: z.array(z.object({ sceneName: z.string(), sceneUuid: z.optional(z.string()) })),
+});
+// By UUID where OBS has them (30 and newer), since another scene collection can reuse a name and an item id.
+type SceneRef = { sceneUuid: string } | { sceneName: string };
+type SceneItemRef = SceneRef & { sceneItemId: number };
 const SceneItem = z.object({ sceneItemId: z.number() });
 const SourceDefaults = z.object({ defaultInputSettings: z.object({ bearer_token: z.optional(z.string()) }) });
 const InputKinds = z.object({ inputKinds: z.array(z.string()) });
@@ -226,6 +264,11 @@ const StreamStatus = z.object({
 const ObsStats = z.object({ outputSkippedFrames: z.number() });
 const ProgramScene = z.object({ currentProgramSceneName: z.string() });
 const PreviewScene = z.object({ currentPreviewSceneName: z.string() });
+// obs-websocket's RequestStatus::NotReady, which it answers while OBS switches scene collections.
+const NOT_READY = 207;
+// obs-websocket's RequestStatus::ResourceNotFound and ResourceAlreadyExists.
+const NOT_FOUND = 600;
+const ALREADY_EXISTS = 601;
 // obs-websocket's RequestStatus::StudioModeNotActive.
 const STUDIO_MODE_NOT_ACTIVE = 506;
 const StudioMode = z.object({ studioModeEnabled: z.boolean() });
@@ -262,6 +305,7 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 		return makeObs(
 			session,
 			{ obs: version.obsVersion, websocket: version.obsWebSocketVersion },
+			version.platform,
 			kinds.inputKinds,
 			status.outputActive ? (status.outputReconnecting ? "reconnecting" : "live") : "stopped",
 		);
@@ -275,7 +319,7 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 }
 
 // Builds an `Obs` for `connect`, which the private constructor otherwise keeps out of reach.
-let makeObs: (session: Session, version: Version, inputKinds: string[], stream: StreamState) => Obs;
+let makeObs: (session: Session, version: Version, platform: string, inputKinds: string[], stream: StreamState) => Obs;
 
 /** A connection to the OBS on this machine. */
 export class Obs {
@@ -294,6 +338,11 @@ export class Obs {
 	/** Whether OBS loaded the MoQ plugin, required for native MoQ sources and destinations. */
 	readonly plugin: boolean;
 	readonly #browser: boolean;
+	readonly #macos: boolean;
+	// Whether OBS's browser engine draws, shared by every call. Once known, it cannot change until OBS restarts.
+	#engine: Promise<boolean | undefined> | undefined;
+	// The check's page while it is in OBS.
+	#probe: SceneItemRef | undefined;
 	/** The stream output's state, following OBS as it changes. */
 	readonly stream: Getter<StreamState>;
 	/** The stream's counters, refreshed every second while it runs, `undefined` otherwise. */
@@ -302,14 +351,21 @@ export class Obs {
 	readonly closed: GetPromise<Error | null>;
 
 	static {
-		makeObs = (session, version, inputKinds, stream) => new Obs(session, version, inputKinds, stream);
+		makeObs = (...args) => new Obs(...args);
 	}
 
-	private constructor(session: Session, version: Version, inputKinds: string[], stream: StreamState) {
+	private constructor(
+		session: Session,
+		version: Version,
+		platform: string,
+		inputKinds: string[],
+		stream: StreamState,
+	) {
 		this.#session = session;
 		this.version = version;
 		this.plugin = inputKinds.includes("moq_source");
 		this.#browser = inputKinds.includes("browser_source");
+		this.#macos = platform === "macos";
 		this.#stream = new Signal(stream);
 		this.stream = this.#stream;
 		this.stats = this.#stats;
@@ -542,15 +598,187 @@ export class Obs {
 		await this.#transition("StopStream", "STOPPED");
 	}
 
-	/** Adds a native MoQ or Browser Source to a scene. New items default to hidden. */
+	/**
+	 * Adds a native MoQ or Browser Source to a scene. New items default to hidden.
+	 *
+	 * On macOS, rejects with a {@link BrowserStallError} when OBS's browser engine never started. The Browser
+	 * Source stays in OBS and plays after OBS is quit and reopened, so adding it again needs `upsert: true`.
+	 * Checking puts a small page outside the canvas of the scene being shown, so it is skipped while OBS streams,
+	 * records or runs any other output: a source added then can still be blank.
+	 */
 	async addSource(source: Source): Promise<void> {
 		validateSource(source);
+		const inputSettings =
+			source.kind === "browser"
+				? browserSettings(source)
+				: { url: String(source.url), broadcast: source.broadcast ?? "", bearer_token: source.token ?? "" };
+		const inputName = await this.#place(source, inputSettings);
+		if (source.kind === "browser" && this.#macos && (await this.#engineDraws()) === false)
+			throw new BrowserStallError(inputName);
+	}
+
+	// OBS on macOS never starts its browser engine when the first Browser Source since launch comes from
+	// obs-websocket (https://github.com/moq-dev/obs/issues/250). Loading a saved one does start it, so check only
+	// once the guest is in place.
+	#engineDraws(): Promise<boolean | undefined> {
+		if (!this.#engine) {
+			const check = this.#checkEngine();
+			this.#engine = check;
+			const forget = () => {
+				this.#engine = undefined;
+			};
+			// Only an answer is worth keeping, so let the next call try again.
+			check.then((draws) => draws ?? forget(), forget);
+		}
+		return this.#engine;
+	}
+
+	// Whether a page draws within PROBE_TIMEOUT, or undefined when OBS is live or changed what it shows meanwhile.
+	// A guest cannot tell: it is transparent until video arrives.
+	async #checkEngine(): Promise<boolean | undefined> {
+		const ended = new AbortController();
+		const disposes = PROBE_ENDS.map((type) => this.#session.on(type, () => ended.abort()));
+		try {
+			if (await this.#outputActive()) return undefined;
+			// In Studio Mode the preview: the program shows a copy of its scene, which a new item does not join.
+			const sceneName = await this.#scene(undefined);
+			const scene = (await this.#scenes()).find((scene) => scene.sceneName === sceneName);
+			if (!scene || ended.signal.aborted) return undefined;
+			const item = { ...sceneRef(scene), sceneItemId: await this.#createProbe(sceneRef(scene)) };
+			this.#probe = item;
+			let draws: boolean | undefined;
+			let removed = false;
+			try {
+				draws = await this.#watchProbe(item, ended.signal);
+			} catch (error) {
+				// The user, another client's check, or a switch of scene collection took the page away.
+				if (!isGone(error)) throw error;
+			} finally {
+				removed = await this.#removeItem(item);
+				this.#probe = undefined;
+			}
+			// Another client's page may have stood in for this one, so its silence does not count.
+			return draws === false && !removed ? undefined : draws;
+		} finally {
+			for (const dispose of disposes) dispose();
+		}
+	}
+
+	async #watchProbe(item: SceneItemRef, ended: AbortSignal): Promise<boolean | undefined> {
+		// Moved before it is enabled, so it never shows inside the canvas.
+		await this.#session.request("SetSceneItemTransform", { ...item, sceneItemTransform: PROBE_POSITION });
+		if (ended.aborted) return undefined;
+		await this.#session.request("SetSceneItemEnabled", { ...item, sceneItemEnabled: true });
+		const deadline = now().saturatingAdd(PROBE_TIMEOUT);
+		const wake = AbortSignal.any([ended, this.#effect.abort]);
+		for (;;) {
+			const last = now().ge(deadline);
+			if (await this.#probeDrawn()) return true;
+			// Not every output or reason to stop showing has an event.
+			const { videoShowing } = SourceActive.parse(
+				await this.#session.request("GetSourceActive", { sourceName: PROBE }),
+			);
+			if (!videoShowing || (await this.#outputActive()) || ended.aborted) return undefined;
+			if (last) return false;
+			// Closing the connection ends the wait, and then the next request rejects.
+			await sleep(PROBE_POLL, { signal: wake }).catch(() => {});
+			if (ended.aborted) return undefined;
+		}
+	}
+
+	async #outputActive(): Promise<boolean> {
+		const { outputs } = Outputs.parse(await this.#session.request("GetOutputList"));
+		return outputs.some((output) => output.outputActive);
+	}
+
+	// Creates the probe, still disabled, and returns its scene item.
+	async #createProbe(scene: SceneRef): Promise<number> {
+		const deadline = now().saturatingAdd(PROBE_TIMEOUT);
+		for (;;) {
+			try {
+				const response = await this.#session.request("CreateInput", {
+					...scene,
+					inputName: PROBE,
+					inputKind: "browser_source",
+					inputSettings: PROBE_SETTINGS,
+					sceneItemEnabled: false,
+				});
+				return SceneItem.parse(response).sceneItemId;
+			} catch (error) {
+				const taken = error instanceof RequestError && error.code === ALREADY_EXISTS;
+				if (!taken || now().ge(deadline)) throw error;
+			}
+			await this.#removeLeftover();
+			// OBS frees the name on a later frame, about 3 ms after it replies.
+			await sleep(PROBE_POLL, { signal: this.#effect.abort }).catch(() => {});
+		}
+	}
+
+	// Removes a probe that a dropped connection left in any scene.
+	async #removeLeftover() {
+		let response: unknown;
+		try {
+			response = await this.#session.request("GetInputSettings", { inputName: PROBE });
+		} catch (error) {
+			// Another client's check finished in between.
+			if (error instanceof RequestError && error.code === NOT_FOUND) return;
+			throw error;
+		}
+		const { inputKind, inputSettings } = InputSettings.parse(response);
+		if (inputKind !== "browser_source" || inputSettings.url !== PROBE_SETTINGS.url)
+			throw new Error(`rename the OBS source "${PROBE}": checking OBS's browser engine needs that name`);
+		for (const scene of (await this.#scenes()).map(sceneRef)) {
+			try {
+				const { sceneItemId } = SceneItem.parse(
+					await this.#session.request("GetSceneItemId", { ...scene, sourceName: PROBE }),
+				);
+				await this.#removeItem({ ...scene, sceneItemId });
+			} catch (error) {
+				if (!(error instanceof RequestError && error.code === NOT_FOUND)) throw error;
+			}
+		}
+	}
+
+	async #scenes() {
+		return Scenes.parse(await this.#session.request("GetSceneList")).scenes;
+	}
+
+	// Returns whether the item was there to remove. OBS saves the old collection as it starts to switch, before a
+	// client can remove anything, so a check cut short by that leaves its page there for a later check to clear.
+	//
+	// OBS frees a source with its last scene item. RemoveInput instead waits for the scene to be drawn, which
+	// keeps the name taken in a scene that is not showing, and OBS 33.1.0 crashed on quit with one left like that.
+	async #removeItem(item: SceneItemRef): Promise<boolean> {
+		try {
+			await this.#session.request("RemoveSceneItem", item);
+			return true;
+		} catch (error) {
+			if (!isGone(error)) throw error;
+			return false;
+		}
+	}
+
+	async #probeDrawn(): Promise<boolean> {
+		const { imageData } = Screenshot.parse(
+			await this.#session.request("GetSourceScreenshot", {
+				sourceName: PROBE,
+				imageFormat: "ppm",
+				imageWidth: PROBE_SIDE,
+				imageHeight: PROBE_SIDE,
+			}),
+		);
+		// A PPM ends with its last pixel's red, green and blue bytes. An undrawn source is black.
+		const [red, green, blue] = Array.from(atob(imageData.slice(imageData.indexOf(",") + 1)).slice(-3), (byte) =>
+			byte.charCodeAt(0),
+		);
+		return red > 128 && green < 128 && blue > 128;
+	}
+
+	// Puts the source in its scene and returns its name.
+	async #place(source: Source, inputSettings: Record<string, unknown>): Promise<string> {
 		const broadcast = source.broadcast ?? "";
 		const browser = source.kind === "browser";
 		const inputKind = browser ? "browser_source" : "moq_source";
-		const inputSettings = browser
-			? browserSettings(source)
-			: { url: String(source.url), broadcast, bearer_token: source.token ?? "" };
 		if (browser) {
 			if (!this.#browser)
 				throw new Error(
@@ -578,9 +806,9 @@ export class Obs {
 				inputSettings,
 				sceneItemEnabled: source.enabled ?? false,
 			});
-			return;
+			return inputName;
 		} catch (error) {
-			if (!(source.upsert && error instanceof RequestError && error.code === 601)) throw error;
+			if (!(source.upsert && error instanceof RequestError && error.code === ALREADY_EXISTS)) throw error;
 		}
 
 		// Names and settings are shared across scenes. Visibility belongs to the scene item.
@@ -594,9 +822,9 @@ export class Obs {
 		try {
 			sceneItemId = SceneItem.parse(await this.#session.request("GetSceneItemId", item)).sceneItemId;
 		} catch (error) {
-			if (!(error instanceof RequestError && error.code === 600)) throw error;
+			if (!(error instanceof RequestError && error.code === NOT_FOUND)) throw error;
 			await this.#session.request("CreateSceneItem", { ...item, sceneItemEnabled: source.enabled ?? false });
-			return;
+			return inputName;
 		}
 		if (source.enabled !== undefined) {
 			await this.#session.request("SetSceneItemEnabled", {
@@ -605,6 +833,7 @@ export class Obs {
 				sceneItemEnabled: source.enabled,
 			});
 		}
+		return inputName;
 	}
 
 	async #scene(scene: SceneTarget | undefined): Promise<string> {
@@ -634,6 +863,8 @@ export class Obs {
 
 	/** Closes the connection; OBS keeps running and keeps streaming if it was. */
 	close(): void {
+		// The socket sends what is queued before it closes, but no reply will come.
+		if (this.#probe) this.#session.request("RemoveSceneItem", this.#probe).catch(() => {});
 		this.#effect.close();
 		this.#session.close();
 	}
@@ -833,6 +1064,15 @@ export class Obs {
 			}
 		});
 	}
+}
+
+function sceneRef(scene: { sceneName: string; sceneUuid?: string }): SceneRef {
+	return scene.sceneUuid === undefined ? { sceneName: scene.sceneName } : { sceneUuid: scene.sceneUuid };
+}
+
+// Whether a request failed because its scene, item or source is no longer there.
+function isGone(error: unknown): boolean {
+	return error instanceof RequestError && (error.code === NOT_FOUND || error.code === NOT_READY);
 }
 
 const RELAY_SCHEMES = ["http:", "https:", "ws:", "wss:", "moqt:", "moql:", "tcp:", "tls:", "unix:"];
