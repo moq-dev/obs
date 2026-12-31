@@ -213,6 +213,12 @@ Set `webhook.route_url` before enabling `fallback_to_static`. A `webhook.bearer_
 3. An HTTP 200 with `status.result = "error"` means OBS received a refusal. Check the key and app, then the routing and config webhooks. Allow both calls to complete within four seconds. HTTP 413 means the request exceeded 64 KiB.
 4. With `--config-url`, use **Amazon IVS → Auto (RTMPS, Recommended)** for RTMPS. A specific regional server overrides the returned endpoint and receives the key. For **Service → Custom**, follow the [curl and Config Override instructions](../ingest/README.md#custom-service-and-one-time-configuration). OBS skips the download.
 
+### Enhanced Broadcasting on Windows uses NVENC instead of Intel QSV, or logs `qsv failed to load`
+
+The built-in config picks the encoder for the GPU OBS renders on, which is `Adapter 0` under `Available Video Adapters` in the OBS log. To use QSV on a PC that lists another GPU first, open Windows **Settings → System → Display → Graphics**, add `obs64.exe`, choose **Power saving** and restart OBS. Check that the log now lists the Intel GPU as `Adapter 0`. For **Service → Custom**, also [fetch a Config Override](../ingest/README.md#custom-service-and-one-time-configuration) with `system.name` set to `Windows` and the Intel `vendor_id` (32902).
+
+Do not select the Intel GPU by editing `AdapterIdx` in `user.ini`. With another vendor's GPU listed first, OBS 33.0.3 then fails with `MFX_ERR_NOT_FOUND` and `qsv failed to load`, even for ordinary QSV recording. If you already changed it, set it back to 0 before using the steps above.
+
 ### Enhanced Broadcasting on Linux shows black video or falls back from VAAPI textures
 
 Check the OBS log for the OpenGL adapter and each VAAPI encoder's device. OBS needs access to the render node (such as `/dev/dri/renderD128`) and a GPU-backed display for texture sharing. On a software-rendered display (`llvmpipe`), OBS can switch from `ffmpeg_vaapi_tex` to `ffmpeg_vaapi` and still encode multiple tracks in hardware. Check the picture on [every rendition](../ingest/README.md#check-every-rendition). To isolate the GPU path, try the [x264 Config Override](../ingest/README.md#custom-service-and-one-time-configuration).
