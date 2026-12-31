@@ -423,14 +423,20 @@ fn builtin_config(config: &MultitrackConfig, data: PostData) -> Result<GoLiveCon
 		return Err("Invalid canvas aspect ratio.");
 	}
 	// Guarantee the codec minimum, then split the remaining Kbps in proportion to
-	// linear resolution. Cap at AMF's 100,000 Kbps slider maximum across families.
+	// linear resolution. Cap at AMF's 100,000 Kbps slider maximum, or u16::MAX for QSV.
 	let remaining = budget - MIN_VIDEO_KBPS * sizes.len() as u64;
+	// OBS obs-qsv11 stores bitrate in an mfxU16 field, so keep it within u16::MAX.
+	let max_video_bitrate = if encoder == "obs_qsv11_v2" {
+		u16::MAX as u64
+	} else {
+		100_000
+	};
 	let total_height: u128 = sizes.iter().map(|&(_, h)| u128::from(h)).sum();
 	let videos = sizes
 		.into_iter()
 		.map(|(width, height)| {
 			let share = u128::from(remaining) * u128::from(height) / total_height;
-			let bitrate = (MIN_VIDEO_KBPS + share as u64).min(100_000);
+			let bitrate = (MIN_VIDEO_KBPS + share as u64).min(max_video_bitrate);
 			VideoEncoderConfiguration {
 				encoder_type: encoder.into(),
 				width,

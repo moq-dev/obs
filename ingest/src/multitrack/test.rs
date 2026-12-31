@@ -88,6 +88,31 @@ fn selects_encoders_for_obs_platforms() {
 }
 
 #[test]
+fn caps_qsv_bitrate_at_mfx_u16_max() {
+	let mut server = config().multitrack;
+	server.max_aggregate_bitrate_kbps = 200_000;
+	let mut data: PostData = serde_json::from_value(request()).unwrap();
+	data.preferences.maximum_aggregate_bitrate = Some(200_000);
+	data.preferences.maximum_video_tracks = Some(1);
+	data.preferences.composition_gpu_index = Some(0);
+
+	let qsv = builtin_config(&server, data).unwrap();
+	assert_eq!(qsv.encoder_configurations.len(), 1);
+	assert_eq!(qsv.encoder_configurations[0].encoder_type, "obs_qsv11_v2");
+	assert_eq!(qsv.encoder_configurations[0].settings["bitrate"], 65_535);
+
+	let mut data: PostData = serde_json::from_value(request()).unwrap();
+	data.preferences.maximum_aggregate_bitrate = Some(200_000);
+	data.preferences.maximum_video_tracks = Some(1);
+	data.preferences.composition_gpu_index = Some(1);
+
+	let nvenc = builtin_config(&server, data).unwrap();
+	assert_eq!(nvenc.encoder_configurations.len(), 1);
+	assert_eq!(nvenc.encoder_configurations[0].encoder_type, "obs_nvenc_h264_tex");
+	assert_eq!(nvenc.encoder_configurations[0].settings["bitrate"], 100_000);
+}
+
+#[test]
 fn budgets_even_sizes_and_all_audio_at_boundaries() {
 	let mut server = config().multitrack;
 	for vod in [false, true] {
