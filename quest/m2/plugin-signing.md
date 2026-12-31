@@ -11,10 +11,13 @@ Non-goals: building macOS `.pkg` or Windows Inno Setup `.exe` installers unless 
 Decided 2026-12-27 (`quest-plan/first-principles-roadmap`):
 - ✅ Ship unsigned flat `.zip` archives first in `m1` (`/quest/m1/plugin-cpp-release-archive.md`) and follow up with macOS notarization + Windows Authenticode signing in `m2` (rejected: blocking the first `m1` release on signing; leaving releases unsigned permanently).
 
+Decided 2026-12-31 (maintainer, /quest-run):
+- ✅ Create the empty `release` environment restricted to `v*` tags now (done, with the shared `Release tags` ruleset letting only repository admins create, update, or delete `v*` tags) and provision signing credentials once unsigned releases exist (rejected: leaving the whole setup waiting).
+
 Steps:
 
 1. **Gate signing jobs behind a protected `release` environment (`.github/workflows/release.yml`).**
-   - Restrict the `release` GitHub Actions environment to `v*` tags (matching `.github/workflows/release-js.yml`'s `npm` environment pattern) so signing secrets are never accessible to arbitrary branches or `workflow_dispatch` runs.
+   - Confirm the existing `release` environment still allows only `v*` tags (`gh api repos/moq-dev/obs/environments/release/deployment-branch-policies`) so signing secrets are never accessible to arbitrary branches or `workflow_dispatch` runs, and require the tagged commit to be on `main` before any signing job, as `.github/workflows/release-js.yml` does.
    - Reference `environment: release` only from the tag-triggered signing jobs (`if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')`); keep `workflow_dispatch` dry-runs building unsigned archives cleanly without touching signing secrets.
 
 2. **Sign, notarize, and staple macOS `obs-moq.plugin` in `.github/workflows/release.yml`.**
@@ -37,7 +40,7 @@ Public API: none (adds code signatures and stapled Apple notarization to `obs-mo
 
 ## Waiting
 
-- Maintainer (action): create a `release` GitHub Actions environment in `moq-dev/obs` restricted to `v*` tags and provision Apple Developer ID / notary credentials (or signing runner access) and Windows Authenticode signing credentials as environment secrets (verify: `gh secret list --repo moq-dev/obs --env release` lists the macOS and Windows signing secrets).
+- Maintainer (action): once the first unsigned `v*` release ships, provision Apple Developer ID / notary credentials (or signing runner access) and Windows Authenticode signing credentials as secrets in the `release` GitHub Actions environment (verify: `gh secret list --repo moq-dev/obs --env release` lists the macOS and Windows signing secrets).
 
 ## Required
 
