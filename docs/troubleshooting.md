@@ -135,6 +135,7 @@ These lines in **Help → Log Files** explain the rest:
 A `moq.watch?obs=1` page is transparent until video arrives, so a wrong address looks like an empty source with no error.
 
 - **No `relay` in the URL:** the page connects to `https://cdn.kixel.ai`. Add `&relay=` with the relay the guest publishes to, such as `&relay=https%3A%2F%2Fcdn.moq.dev`. `@moq/obs` adds it for you.
+- **Added over obs-websocket on macOS, including with `@moq/obs`:** the first Browser Source since OBS started can stay blank and silent, even though adding it succeeded. Quit and reopen OBS; the saved source then plays. This does not happen if the scene collection already had a Browser Source when OBS started. See [moq-dev/obs#250](https://github.com/moq-dev/obs/issues/250).
 - **The relay is right:** compare the project and broadcast name with the publisher's, `.hang` included, then [check playback](../README.md#check-playback).
 - **Picture but no mixer meter:** tick **Control audio via OBS** in the source's properties.
 

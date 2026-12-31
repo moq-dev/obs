@@ -1,11 +1,51 @@
 # OBS Browser Source (CEF) benchmark: `@moq/watch` vs the native MoQ Source
 
-**Status: final.** Measured on 2026-12-28 with OBS Studio 32.2.2 and obs-moq 0.6.28. The prototype page has
-since been removed from this repository; it is archived at
-[`6b181fe`](https://github.com/moq-dev/obs/tree/6b181fe/browser-source).
+**Status: final.** The benchmark was measured on 2026-12-28 with OBS Studio 32.2.2 and obs-moq 0.6.28, followed by
+a pass/fail [check on OBS 33](#obs-33-check). The prototype page has since been removed from this repository; it is
+archived at [`6b181fe`](https://github.com/moq-dev/obs/tree/6b181fe/browser-source).
 
 **Answer:** yes, a stock OBS plays MoQ well enough through a Browser Source. See the
 [recommendation](#recommendation).
+
+## OBS 33 check
+
+Measured on 2026-12-30 (Windows, Linux) and 2026-12-31 (macOS) with official OBS Studio 33.0.3 builds and the
+hosted `moq.watch?obs=1` page. This is a pass/fail check of the guest workflow, not a repeat of the latency and CPU benchmark below, which is still
+OBS 32.2.2 on Windows only.
+
+| | Windows | Linux | macOS |
+| --- | --- | --- | --- |
+| System | Windows 11 26H2 | Ubuntu 26.04.1 | macOS 27.2.1 |
+| GPU | GeForce RTX 5060 Ti | Radeon RX 9070, Mesa 26.0.8 | Apple M5 Pro |
+| OBS package | portable ZIP | official `.deb` | official Apple DMG |
+| CEF | 150.0.7871.287 | 150.0.7871.287 | 150.0.7871.287 |
+| WebTransport connection | Pass | Pass | Pass |
+| Moving, transparent, control-free video | Pass | Pass | Pass |
+| H.264 decode | Pass, hardware | Pass, hardware | Pass, hardware |
+| **Control audio via OBS** | Pass | Pass | Pass |
+| **Shutdown source when not visible** | Pass | Pass | Pass |
+| A/V sync over 90 s (video minus audio) | Pass, -13 to +33 ms | Pass, -3 to +43 ms | Pass, -4 to +18 ms |
+
+- **Source:** 1080p30 H.264 and AAC through `https://cdn.moq.dev/anon`, added with `@moq/obs` `addSource`. A
+  source created from the URL alone, sent over obs-websocket rather than pasted by hand, also played on all three.
+- **The URL needs `relay`.** Without it the page connected to its default, `https://cdn.kixel.ai`, and the source
+  stayed blank and silent for all 20 s on all three systems. See
+  [guest setup](../README.md#bring-in-a-guest).
+- **macOS needs CEF already running.** If the first Browser Source since OBS started is added over obs-websocket,
+  it stays blank and silent. This happened three times out of three. The macOS results above are from OBS started
+  with a Browser Source already in its scene collection. A stuck source also played after restarting OBS. See
+  [troubleshooting](troubleshooting.md#a-browser-source-guest-is-blank).
+- **Video:** in a 90 s recording, 2,683 of 2,700 frames changed on Windows, 2,499 of 2,700 on Linux and 2,729 of
+  2,731 on macOS. The rest were single repeated frames: no recording held a picture for more than
+  two frames. The cause of the extra Linux repeats was not investigated.
+- **Audio:** the recorded tone was 440 Hz with no gaps on every system. The offset moved in steps of up to
+  about 34 ms, one 30 fps frame, and did not grow steadily.
+- **Hiding the source** closed the page's process, its connection to the relay and its video decoding. Showing
+  it again brought back picture and sound: by the first check at 8 s on Windows and Linux, and within 1 s on macOS.
+- **Linux display:** the full check ran on Xwayland. Playback, audio, hardware decode and hide/show also passed
+  with OBS as a native Wayland client. Both used a headless Weston compositor, not a desktop session.
+- **Linux packages:** only the official Ubuntu package was tested. Builds without Browser Source, or with a CEF
+  that lacks H.264, cannot use this path.
 
 ## Question
 

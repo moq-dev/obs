@@ -132,6 +132,9 @@ await obs.addSource({
 });
 ```
 
+On macOS, the first Browser Source added this way since OBS started can
+[stay blank until OBS restarts](../docs/troubleshooting.md#a-browser-source-guest-is-blank), although `addSource` succeeds.
+
 Choose the trusted watch page origin explicitly. Its JavaScript can read the relay URL and the
 optional watch `token`. OBS saves the full URL, including the token. The SDK builds
 `<page>/<project>/<broadcast>?obs=1&relay=<encoded-base>#jwt=<encoded-token>`, omitting the

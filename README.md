@@ -59,7 +59,7 @@ Finish a publishing quickstart by [checking that viewers receive the stream](#ch
 
 Always set `relay` to the relay the guest publishes to: the URL-encoded base without the project, such as `https%3A%2F%2Frelay.example.com`. Without it, `moq.watch` connects to its own default, `https://cdn.kixel.ai`, and the source stays blank for guests on any other relay. If authentication is required, append `#jwt=<URL-encoded-watch-token>` last. The fragment stays out of the HTTP request to the page server, but page scripts can read it and OBS saves the URL. Only use a page you trust and keep authenticated links private.
 
-See the [Windows Browser Source benchmark](docs/browser-source-cef-benchmark.md). Already running `obs-moq`, or working with several guests on a tight CPU budget? Try the native [MoQ Source](plugin/README.md#watch).
+Checked on stock OBS 33.0.3 on Windows, Ubuntu and macOS. On macOS, a guest added over obs-websocket can [stay blank until OBS restarts](docs/troubleshooting.md#a-browser-source-guest-is-blank). See the [results](docs/browser-source-cef-benchmark.md#obs-33-check) and the [Windows benchmark](docs/browser-source-cef-benchmark.md). Already running `obs-moq`, or working with several guests on a tight CPU budget? Try the native [MoQ Source](plugin/README.md#watch).
 
 ### Publish from stock OBS
 
