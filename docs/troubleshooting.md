@@ -130,6 +130,14 @@ These lines in **Help → Log Files** explain the rest:
 | `Unsupported audio channel count` | Publish a channel layout OBS supports (1–8 channels, such as mono or stereo). |
 | `Using CPU video delivery:` | macOS hardware decode or GPU conversion fell back to CPU for the reason shown. |
 
+## A Browser Source guest is blank
+
+A `moq.watch?obs=1` page is transparent until video arrives, so a wrong address looks like an empty source with no error.
+
+- **No `relay` in the URL:** the page connects to `https://cdn.kixel.ai`. Add `&relay=` with the relay the guest publishes to, such as `&relay=https%3A%2F%2Fcdn.moq.dev`. `@moq/obs` adds it for you.
+- **The relay is right:** compare the project and broadcast name with the publisher's, `.hang` included, then [check playback](../README.md#check-playback).
+- **Picture but no mixer meter:** tick **Control audio via OBS** in the source's properties.
+
 ## A web page cannot connect to OBS
 
 [`@moq/obs`](../js/README.md) reports why in `ConnectError.reason`:

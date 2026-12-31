@@ -121,7 +121,7 @@ that prompt lets `start()` resolve on a single-track stream.
 ### Sources
 
 To stage a remote guest in stock OBS, use a Browser Source. The equivalent manual URL is
-`https://moq.watch/anon/live/guest.hang?obs=1`. Tick **Control audio via OBS** when adding it manually.
+`https://moq.watch/anon/live/guest.hang?obs=1&relay=https%3A%2F%2Fcdn.moq.dev`. Tick **Control audio via OBS** when adding it manually.
 
 ```ts
 await obs.addSource({

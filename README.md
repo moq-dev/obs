@@ -53,11 +53,11 @@ Finish a publishing quickstart by [checking that viewers receive the stream](#ch
 
 ### Bring in a guest
 
-1. In **Sources → + → Browser**, paste `https://moq.watch/<project>/<broadcast>?obs=1`. For a guest publishing `live/guest.hang` on `https://cdn.moq.dev/anon`, use `https://moq.watch/anon/live/guest.hang?obs=1`. The page is transparent and hides playback controls.
-2. Set **Width** and **Height** to match the guest. For drag-and-drop, drag [this example link](https://moq.watch/anon/live/guest.hang?obs=1&layer-name=Guest&layer-width=1920&layer-height=1080) onto the OBS canvas. Change `layer-name`, `layer-width` and `layer-height` in your own link.
+1. In **Sources → + → Browser**, paste `https://moq.watch/<project>/<broadcast>?obs=1&relay=<URL-encoded relay>`. For a guest publishing `live/guest.hang` on `https://cdn.moq.dev/anon`, use `https://moq.watch/anon/live/guest.hang?obs=1&relay=https%3A%2F%2Fcdn.moq.dev`. The page is transparent and hides playback controls.
+2. Set **Width** and **Height** to match the guest. For drag-and-drop, drag [this example link](https://moq.watch/anon/live/guest.hang?obs=1&relay=https%3A%2F%2Fcdn.moq.dev&layer-name=Guest&layer-width=1920&layer-height=1080) onto the OBS canvas. Change `layer-name`, `layer-width` and `layer-height` in your own link.
 3. For both pasted and dropped sources, open **Properties** and tick **Control audio via OBS**. Show the source and check the guest's picture and **Audio Mixer** meter. Tick **Shutdown source when not visible** to stop pulling while hidden.
 
-For a custom relay, append `&relay=https%3A%2F%2Frelay.example.com` (the URL-encoded base without the project). If authentication is required, append `#jwt=<URL-encoded-watch-token>` last. The fragment stays out of the HTTP request to the page server, but page scripts can read it and OBS saves the URL. Only use a page you trust and keep authenticated links private.
+Always set `relay` to the relay the guest publishes to: the URL-encoded base without the project, such as `https%3A%2F%2Frelay.example.com`. Without it, `moq.watch` connects to its own default, `https://cdn.kixel.ai`, and the source stays blank for guests on any other relay. If authentication is required, append `#jwt=<URL-encoded-watch-token>` last. The fragment stays out of the HTTP request to the page server, but page scripts can read it and OBS saves the URL. Only use a page you trust and keep authenticated links private.
 
 See the [Windows Browser Source benchmark](docs/browser-source-cef-benchmark.md). Already running `obs-moq`, or working with several guests on a tight CPU budget? Try the native [MoQ Source](plugin/README.md#watch).
 
@@ -123,7 +123,7 @@ OBS 33+ can encode several resolutions and send them over one Enhanced-RTMP conn
 
 OBS showing a live stream only proves that OBS is sending. While it streams, check from the viewer's side:
 
-- **Browser:** open `https://moq.watch/anon/obs-CHANGE-ME.hang`. This works for the public relay only.
+- **Browser:** open `https://moq.watch/anon/obs-CHANGE-ME.hang?relay=https%3A%2F%2Fcdn.moq.dev`. For another relay, set `relay` to its URL-encoded address without the project.
 - **Terminal:** print the catalog, which lists the video and audio tracks:
 
   ```sh
