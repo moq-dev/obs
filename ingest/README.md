@@ -180,11 +180,25 @@ unset key
 
 Paste the successful JSON into **Settings → Stream → Enable Multitrack Video → Enable Config Override → Config Override (JSON)**. OBS saves and logs custom overrides, so never paste a configuration containing credentials. Fetch a fresh configuration after changing the encoder, resolution, frame rate or bandwidth settings.
 
+#### HEVC and AV1 (experimental)
+
+The built-in generator only produces H.264. OBS 33.0.0 on Linux also publishes three HEVC or AV1 renditions through a Custom Config Override. Both codecs passed playback and promotion to a second `moq-ingest` on a Radeon RX 9070 and Intel Arrow Lake-S graphics. In each `encoder_configurations` entry of the H.264 override, change `type` and keep the other settings, including `"profile": "Main"`:
+
+| Codec | `type` |
+| --- | --- |
+| HEVC | `hevc_ffmpeg_vaapi_tex` |
+| AV1 | `av1_ffmpeg_vaapi_tex` |
+
+- **Every failover target must accept the codec.** Promoting an H.264-only RTMP server leaves viewers with audio and no video, while `GET /v1/streams` still reports the target as `connected` with no drops. Keep H.264 if any standby is H.264-only.
+- Use AV1 widths divisible by 8, such as 848×480. The RX 9070 encoded 852×480 as 856×480 with a dark strip on the right edge.
+
 #### Check every rendition
 
-Both setup paths and live promotion to a second `moq-ingest` were [verified with OBS 33.0.0 and 33.0.3](https://github.com/moq-dev/obs/pull/226) on Linux with Intel VAAPI (`ffmpeg_vaapi_tex`) and x264 (`obs_x264`). Before production, smoke-test unverified encoders on your target hardware—NVENC on Linux (`obs_nvenc_h264_tex`), Windows AMD AMF (`h264_texture_amf`), macOS Apple Silicon VideoToolbox (`com.apple.videotoolbox.videoencoder.ave.avc`) or Linux AMD VAAPI—and fall back to `obs_x264` via `config_webhook_url` or Custom Config Override if the encoder and driver are incompatible.
+Both setup paths and live promotion to a second `moq-ingest` were [verified with OBS 33.0.0 and 33.0.3](https://github.com/moq-dev/obs/pull/226) on Linux with Intel VAAPI (`ffmpeg_vaapi_tex`) and x264 (`obs_x264`). Before production, smoke-test unverified encoders on your target hardware—NVENC on Linux (`obs_nvenc_h264_tex`), Windows AMD AMF (`h264_texture_amf`) or macOS Apple Silicon VideoToolbox (`com.apple.videotoolbox.videoencoder.ave.avc`)—and fall back to `obs_x264` via `config_webhook_url` or Custom Config Override if the encoder and driver are incompatible.
 
 On Windows 11, [both setup paths and live promotion passed](https://github.com/moq-dev/obs/pull/238) with OBS 33.0.3 and three H.264 renditions on NVIDIA NVENC (`obs_nvenc_h264_tex`, GeForce RTX 5060 Ti, driver 621.14) and Intel QSV (`obs_qsv11_v2`, Core Ultra 7 260K integrated graphics, driver 32.0.101.9033). NVENC keeps OBS's default `multipass: "qres"` because disabling it saved no more than a fraction of a frame of latency. On a PC with both GPUs, see [how to choose QSV](../docs/troubleshooting.md#enhanced-broadcasting-on-windows-uses-nvenc-instead-of-intel-qsv-or-logs-qsv-failed-to-load).
+
+On Linux, [both setup paths and live promotion also passed](https://github.com/moq-dev/obs/pull/242) with OBS 33.0.0 and three H.264 renditions on AMD VAAPI (`ffmpeg_vaapi_tex`, Radeon RX 9070, Mesa 26.0.8). On a PC with two GPUs, [set `vaapi_device`](../docs/troubleshooting.md#enhanced-broadcasting-on-linux-uses-the-wrong-gpu) so OBS encodes on the GPU it renders with.
 
 Start streaming a moving scene with audio. In the OBS log, check the encoder, CBR bitrate and keyframe interval for each video track. At 30 fps the built-in two-second interval is 60 frames. With the 1080p example above, expect 1920×1080, 1280×720 and 852×480 plus stereo AAC.
 
@@ -201,6 +215,8 @@ moq --connect "$MOQ_URL" --broadcast "$BROADCAST" export ts |
 ```
 
 Use one output per expected track so each has its own frame limit, even when the tracks start at different times. Naming each stream makes FFmpeg fail if one is missing. When FFmpeg exits at its frame limits, `moq` may report a broken pipe. Also watch for motion in each rendition since black frames can decode successfully.
+
+For AV1, replace `export ts` with `export fmp4` because the TS export rejects AV1. The catalog lists no dimensions for AV1 renditions, so read them with `ffprobe`.
 
 To check [break-glass promotion](#break-glass--admin-api) through a second `moq-ingest`, start the export against its fresh standby broadcast **before** promoting it. A later join can miss errors in the first group. Check its catalog once live. For an RTMP provider, use its own playback instead. In either case, confirm the original stream ID in `GET /v1/streams` stays the same.
 

@@ -225,9 +225,20 @@ Do not select the Intel GPU by editing `AdapterIdx` in `user.ini`. With another 
 
 Check the OBS log for the OpenGL adapter and each VAAPI encoder's device. OBS needs access to the render node (such as `/dev/dri/renderD128`) and a GPU-backed display for texture sharing. On a software-rendered display (`llvmpipe`), OBS can switch from `ffmpeg_vaapi_tex` to `ffmpeg_vaapi` and still encode multiple tracks in hardware. Check the picture on [every rendition](../ingest/README.md#check-every-rendition). To isolate the GPU path, try the [x264 Config Override](../ingest/README.md#custom-service-and-one-time-configuration).
 
+### Enhanced Broadcasting on Linux uses the wrong GPU
+
+Without `vaapi_device`, OBS encodes on the lowest-numbered render node that supports the codec, even when it renders on another GPU. The log then shows `Failed to import VA surface texture` and `Falling back to ffmpeg_vaapi encoder`. The stream still works, but OBS copies every frame between GPUs through system memory.
+
+1. Run `ls -l /dev/dri/by-path` and match the PCI address from `lspci` to find the node for the GPU named in the log's `Loading up OpenGL on adapter` line.
+2. Add `"vaapi_device": "/dev/dri/renderD129"` (your node) to the `settings` of every `encoder_configurations` entry in the Config Override.
+3. For a listed service, return the same setting from [`config_webhook_url`](../ingest/README.md#obs-studio-33-enhanced-broadcasting). OBS does not send its render nodes, so the built-in configuration cannot choose one.
+4. Check that each encoder's `device:` line in the log names your node.
+
 ### Enhanced Broadcasting failover drops renditions
 
 RTMP(S) failover targets must support Enhanced-RTMP multitrack. The splitter replays each track’s sequence header and forwards all renditions verbatim. Check the destination’s multitrack support before promoting a standby.
+
+If viewers hear audio but see no video after promotion, the destination probably does not support the stream's codec. This happens when [HEVC or AV1](../ingest/README.md#hevc-and-av1-experimental) reaches an H.264-only server, and `moq-ingest` still reports the target as `connected`. Publish H.264 instead.
 
 ### The encoder is rejected
 
