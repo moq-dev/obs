@@ -2708,6 +2708,119 @@ void TestLifecycle()
 	}
 	report("hidden setting toggle resumes warm session");
 
+	// Visibility can re-enter while the pause blank has released the source lock. The
+	// resume must supersede the outer pause before it writes a stale hidden status.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		obs_data_set_bool(&g_settings, "pause_when_hidden", true);
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		const int frames = g_output_frames;
+		g_on_blank = [&] {
+			g_info.show(source);
+		};
+		g_info.hide(source);
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			CHECK(ctx->status != "Paused (hidden)");
+			CHECK(moq_source_should_pull(*ctx));
+		}
+		CHECK(publisher.WriteUntil([&] {
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			return g_output_frames > frames && ctx->connection && ctx->connection->video &&
+			       ctx->connection->audio;
+		}));
+		CHECK(!g_on_blank);
+		destroySource(source);
+	}
+	report("show during pause blank supersedes hidden status");
+
+	// A failure's blank can likewise be re-entered by hide. The hide wins and must
+	// prevent the failed connection from arming a reconnect timer or retry label.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		obs_data_set_bool(&g_settings, "pause_when_hidden", true);
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		const auto error = moq::Error::kTransport{"paused failure"};
+		g_on_blank = [&] {
+			g_info.hide(source);
+		};
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			moq_source_fail_locked(ctx, error);
+			CHECK(ctx->status == "Paused (hidden)");
+			CHECK(ctx->reconnect.due == Clock::time_point::max());
+		}
+		CHECK(!g_on_blank);
+		destroySource(source);
+	}
+	report("hide during failure blank suppresses reconnect");
+
+	// Catalog errors retain their warm-session retry while a re-entrant hide wins the
+	// status update. This keeps the catalog current for the next show without claiming
+	// that hidden media is being pulled.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		obs_data_set_bool(&g_settings, "pause_when_hidden", true);
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		std::shared_ptr<Connection> conn;
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			conn = ctx->connection;
+		}
+		const auto error = moq::Error::kTransport{"catalog paused"};
+		g_on_blank = [&] {
+			g_info.hide(source);
+		};
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			moq_source_on_catalog(ctx, conn, moq::unexpected(error));
+			CHECK(ctx->status == "Paused (hidden)");
+			CHECK(conn->retry_catalog.due != Clock::time_point::max());
+		}
+		CHECK(!g_on_blank);
+		conn.reset();
+		destroySource(source);
+	}
+	report("hide during catalog blank preserves warm retry");
+
+	// Showing while an explicit reconnect blanks a hidden source whose URL was cleared
+	// must leave the visible source disconnected, rather than restoring the hidden label.
+	{
+		TestRelay relay;
+		reset(relay.Url());
+		obs_data_set_bool(&g_settings, "pause_when_hidden", true);
+		Publisher publisher(relay, "obs/test");
+		void *source = createSource();
+		CHECK(publisher.WriteUntil([] { return g_output_frames > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		g_info.hide(source);
+		{
+			std::lock_guard<std::mutex> lock(ctx->mutex);
+			ctx->url.clear();
+			g_on_blank = [&] {
+				g_info.show(source);
+			};
+			moq_source_reconnect(ctx);
+			CHECK(ctx->status == "Disconnected");
+			CHECK(!ctx->connection);
+		}
+		CHECK(!g_on_blank);
+		destroySource(source);
+	}
+	report("show during cleared reconnect reports disconnected");
+
 	// A session failure while paused does not redial until the next show.
 	{
 		TestRelay relay;
@@ -2723,6 +2836,7 @@ void TestLifecycle()
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			moq_source_fail_locked(ctx, moq::Error::kInternal{"paused failure"});
 			CHECK(!ctx->connection);
+			CHECK(ctx->status == "Paused (hidden)");
 		}
 		CHECK(relay.Accepted() == accepted);
 		g_output_frames = 0;

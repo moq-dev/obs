@@ -583,7 +583,8 @@ static void moq_source_fail_locked(moq_source *ctx, const moq::Error &error, boo
 	moq_source_blank_video(ctx);
 	if (ctx->generation != generation)
 		return;
-	moq_source_status(ctx, error.to_string() + (retry ? " (retrying…)" : ""));
+	moq_source_status(ctx, !moq_source_should_pull(*ctx) ? (ctx->url.empty() ? "Disconnected" : "Paused (hidden)")
+							     : error.to_string() + (retry ? " (retrying…)" : ""));
 	if (retry) {
 		ctx->reconnect.schedule();
 		moq_source_arm(ctx);
@@ -803,7 +804,7 @@ static void moq_source_on_state(struct moq_source *ctx, const std::shared_ptr<Co
 					       : "Connected (waiting for broadcast)");
 	} else if (std::holds_alternative<moq::ConnectionPhase::kDisconnected>(phase) ||
 		   std::holds_alternative<moq::ConnectionPhase::kConnecting>(phase)) {
-		moq_source_status(ctx, "Connecting…");
+		moq_source_status(ctx, moq_source_should_pull(*ctx) ? "Connecting…" : "Paused (hidden)");
 	}
 
 	moq_source_watch_state(ctx, conn);
@@ -866,13 +867,15 @@ static void moq_source_on_catalog(struct moq_source *ctx, const std::shared_ptr<
 		conn->retry_video = {};
 		moq_source_clear_video_locked(ctx);
 		moq_source_clear_audio_locked(ctx);
+		const auto generation = ctx->generation;
 		moq_source_blank_video(ctx);
 		if (ctx->connection != conn)
 			return;
-		moq_source_status(ctx, "Catalog: " + error.to_string());
 		if (!moq::error_is_auth(error))
 			conn->retry_catalog.schedule();
 		moq_source_arm(ctx);
+		if (ctx->generation == generation && moq_source_should_pull(*ctx))
+			moq_source_status(ctx, "Catalog: " + error.to_string());
 		return;
 	}
 
@@ -1877,6 +1880,7 @@ static void moq_source_clear_audio_locked(struct moq_source *ctx)
 
 static void moq_source_pause_locked(moq_source *ctx)
 {
+	++ctx->generation;
 	ctx->reconnect = {};
 	if (ctx->connection && !ctx->connection->session) {
 		moq_source_disconnect_locked(ctx);
@@ -1909,11 +1913,12 @@ static void moq_source_pause_locked(moq_source *ctx)
 	moq_source_blank_video(ctx);
 	if (ctx->generation != generation)
 		return;
-	moq_source_status(ctx, ctx->connection && ctx->connection->session ? "Paused (hidden)" : "Disconnected");
+	moq_source_status(ctx, ctx->url.empty() ? "Disconnected" : "Paused (hidden)");
 }
 
 static void moq_source_resume_locked(moq_source *ctx)
 {
+	++ctx->generation;
 	if (auto conn = ctx->connection) {
 		if (conn->catalog_snapshot) {
 			moq_source_status(ctx, "Connected (waiting for broadcast)");
@@ -1932,6 +1937,8 @@ static void moq_source_resume_locked(moq_source *ctx)
 		}
 	} else if (!ctx->url.empty()) {
 		moq_source_reconnect(ctx);
+	} else {
+		moq_source_status(ctx, "Disconnected");
 	}
 }
 
