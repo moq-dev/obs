@@ -87,6 +87,9 @@ path cannot contain whitespace or empty slash-separated segments.
 
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
 and native MoQ sources need the [MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install).
+MoQ relay and RTMP(S) server URL strings reject whitespace, backslashes, empty userinfo and fragments
+before any OBS request. Use an encrypted scheme for URL userinfo. RTMP(S) server paths can end with
+one slash, as in `rtmps://live.cloudflare.com:443/live/`, but cannot contain `//`.
 
 A WHIP destination (`{ kind: "whip", url, token? }`) also works with stock OBS and configures its
 built-in `whip_custom` service. Use HTTPS for remote endpoints. Loopback `http://localhost`,
@@ -158,6 +161,10 @@ Browser Sources default to `width: 1920`, `height: 1080` (each an integer from 8
 `rerouteAudio: true` for mixer audio and `shutdown: true` to stop playback when hidden.
 OBS must include Browser Source support. Omitting `kind` or passing `kind: "moq"` always
 selects the native plugin, even when it is missing.
+
+On macOS with OBS 33.1.0, start with the main window shown to keep mixer audio and avoid a
+[crash on quit](../docs/troubleshooting.md#obs-crashes-on-quit-with-browser-source-audio).
+If you need to start minimized to the system tray, `rerouteAudio: false` sends guest audio to the system output instead.
 
 `Source.scene` accepts the `"program"` and `"preview"` targets, or `{ name: string }` for a literal
 scene name. The object form lets a scene literally named `program` or `preview` be addressed and

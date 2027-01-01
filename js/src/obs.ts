@@ -1252,13 +1252,20 @@ function browserSettings(source: BrowserSource) {
 	return { url, width, height, reroute_audio: rerouteAudio, shutdown };
 }
 
+function parseEndpoint(value: string | URL, field: "relay" | "RTMP server"): URL {
+	const raw = String(value);
+	if (/[\s\\\u0085]/.test(raw)) throw new RangeError(`${field} URL must not contain whitespace or backslashes`);
+	const url = URL.parse(raw);
+	if (!url) throw new RangeError(`invalid ${field} URL: expected an absolute URL`);
+	// Parsers drop empty userinfo, and special schemes also tolerate missing or extra slashes.
+	if (url.hostname && !url.username && !url.password && /^[^:]+:\/*:?@/.test(raw))
+		throw new RangeError(`${field} URL must not contain empty userinfo`);
+	if (url.href.includes("#")) throw new RangeError(`${field} URL must not include a fragment`);
+	return url;
+}
+
 function validateRelayUrl(relay: string | URL, token: string | undefined) {
-	let url: URL;
-	try {
-		url = new URL(relay);
-	} catch {
-		throw new RangeError("invalid relay URL: expected an absolute URL");
-	}
+	const url = parseEndpoint(relay, "relay");
 	if (!RELAY_SCHEMES.includes(url.protocol)) throw new RangeError(`unsupported relay URL scheme: ${url.protocol}`);
 	if (NETWORK_RELAY_SCHEMES.includes(url.protocol) && url.hostname === "") {
 		throw new RangeError("relay URL must include a hostname");
@@ -1306,17 +1313,14 @@ function validateBroadcast(broadcast: string) {
 }
 
 function validateRtmpServer(server: string | URL) {
-	let url: URL;
-	try {
-		url = new URL(server);
-	} catch {
-		throw new RangeError("invalid RTMP server URL: expected an absolute URL");
-	}
+	const url = parseEndpoint(server, "RTMP server");
 	if (url.protocol !== "rtmp:" && url.protocol !== "rtmps:") {
 		throw new RangeError("RTMP server URL must use rtmp: or rtmps:");
 	}
 	if (url.hostname === "") throw new RangeError("RTMP server URL must include a hostname");
-	if (url.href.includes("#")) throw new RangeError("RTMP server URL must not include a fragment");
+	if (url.protocol === "rtmp:" && (url.username || url.password))
+		throw new RangeError("cleartext RTMP server URL must not contain userinfo");
+	if (url.pathname.includes("//")) throw new RangeError("RTMP server URL must not contain empty path segments");
 }
 
 function validateWhipUrl(value: string | URL, token: string | undefined) {

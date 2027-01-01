@@ -1604,7 +1604,11 @@ fn check_config_exits_without_binding_and_checks_standby() {
 	for (url, error) in [
 		("rtmp://localhost/app/{stream_key}", None),
 		("rtmp://localhost/app", Some("RTMP target URL must specify")),
-		("bad url", Some("relative URL")),
+		("relative", Some("relative URL")),
+		(
+			"rtmp://localhost/app/key ",
+			Some("target URL must not contain whitespace"),
+		),
 	] {
 		std::fs::write(
 			&path,

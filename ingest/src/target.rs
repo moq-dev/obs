@@ -1,9 +1,9 @@
 //! Destination target specifications, redaction, and runtime health states.
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
-
-use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -12,6 +12,31 @@ use url::Url;
 pub(crate) enum TargetJsonError {
 	Schema(&'static str),
 	Url,
+}
+
+pub(crate) fn parse_target_url(raw: &str) -> anyhow::Result<Url> {
+	anyhow::ensure!(
+		!raw.chars().any(char::is_whitespace) && !raw.contains('\\'),
+		"target URL must not contain whitespace or backslashes"
+	);
+	// The URL parser discards empty userinfo. Let it distinguish authority from path/query @ signs.
+	let userinfo = Cell::new(false);
+	let url = Url::options()
+		.syntax_violation_callback(Some(&|violation| {
+			if violation == url::SyntaxViolation::EmbeddedCredentials {
+				userinfo.set(true);
+			}
+		}))
+		.parse(raw)?;
+	anyhow::ensure!(
+		!userinfo.get() || !url.username().is_empty() || url.password().is_some(),
+		"target URL must not contain empty userinfo"
+	);
+	Ok(url)
+}
+
+fn deserialize_target_url<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Url, D::Error> {
+	parse_target_url(&String::deserialize(de)?).map_err(serde::de::Error::custom)
 }
 
 /// API errors can include known field names, never user-supplied keys or values.
@@ -34,7 +59,7 @@ pub(crate) fn parse_target_json(value: &serde_json::Value) -> Result<TargetSpec,
 		Some(v) => TargetRole::deserialize(v).map_err(|_| Schema("role (expected active or standby)"))?,
 	};
 	// Check the schema before parsing the URL, even when both are wrong.
-	let url = || Url::parse(string("url")?).map_err(|_| InvalidUrl);
+	let url = || parse_target_url(string("url")?).map_err(|_| InvalidUrl);
 	let destination = match string("kind")? {
 		"moq" => {
 			if object.get("stream_key").is_some_and(|value| !value.is_null()) {
@@ -84,6 +109,7 @@ pub enum Destination {
 	/// Convert RTMP -> MoQ locally and publish over QUIC/WebTransport to a MoQ relay.
 	Moq {
 		/// Relay connect URL, e.g. `https://cdn.kixel.ai/<project>?jwt=<token>`.
+		#[serde(deserialize_with = "deserialize_target_url")]
 		url: Url,
 		/// Broadcast path within the relay session (empty string if encoded in `url`).
 		#[serde(default)]
@@ -93,6 +119,7 @@ pub enum Destination {
 	Rtmp {
 		/// Remote RTMP(S) URL: either `rtmps://host/<app>` (with `stream_key` set) or
 		/// `rtmps://host/<app>/<stream_key>` (including any query like `?priority=1`).
+		#[serde(deserialize_with = "deserialize_target_url")]
 		url: Url,
 		/// Explicit stream key; when set, it must be nonblank and `url` must end at the single
 		/// `/<app>` segment. Omit it to embed the key in `url`.
@@ -108,6 +135,40 @@ fn clean_url(url: &Url) -> Url {
 	let _ = clean.set_username("");
 	let _ = clean.set_password(None);
 	clean
+}
+
+fn is_jwt(key: &str) -> bool {
+	key.replace(['\t', '\r', '\n'], "").eq_ignore_ascii_case("jwt")
+}
+
+fn split_target(target: &str) -> (&str, url::form_urlencoded::Parse<'_>) {
+	let (path, query) = target.split_once('?').unwrap_or((target, ""));
+	(path, url::form_urlencoded::parse(query.as_bytes()))
+}
+
+fn same_moq_endpoint(a: &Url, b: &Url) -> bool {
+	if a.scheme() != b.scheme() {
+		return false;
+	}
+	if a.scheme() == "unix" {
+		// SETUP carries the first decoded path parameter, including its own query.
+		let x = moq_net::setup::target(a).unwrap_or_default();
+		let y = moq_net::setup::target(b).unwrap_or_default();
+		let (path_a, query_a) = split_target(&x);
+		let (path_b, query_b) = split_target(&y);
+		return a.path() == b.path()
+			&& path_a.trim_end_matches('/') == path_b.trim_end_matches('/')
+			&& query_a
+				.filter(|(key, _)| !is_jwt(key))
+				.eq(query_b.filter(|(key, _)| !is_jwt(key)));
+	}
+	let port = |url: &Url| match url.scheme() {
+		"moqt" | "moql" => Some(url.port().unwrap_or(443)),
+		_ => url.port(),
+	};
+	// The parser lowercases hosts only for HTTP and WebSocket schemes.
+	let host = |url: &Url| url.host_str().map(str::to_ascii_lowercase);
+	host(a) == host(b) && port(a) == port(b) && a.path().trim_end_matches('/') == b.path().trim_end_matches('/')
 }
 
 impl Destination {
@@ -151,7 +212,7 @@ impl Destination {
 	pub(crate) fn same_publisher(&self, other: &Self) -> bool {
 		match (self, other) {
 			(Self::Moq { url: a, broadcast: x }, Self::Moq { url: b, broadcast: y }) => {
-				x == y && clean_url(a).as_str().trim_end_matches('/') == clean_url(b).as_str().trim_end_matches('/')
+				x == y && same_moq_endpoint(a, b)
 			}
 			(Self::Rtmp { .. }, Self::Rtmp { .. }) => {
 				let (Ok((a, x)), Ok((b, y))) = (self.resolve_rtmp(), other.resolve_rtmp()) else {
@@ -187,16 +248,15 @@ impl Destination {
 			}
 			_ => anyhow::bail!("unsupported MoQ target URL scheme"),
 		}
-		// Unix sockets use the first form-decoded path as the request target.
+		anyhow::ensure!(url.fragment().is_none(), "MoQ target URL must not include a fragment");
 		let path;
 		let pairs = if url.scheme() == "unix" {
-			path = url.query_pairs().find(|(key, _)| key == "path").map(|(_, value)| value);
-			let query = path.as_deref().and_then(|p| p.split_once('?')).map_or("", |(_, q)| q);
-			url::form_urlencoded::parse(query.as_bytes())
+			path = moq_net::setup::target(url).unwrap_or_default();
+			split_target(&path).1
 		} else {
 			url.query_pairs()
 		};
-		let mut tokens = pairs.filter(|(key, _)| key == "jwt");
+		let mut tokens = pairs.filter(|(key, _)| is_jwt(key));
 		let token = tokens.next();
 		anyhow::ensure!(
 			token.as_ref().is_none_or(|(_, value)| !value.contains('\0')) && tokens.next().is_none(),
@@ -222,6 +282,11 @@ impl Destination {
 		);
 		anyhow::ensure!(url.has_host(), "RTMP target URL must include a host");
 		anyhow::ensure!(url.fragment().is_none(), "RTMP target URL must not include a fragment");
+		anyhow::ensure!(
+			url.scheme() == "rtmps" || (url.username().is_empty() && url.password().is_none()),
+			"RTMP target URL must use rtmps:// when carrying userinfo"
+		);
+		let path = url.path().strip_prefix('/').unwrap_or_default();
 		if let Some(key) = stream_key.as_deref() {
 			anyhow::ensure!(
 				!key.trim().is_empty(),
@@ -231,25 +296,24 @@ impl Destination {
 				url.query().is_none(),
 				"RTMP target URL must not include a query string when stream_key is set; append query parameters to stream_key instead"
 			);
-			let mut dial = url.clone();
-			let app = dial.path().trim_matches('/').to_string();
+			let app = path.strip_suffix('/').unwrap_or(path);
 			anyhow::ensure!(!app.is_empty(), "RTMP target URL must include an app segment");
 			anyhow::ensure!(
 				!app.contains('/'),
 				"RTMP target URL must be rtmp[s]://host/<app> with a single app segment when stream_key is set"
 			);
-			dial.set_path(&app);
+			let mut dial = url.clone();
+			dial.set_path(app);
 			return Ok((dial, key.to_string()));
 		}
 
 		// Split `rtmp[s]://host[:port]/<app>/<stream_key>[?query]`.
-		let trimmed = url.path().trim_matches('/');
-		let Some((app, key_path)) = trimmed.split_once('/') else {
+		let Some((app, key_path)) = path.split_once('/') else {
 			anyhow::bail!("RTMP target URL must specify /<app>/<stream_key> or set stream_key");
 		};
 		anyhow::ensure!(
-			!app.is_empty() && !key_path.is_empty(),
-			"RTMP target URL must include a non-empty app and stream key"
+			!app.is_empty() && !key_path.split('/').any(str::is_empty),
+			"RTMP target URL must not contain empty path segments"
 		);
 		let full_key = match url.query() {
 			Some(q) if !q.is_empty() => format!("{key_path}?{q}"),
@@ -300,7 +364,7 @@ impl TryFrom<RawTargetSpec> for TargetSpec {
 	type Error = String;
 
 	fn try_from(raw: RawTargetSpec) -> Result<Self, Self::Error> {
-		let url = Url::parse(&raw.url).map_err(|err| format!("invalid target url: {err}"))?;
+		let url = parse_target_url(&raw.url).map_err(|err| format!("invalid target url: {err}"))?;
 		let destination = match raw.kind.as_str() {
 			"moq" => {
 				if raw.stream_key.is_some() {

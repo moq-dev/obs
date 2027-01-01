@@ -34,7 +34,11 @@ async fn invalid_config_fails_before_binding_listeners() {
 			"kind='rtmp', url='rtmp://host/app/key', broadcast=''",
 			"broadcast is only valid for kind = \"moq\"",
 		),
-		("kind='rtmp', url='bad url'", "relative URL"),
+		("kind='rtmp', url='relative'", "relative URL"),
+		(
+			"kind='moq', url=' https://relay'",
+			"target URL must not contain whitespace",
+		),
 		(
 			"kind='rtmp', url='rtmp:///app/key'",
 			"RTMP target URL must include a host",

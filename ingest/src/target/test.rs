@@ -62,6 +62,7 @@ fn validates_jwt_in_unix_request_path() {
 		"%2F%3Fjwt%3Done%26jwt%3Dtwo",
 		"%2F%3Fjwt%3D%00secret",
 		"%2F%3Fx%3D%23%26%256Awt%3D%2500",
+		"%2F%3Fjwt%3Done%26J%2509Wt%3Dtwo",
 	] {
 		let destination = Destination::Moq {
 			url: Url::parse(&format!("unix:///run/moq.sock?path={path}")).unwrap(),
@@ -76,12 +77,15 @@ fn validates_jwt_in_unix_request_path() {
 	valid.resolve_moq().unwrap();
 }
 
-#[test]
-fn publisher_identity_ignores_credentials_but_keeps_the_route() {
-	let moq = |url: &str, broadcast: &str| Destination::Moq {
+fn moq(url: &str, broadcast: &str) -> Destination {
+	Destination::Moq {
 		url: Url::parse(url).unwrap(),
 		broadcast: broadcast.into(),
-	};
+	}
+}
+
+#[test]
+fn publisher_identity_ignores_credentials_but_keeps_the_route() {
 	let old = moq("https://user:pass@relay:443/project/?jwt=old", "cam");
 	assert!(old.same_publisher(&moq("https://relay/project?jwt=new", "cam")));
 	assert!(!old.same_publisher(&moq("https://relay/project", "other")));
@@ -256,18 +260,115 @@ use proptest::prelude::*;
 
 proptest! {
 	#![proptest_config(crate::test::cases())]
+
+	#[test]
+	fn raw_target_urls_reject_lossy_parsing(
+		space in prop::sample::select(vec![' ', '\n', '\r', '\t', '\u{85}', '\u{a0}', '\u{3000}', '\\']),
+		app in "[a-z]{1,12}",
+	) {
+		for (kind, scheme) in [("moq", "https"), ("rtmp", "rtmps")] {
+			for url in [
+				format!("{space}{scheme}://relay/{app}/key"),
+				format!("{scheme}://relay/{app}{space}/key"),
+				format!("{scheme}://relay/{app}/key{space}"),
+				format!("{scheme}://@relay/{app}/key"),
+				format!("{scheme}://:@relay/{app}/key"),
+			] {
+				let raw = serde_json::json!({"id":"out","kind":kind,"url":url});
+				prop_assert_eq!(parse_target_json(&raw), Err(TargetJsonError::Url));
+				prop_assert!(serde_json::from_value::<TargetSpec>(raw.clone()).is_err());
+				prop_assert!(serde_json::from_value::<Destination>(raw.clone()).is_err());
+				let template = serde_json::from_value(raw).unwrap();
+				prop_assert!(crate::router::expand_static_target(&template, &app, "key").is_err());
+			}
+			let template = serde_json::from_value(serde_json::json!({
+				"id":"out", "kind":kind, "url":format!("{scheme}://relay/{{app}}/key")
+			})).unwrap();
+			let invalid = format!("{app}{space}");
+			prop_assert!(crate::router::expand_static_target(&template, &invalid, "key").is_err());
+		}
+	}
+
+	#[test]
+	fn moq_rejects_fragments_and_disguised_credentials(
+		key in "(j|J|%6a)(%09|%0D|%0a)*(w|W|%57)(%09|%0D|%0a)*(T|%74)",
+		value in "[a-z]{0,12}",
+	) {
+		for url in [
+			format!("https://relay/live#{value}"),
+			format!("http://relay/live?{key}={value}"),
+			format!("ws://relay/live?{key}={value}"),
+			format!("tcp://relay:443/live?{key}={value}"),
+			format!("https://relay/live?jwt=old&{key}={value}"),
+			format!("https://relay/live?{key}=%00{value}"),
+		] {
+			prop_assert!(moq(&url, "cam").resolve_moq().is_err(), "{}", url);
+		}
+	}
+
+	#[test]
+	fn rtmp_preserves_provider_paths_and_rejects_empty_segments(app in "[a-z]{1,12}", key in "[a-z]{1,12}") {
+		let base = format!("rtmps://user:pass@relay/{app}");
+		let explicit = rtmp(&format!("{base}/"), Some(&key));
+		let embedded = rtmp(&format!("{base}/{key}"), None);
+		prop_assert_eq!(explicit.resolve_rtmp().unwrap(), embedded.resolve_rtmp().unwrap());
+		prop_assert!(explicit.same_publisher(&embedded));
+		for url in [format!("rtmp://user@relay/{app}"), format!("rtmp://:pass@relay/{app}"), format!("rtmps://relay//{app}")] {
+			prop_assert!(rtmp(&url, Some(&key)).resolve_rtmp().is_err());
+			let embedded = format!("{url}/{key}");
+			prop_assert!(rtmp(&embedded, None).resolve_rtmp().is_err());
+		}
+		let extra = format!("{base}//");
+		prop_assert!(rtmp(&extra, Some(&key)).resolve_rtmp().is_err());
+		for url in [format!("{base}//{key}"), format!("{base}/{key}//more"), format!("{base}/{key}/")] {
+			prop_assert!(rtmp(&url, None).resolve_rtmp().is_err());
+		}
+	}
+
+	#[test]
+	fn moq_publisher_identity_tracks_route_not_credentials(
+		room in "[a-z]{1,12}", token in crate::test::secret(), port in 444..=u16::MAX,
+	) {
+		for scheme in ["moqt", "moql"] {
+			let old = moq(&format!("{scheme}://user:pass@relay:443/{room}/?jwt=old"), "cam");
+			let rotated = moq(&format!("{scheme}://Relay/{room}?jwt={token}"), "cam");
+			let other = moq(&format!("{scheme}://relay:{port}/{room}"), "cam");
+			prop_assert!(old.same_publisher(&rotated) && rotated.same_publisher(&old));
+			prop_assert!(!old.same_publisher(&other));
+		}
+		let old = moq(&format!("unix:///a.sock?path=%2F{room}%3Fjwt%3Dold"), "cam");
+		let rotated = moq(&format!("unix:///a.sock?path=/{room}?j%2509WT={token}&path=ignored"), "cam");
+		let anonymous = moq(&format!("unix:///a.sock?path={room}"), "cam");
+		prop_assert!(old.same_publisher(&rotated) && rotated.same_publisher(&anonymous) && old.same_publisher(&anonymous));
+		for url in [
+			format!("unix:///b.sock?path=/{room}"),
+			format!("unix:///a.sock?path=/{room}2"),
+			format!("unix:///a.sock?path=/{room}?route=2"),
+		] {
+			prop_assert!(!old.same_publisher(&moq(&url, "cam")));
+		}
+	}
+
 	#[test]
 	fn endpoint_and_admin_view_hide_credentials(
 		secret in crate::test::secret(),
 		app in "[a-z]{1,12}",
-		prefix in "[a-z/]{0,16}",
+		prefix in "([a-z]{1,4}/){0,4}",
 	) {
 		let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
 		let host = format!("{secret}:{secret}@example.org");
+		// Rejected endpoints still need safe diagnostics.
+		for invalid in [
+			moq(&format!("https://{host}/{app}#{secret}"), "public"),
+			rtmp(&format!("rtmp://{host}/{app}"), Some(&secret)),
+			rtmp(&format!("rtmps://{host}/{app}//{secret}"), None),
+		] {
+			prop_assert!(!invalid.redacted_endpoint().contains(&secret));
+		}
 		for destination in [
-			Destination::Moq { url: format!("https://{host}/{app}?jwt={secret}#{secret}").parse().unwrap(), broadcast: "public".into() },
+			Destination::Moq { url: format!("https://{host}/{app}?jwt={secret}").parse().unwrap(), broadcast: "public".into() },
 			Destination::Rtmp { url: format!("rtmps://{host}/{app}/{prefix}{secret}?key={secret}").parse().unwrap(), stream_key: None },
-			Destination::Rtmp { url: format!("rtmp://{host}/{app}").parse().unwrap(), stream_key: Some(secret.clone()) },
+			Destination::Rtmp { url: format!("rtmps://{host}/{app}").parse().unwrap(), stream_key: Some(secret.clone()) },
 		] {
 			let spec = TargetSpec { id: "out".into(), group: None, role: TargetRole::Active, destination };
 			let raw = serde_json::to_value(&spec).unwrap();

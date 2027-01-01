@@ -399,6 +399,20 @@ test("puts an RTMP destination in the profile with one rendition", async () => {
 	client.close();
 });
 
+test("passes provider slashes and secure RTMP userinfo to OBS unchanged", async () => {
+	obs({ plugin: false });
+	const client = await connect();
+	for (const server of [
+		"rtmps://live.cloudflare.com:443/live/",
+		"rtmps://user:pass@live.example/app",
+		"rtmp://live.example/@app",
+	]) {
+		await client.configure({ destination: { kind: "rtmp", server, key: "key" } });
+		expect(fake.service).toMatchObject({ settings: { server } });
+	}
+	client.close();
+});
+
 test("puts a WHIP destination in stock OBS and owns its audio encoder", async () => {
 	obs({ plugin: false });
 	const client = await connect();
@@ -1612,7 +1626,7 @@ test("rejects a URL it cannot parse before touching OBS", async () => {
 test("names a source without a broadcast after the relay host alone", async () => {
 	obs();
 	const client = await connect();
-	await client.addSource({ url: "https://user:pass@relay.example:4443/secret/path?foo=abc#frag" });
+	await client.addSource({ url: "https://user:pass@relay.example:4443/secret/path?foo=abc%23frag" });
 	await client.addSource({ url: "https://relay.example/anon", broadcast: "" });
 	await client.addSource({ url: "unix:///run/relay.sock?path=%2Fsecret%3Ffoo%3Dabc" });
 	expect(created()).toMatchObject([
@@ -1665,6 +1679,17 @@ const jwtKey = fc
 	)
 	.map((letters) => letters.join(""));
 
+function malformedEndpoints(host: string, part: string, space: string, payload: string) {
+	return [
+		`${host}/${part}${space}x`,
+		`${host}/${part}\\x`,
+		`@${host}/${part}`,
+		`:@${host}/${part}`,
+		`${host}/${part}#${payload}`,
+		`${host}/${part}\u0085x`,
+	];
+}
+
 test("generated invalid endpoints, paths and credentials reject before any RPC", async () => {
 	obs();
 	const client = await connect();
@@ -1693,6 +1718,7 @@ test("generated invalid endpoints, paths and credentials reject before any RPC",
 					);
 				};
 				for (const url of [
+					...malformedEndpoints(host, part, space, payload).map((endpoint) => `https://${endpoint}`),
 					`${relay}?${query}`,
 					`${relay}?j%09wt=${payload}`,
 					`unix:///socket?path=ok&path=${encodeURIComponent(`/app?${query}`)}`,
@@ -1714,7 +1740,14 @@ test("generated invalid endpoints, paths and credentials reject before any RPC",
 					await invalid(client.addSource({ ...guest, broadcast: path }));
 				}
 				for (const token of ["", space, space + part, part + space]) await reject(relay, part, token);
-				for (const server of [`rtmp:///${part}`, `rtmps://${host}/${part}#${payload}`, relay]) {
+				for (const server of [
+					...malformedEndpoints(host, part, space, payload).map((endpoint) => `rtmps://${endpoint}`),
+					`rtmp:///${part}`,
+					`rtmp://${part}@${host}/app`,
+					`rtmp://:pass@${host}/app`,
+					`rtmps://${host}//${part}`,
+					relay,
+				]) {
 					await invalid(client.configure({ destination: { kind: "rtmp", key: part, server } }));
 				}
 			},
