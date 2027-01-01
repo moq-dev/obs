@@ -14,7 +14,9 @@ use url::Url;
 
 use crate::config::{StaticRoute, StaticTarget, WebhookConfig};
 use crate::metrics::Metrics;
-use crate::target::{Destination, TargetRole, TargetSpec, parse_target_json, validate_targets_strict};
+use crate::target::{
+	Destination, TargetRole, TargetSpec, parse_target_json, parse_target_url, validate_targets_strict,
+};
 
 enum RouteWebhookError {
 	Unavailable(anyhow::Error),
@@ -482,7 +484,7 @@ pub(crate) fn expand_static_target(tmpl: &StaticTarget, app: &str, stream_key: &
 		output.push_str(template);
 		Ok(output)
 	};
-	let url = Url::parse(&interpolate("url", &tmpl.url)?)?;
+	let url = parse_target_url(&interpolate("url", &tmpl.url)?)?;
 	let destination = match tmpl.kind.as_str() {
 		"moq" => {
 			anyhow::ensure!(

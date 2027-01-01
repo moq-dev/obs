@@ -87,6 +87,9 @@ path cannot contain whitespace or empty slash-separated segments.
 
 An RTMP(S) destination (`{ kind: "rtmp", server, key }`) works with a stock OBS; `moq` destinations
 and native MoQ sources need the [MoQ plugin](https://github.com/moq-dev/obs/blob/main/plugin/README.md#install).
+MoQ relay and RTMP(S) server URL strings reject whitespace, backslashes, empty userinfo and fragments
+before any OBS request. Use an encrypted scheme for URL userinfo. RTMP(S) server paths can end with
+one slash, as in `rtmps://live.cloudflare.com:443/live/`, but cannot contain `//`.
 
 A WHIP destination (`{ kind: "whip", url, token? }`) also works with stock OBS and configures its
 built-in `whip_custom` service. Use HTTPS for remote endpoints. Loopback `http://localhost`,

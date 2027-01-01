@@ -273,8 +273,10 @@ mod cloudformation {
 	fn inline_config_preserves_shell_and_toml_metacharacters() {
 		let stack = template();
 		let secret = r#"$HOME$(id)`id`'"\\\n=tail\"#;
-		let moq = format!("https://example.org/live?jwt={secret}");
-		let rtmp = format!("rtmps://example.org/live/key?token={secret}");
+		// Target URLs reject raw backslashes. The other values still cover escaping them.
+		let encoded = secret.replace('\\', "%5C");
+		let moq = format!("https://example.org/live?jwt={encoded}");
+		let rtmp = format!("rtmps://example.org/live/key?token={encoded}");
 		let event = format!("https://example.org/event?v={secret}");
 		let route = format!("https://example.org/route?v={secret}");
 		let broadcast = r#"live/$HOME$(id)`id`'"\\channel"#;
@@ -292,6 +294,11 @@ mod cloudformation {
 			assert!(allowed.is_match(value), "{name}");
 			for c in ['\n', '\r', '\t', '\x7f'] {
 				assert!(!allowed.is_match(&format!("{value}{c}SETTINGS")), "{name}");
+			}
+			if ["MoqTargetUrl", "RtmpBackupUrl"].contains(&name) {
+				for c in [' ', '\\', '#'] {
+					assert!(!allowed.is_match(&format!("{value}{c}")), "{name}");
+				}
 			}
 		}
 		let (config, raw) = render(&stack, &values);

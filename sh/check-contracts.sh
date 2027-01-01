@@ -109,13 +109,22 @@ ENDFILE {
 
 # Adapt the few formatted messages to their displayed forms. Check literal
 # substrings, never interpret Markdown text as a regular expression.
-function messages(    m, kind) {
+function messages(    m, kind, n, i, j, k, fns, names) {
     if (match(src["js"], /const PROBE = "([^"]+)"/, m))
         gsub(/[$]\{PROBE\}/, m[1], src["js"])
     if (match(src["js"], /const START_TIMEOUT = Duration\.secs\(([0-9]+)\)/, m))
         gsub(/[$]\{START_TIMEOUT\.asSecs\(\)\}/, m[1], src["js"])
     if (match(src["js"], /[$]\{browser \? "([^"]+)" : "([^"]+)"\}/, m))
         src["js"] = gensub(/[$]\{browser [^}]+\}/, m[1], "g", src["js"]) "\n" gensub(/[$]\{browser [^}]+\}/, m[2], "g", src["js"])
+
+    # Expand ${field} only with the names its own function accepts.
+    n = split(src["js"], fns, /\nfunction /)
+    for (i = 1; i <= n; i++) {
+        if (!match(fns[i], /\<field: ("[^"]+"( \| "[^"]+")*)/, m)) continue
+        k = split(m[1], names, "\"")
+        for (j = 2; j <= k; j += 2)
+            src["js"] = src["js"] "\n" gensub(/[$]\{field\}/, names[j], "g", fns[i])
+    }
 
     gsub(/\\"/, "\"", src["ingest"])
     gsub(/\{field\}/, "...", src["ingest"])

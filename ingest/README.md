@@ -245,9 +245,10 @@ Startup and `--check-config` require a nonblank, unique `id` for every target wi
 ### Static routes and target URLs
 
 - Set `rtmp.max_streams` above zero. Routes match in order. Give each route a nonblank `stream_key` and omit `app` or set it to a nonblank value. Put specific matches before `"*"` fallbacks. Validation rejects duplicates and any rule fully covered by an earlier rule.
-- Static target templates accept `{app}`. RTMP(S) targets also accept `{stream_key}` in `url` or `stream_key`. MoQ URLs and broadcast names reject `{stream_key}` because endpoints and broadcast paths are public and logged. Unknown placeholders and unmatched or nested braces fail validation.
-- MoQ rejects userinfo and `jwt` parameters on `http`, `ws` and `tcp`. Use an encrypted scheme for credentials. A request can have at most one `jwt`, with no NUL bytes. Unix sockets use the query inside the decoded `path` parameter.
-- RTMP(S) URLs reject fragments. With an explicit nonblank `stream_key`, put the query on the key, such as `key?priority=1`. Otherwise embed both key and query in the URL.
+- Static target templates accept `{app}`. RTMP(S) targets also accept `{stream_key}` in `url` or `stream_key`. Prefer `stream_key = "{stream_key}"`: inside `url`, a key with whitespace or a backslash rejects the publish for every target. MoQ URLs and broadcast names reject `{stream_key}` because endpoints and broadcast paths are public and logged. Unknown placeholders and unmatched or nested braces fail validation.
+- Target URLs reject whitespace, backslashes, empty userinfo and fragments. Use an encrypted scheme for URL userinfo.
+- MoQ rejects `jwt` parameters on `http`, `ws` and `tcp`. A request can have at most one `jwt`, with no NUL bytes. Checks ignore case and strip tabs and line breaks from decoded parameter names. Unix sockets use the query inside the first decoded `path` parameter.
+- RTMP(S) URLs reject empty path segments. With an explicit nonblank `stream_key`, end the URL at `/<app>` or `/<app>/` and put any query on the key, such as `key?priority=1`. Otherwise embed both key and query in the URL.
 - Startup warns when `moq.tls_disable_verify = true` accepts any relay certificate or when a route has only standby targets. Those routes wait `failover_after_ms` for automatic promotion.
 
 ## Routing Webhook Contract

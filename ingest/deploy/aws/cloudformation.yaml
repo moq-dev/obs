@@ -206,7 +206,8 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ""
-    AllowedPattern: '^[^\x00-\x1F\x7F]*$'
+    AllowedPattern: '^[^\x00-\x20\x7F\\#]*$'
+    ConstraintDescription: must not contain whitespace, a backslash, or a fragment; percent-encode them.
     Description: >
       Static primary MoQ relay URL (e.g. https://cdn.kixel.ai/<project>?jwt=<token>)
       used when ConfigTomlBase64 and RouteWebhookUrl are empty.
@@ -223,7 +224,8 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ""
-    AllowedPattern: '^[^\x00-\x1F\x7F]*$'
+    AllowedPattern: '^[^\x00-\x20\x7F\\#]*$'
+    ConstraintDescription: must not contain whitespace, a backslash, or a fragment; percent-encode them.
     Description: >
       Optional static RTMP(S) backup URL ending in the backup provider's own stream key
       (e.g. rtmps://ingest.example.com/app/<provider-stream-key>)

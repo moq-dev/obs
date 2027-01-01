@@ -171,11 +171,12 @@ Once connected:
 | `stop OBS's running outputs first` | Stop the stream, recording, replay buffer, and virtual camera before `configure`. |
 | `connected streaming account` | The target profile has `Auth/Type` set. Disconnect the account in **Settings → Stream**, or configure a separate profile. |
 | `invalid relay URL`, `unsupported relay URL scheme`, or `relay URL must include` | Use a complete MoQ URL with one of `http`, `https`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, or `unix`. Include a host for network schemes, a port for `tcp` and `tls`, and a path for `unix`. |
+| `relay URL must not contain` or `relay URL must not include a fragment` | Remove whitespace, backslashes, an empty `@` userinfo, and any `#fragment`. A username or password needs an encrypted scheme. |
 | `WHIP URL` or `Bearer token requires a secure WHIP URL` | WHIP endpoints must use HTTPS. Loopback HTTP is allowed only without a token. Pass the final HTTPS endpoint because OBS can forward a bearer token across redirects. |
 | `remove the jwt parameter` | Remove `?jwt=` from the URL and pass the credential as `token`. The SDK rejects mixed-case and encoded JWT keys too, even when no token field is set. |
 | `token must not be blank or padded` | Pass a non-empty token without leading or trailing whitespace. Cleartext relay schemes cannot carry bearer tokens. |
 | `invalid MoQ broadcast path` | Remove whitespace and leading, trailing, or doubled slashes. Native sources and destinations also allow an empty broadcast. |
-| `RTMP server URL` | Use an `rtmp:` or `rtmps:` URL with a hostname and no `#fragment`. |
+| `RTMP server URL` | Use an `rtmp:` or `rtmps:` URL with a hostname. Remove whitespace, backslashes, an empty `@` userinfo, any `#fragment`, and `//` in the path. Only `rtmps:` can carry a username or password. |
 | `RequestError` with code 601 | A source with that name exists. Pass another `name`, or `upsert: true`. |
 | `OBS Browser Source (browser_source) is unavailable` | Install an OBS build with browser support (CEF). Some Linux packages omit it. See [guest setup](../README.md#bring-in-a-guest). |
 | `OBS's browser engine did not start` (`BrowserStallError`) | The source was added. Quit and reopen OBS to play it. Pass `upsert: true` to add it again. See [a blank guest](#a-browser-source-guest-is-blank). |
@@ -223,11 +224,15 @@ Use the zero-based indices in `invalid routes[i].targets[j]` to find the affecte
 | `broadcast is only valid for kind = "moq"` | Remove `broadcast` from the RTMP target. |
 | `MoQ target ... must not contain {stream_key}` | Use a fixed public broadcast name. Map per-broadcaster public names in the routing webhook. |
 | `invalid ... template placeholder` | Use only `{app}`, or `{app}` and `{stream_key}` for RTMP targets. |
+| `target URL must not contain whitespace or backslashes` | Check the expanded URL, including values substituted for placeholders. Remove padding and use forward slashes. |
+| `target URL must not contain empty userinfo` | Remove the empty `@` or `:@` before the hostname. |
 | `MoQ target URL must use an encrypted scheme when carrying credentials` | Move `?jwt=` or URL userinfo to an HTTPS, WSS, or other encrypted relay URL. |
+| `RTMP target URL must use rtmps:// when carrying userinfo` | Remove URL userinfo or use the provider's RTMPS endpoint. |
+| `RTMP target URL must not contain empty path segments` | Use `/<app>/<key>` or set `stream_key` separately and end the URL at `/<app>` or `/<app>/`. |
 | `RTMP target URL must not include a query string when stream_key is set` | Append provider query parameters to the explicit `stream_key`, or omit it and embed the key in the URL path. |
 | `routes[j] is shadowed by routes[i]` | Remove duplicate rules and put specific matches before wildcard fallbacks. Omit `app` to match every app. Blank values are invalid. |
-| `MoQ target URL contains an invalid or duplicate jwt parameter` | Keep a single `jwt` without NUL bytes. For Unix sockets, check the decoded `path` query. |
-| `RTMP target URL must not include a fragment` | Remove the fragment. Omit a blank target `stream_key` when the URL includes the key. |
+| `MoQ target URL contains an invalid or duplicate jwt parameter` | Keep a single `jwt` without NUL bytes. Checks ignore case, tabs and line breaks in decoded keys. For Unix sockets, check the first decoded `path` query. |
+| `MoQ target URL must not include a fragment` or `RTMP target URL must not include a fragment` | Remove the `#` and fragment, even if the fragment is empty. |
 | `--healthcheck and --check-config cannot be used together` | Run the config check separately from the probe against the running server. |
 
 Set `webhook.route_url` before enabling `fallback_to_static`. A `webhook.bearer_token` requires `webhook.route_url`, `webhook.event_url`, or `[multitrack].config_webhook_url`.
