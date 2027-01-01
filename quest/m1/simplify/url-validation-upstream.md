@@ -28,7 +28,7 @@ Public API: none (user-facing settings keys and behavior remain compatible; IPv6
 
 ## Waiting
 
-- moq-dev/moq: land [moq-dev/moq#14950](https://github.com/moq-dev/moq/issues/14950) (planned in [moq-dev/moq#14961](https://github.com/moq-dev/moq/pull/14961)) exposing canonical relay URL inspection, validation, duplicate/NUL `?jwt=` rejection, TLS origin normalization, and URL redaction in `moq-ffi` / `moq-cpp`, and publish a release carrying it (check with `gh issue view 14950 --repo moq-dev/moq --json state` and `gh release list --repo moq-dev/moq`).
+- moq-dev/moq: land [moq-dev/moq#14950](https://github.com/moq-dev/moq/issues/14950) exposing canonical relay URL inspection, validation, duplicate/NUL `?jwt=` rejection, TLS origin normalization, and URL redaction in `moq-ffi` / `moq-cpp`, and publish a release carrying it (check with `gh issue view 14950 --repo moq-dev/moq --json state` and `gh release list --repo moq-dev/moq`).
 
 ## Related
 

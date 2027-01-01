@@ -11,13 +11,10 @@ Non-goals: modifying Quest-managed `.agents/skills/` or `.claude/skills/` stubs,
 - [Guard nix dev-shell MOQ_ env exports and macOS Xcode builds](/quest/m0/dev-shell-obs-moq-env-prefix.md) - replaces the `MOQ_*` dev-shell and macOS-Xcode prose mechanically before removing prose
 - [Gate llms.txt, troubleshooting.md, and RISK.md workflow coverage in just ci](/quest/m0/docs-and-risk-contract-guards.md) - replaces the `llms.txt` and `docs/troubleshooting.md` sync prose in `AGENTS.md` mechanically before removing it
 
-## Waiting
-
-- Maintainer: approve the planned slimming of `AGENTS.md` and `VISION.md` before implementation
-  - Apply the full slimming pass below (Recommended) - deletes every rule now enforced mechanically by `just ci` / build scripts, trims `AGENTS.md` to ~12 lines, strips stale/stateful tracking from `VISION.md` (`obsproject/obs-studio#12911` merged, `#246` closed), condenses `llms.txt` with a mechanical size budget, and moves `.#plugin-local` to `CONTRIBUTING.md`
-  - Trim `VISION.md`, `llms.txt`, and `CONTRIBUTING.md` only, leaving `AGENTS.md` untouched - removes doc bloat and staleness without changing always-loaded agent rules
-
 ## Plan
+
+Decided 2027-01-01 (maintainer, /quest-run):
+- ✅ Apply the full slimming pass below to `AGENTS.md`, `VISION.md`, `llms.txt`, and `CONTRIBUTING.md` once both guards land (rejected: trimming only the docs and leaving `AGENTS.md` untouched, which keeps mechanically enforced rules in always-loaded context).
 
 Decided 2026-12-31 (audit of repo context, PRs `#178`–`#262`, cross-host Claude/Codex transcripts, and mechanical-guards-over-prose direction):
 - ✅ Delete prose rules from `AGENTS.md` once mechanical guards replace them (`llms.txt`/`docs/troubleshooting.md` sync via `sh/check-contracts.sh`, macOS Xcode-outside-nix via `plugin/sh/preset.sh` & `plugin/build.sh`, `MOQ_*` dev-shell collision via `OBS_MOQ_*` + `plugin/sh/check.sh`, `.#plugin-local` via `plugin/sh/moq.sh`'s existing error) rather than duplicating guarded behavior in always-loaded context (rejected: keeping prose rules alongside mechanical guards).
