@@ -24,7 +24,12 @@ struct obs_output {
 	obs_service_t *service = nullptr;
 } stream, recording, replay, camera;
 
+struct obs_weak_service {
+	obs_service_t *service;
+};
+
 struct obs_service {
+	obs_weak_service_t *weak = nullptr;
 	int refs = 1;
 	OBSData settings;
 	std::unique_ptr<MoQService> moq;
@@ -35,7 +40,7 @@ static OBSService current;
 static obs_frontend_event_cb callback;
 static void *context;
 static std::string filename, presented;
-static bool rewrite, cancelSetup, asyncSetup, startEvent, frontendActive, reconnecting;
+static bool rewrite, stopOnRefusal, cancelSetup, asyncSetup, startEvent, frontendActive, reconnecting;
 static config_t *profile;
 static const char *lastError;
 static std::string sessionError;
@@ -137,6 +142,22 @@ obs_service_t *obs_service_get_ref(obs_service_t *service)
 	return service;
 }
 
+obs_weak_service_t *obs_service_get_weak_service(obs_service_t *service)
+{
+	assert(!service->weak);
+	return service->weak = new obs_weak_service{service};
+}
+void obs_weak_service_release(obs_weak_service_t *weak)
+{
+	if (weak && weak->service)
+		weak->service->weak = nullptr;
+	delete weak;
+}
+bool obs_weak_service_references_service(obs_weak_service_t *weak, obs_service_t *service)
+{
+	return service && weak->service == service;
+}
+
 void obs_service_release(obs_service_t *service)
 {
 	if (!service || --service->refs)
@@ -144,6 +165,8 @@ void obs_service_release(obs_service_t *service)
 	// libobs clears this unconditionally, even if a new service was attached.
 	if (service->attached)
 		stream.service = nullptr;
+	if (service->weak)
+		service->weak->service = nullptr;
 	delete service;
 }
 
@@ -211,6 +234,8 @@ void obs_frontend_streaming_start()
 	stream.service = service;
 	service->attached = true;
 	stream.active = service->moq->CanTryToConnect();
+	if (rewrite && stopOnRefusal)
+		window->StreamingStopped(false);
 	if (startEvent)
 		Event(OBS_FRONTEND_EVENT_STREAMING_STARTED);
 }
@@ -397,6 +422,29 @@ int main(int argc, char **argv)
 	assert(!button->isEnabled() && starts == 0 && saves == 0);
 	stopped();
 
+	// The same profile service and an idle output can survive a complete
+	// lifecycle inside the confirmation's nested event loop.
+	for (auto interruption : {OBS_FRONTEND_EVENT_PROFILE_CHANGING, OBS_FRONTEND_EVENT_STREAMING_STARTING}) {
+		QTimer::singleShot(0, [&, interruption] {
+			auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+			assert(box && !button->isEnabled());
+			Event(interruption);
+			if (interruption == OBS_FRONTEND_EVENT_PROFILE_CHANGING)
+				Event(OBS_FRONTEND_EVENT_PROFILE_CHANGED);
+			else
+				main.StreamingStopped(false);
+			box->button(QMessageBox::Yes)->click();
+		});
+		button->click();
+		assert(button->isEnabled() && starts == 0 && saves == 0 && !current.Get()->moq);
+	}
+	QTimer::singleShot(0, [] {
+		auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+		assert(box);
+		box->button(QMessageBox::No)->click();
+	});
+	button->click();
+	assert(button->isEnabled() && starts == 0 && saves == 0);
 	obs_data_set_string(initial, "server", "");
 	cancelSetup = true;
 	button->click();
@@ -411,6 +459,7 @@ int main(int argc, char **argv)
 	asyncSetup = false;
 	rewrite = true;
 	for (auto name : {"", "public-name"}) {
+		stopOnRefusal = *name != 0;
 		edit(path, name);
 		button->click();
 		assert(!stream.active && shows("Disconnect the streaming account") && !shows("account-secret"));
@@ -430,7 +479,15 @@ int main(int argc, char **argv)
 	sessionError = "Lost connection before capture";
 	QMetaObject::invokeMethod(timer, "timeout");
 	assert(!button->isEnabled() && shows("Connecting") && timer->isActive());
+	assert(shows("Connecting… · Lost connection before capture"));
+	bool failureStats = false;
+	for (auto *label : dock.findChildren<QLabel *>())
+		if (label->text() == "Lost connection before capture")
+			failureStats = true;
+	assert(failureStats);
 	sessionError.clear();
+	QMetaObject::invokeMethod(timer, "timeout");
+	assert(shows("Connecting") && !shows("Lost connection") && !button->isEnabled());
 	button->click();
 	assert(stops == 0);
 	main.StreamingStopped(false);
@@ -599,7 +656,36 @@ int main(int argc, char **argv)
 	Event(OBS_FRONTEND_EVENT_STREAMING_STARTED);
 	assert(shows("redacted relay URL") && !shows("pass") && !url->text().contains("pass"));
 	stopped();
-	Event(OBS_FRONTEND_EVENT_EXIT);
+	// Replacing the service releases rollback ownership, but OBS can
+	// still be preparing or dialing with an inactive output.
+	const int priorSaves = saves;
+	for (bool preparing : {true, false}) {
+		asyncSetup = preparing;
+		button->click();
+		assert(!button->isEnabled() && current.Get()->moq);
+		stream.active = false;
+		current = OBSServiceAutoRelease(obs_service_create("rtmp_common", "test", initial, nullptr));
+		auto *replacement = current.Get();
+		QMetaObject::invokeMethod(&dock, "UpdateStatus");
+		assert(!button->isEnabled() && timer->isActive() == !preparing);
+		main.StreamingStopped(true);
+		assert(!button->isEnabled());
+		main.StreamingStopped(false);
+		assert(button->isEnabled() && current.Get() == replacement && saves == priorSaves);
+	}
+
+	obs_data_set_string(initial, "server", "rtmp://other");
+	auto *foreign = current.Get();
+	const int priorStarts = starts;
+	QTimer::singleShot(0, [] {
+		auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+		assert(box);
+		Event(OBS_FRONTEND_EVENT_EXIT);
+		box->button(QMessageBox::Yes)->click();
+	});
+	button->click();
+	assert(!callback && !timer->isActive() && starts == priorStarts && saves == priorSaves &&
+	       current.Get() == foreign);
 	config_close(profile);
 	current = nullptr;
 	std::puts("dock lifecycle, service ownership and token isolation: ok");
