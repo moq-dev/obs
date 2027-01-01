@@ -28,12 +28,21 @@ while IFS= read -r flag; do includes+=("$flag"); done <<<"$includes_raw"
 
 qt=$(pkg-config --cflags Qt6Widgets Qt6Gui Qt6Core)
 
-for source in src/*.cpp test/moq-dock-test.cpp test/moq-video-mac-test.cpp; do
+check_source() {
+    local source=$1 name=$1
+    shift
+    if (($#)); then name="$source $*"; fi
     if ((${#running[@]} >= limit)); then wait_job; fi
     # shellcheck disable=SC2086
-    start_job "$source" "$cxx" -std=c++17 -fsyntax-only -Werror -Wno-unused-command-line-argument \
+    start_job "$name" "$cxx" -std=c++17 -fsyntax-only -Werror -Wno-unused-command-line-argument \
         "${includes[@]}" $qt \
-        -DMOQ_FRONTEND_API -DMOQ_FRONTEND_ENABLED -DMOQ_VERSION_STRING='"0.0.0"' "$source"
+        -DMOQ_FRONTEND_API -DMOQ_FRONTEND_ENABLED -DMOQ_VERSION_STRING='"0.0.0"' "$@" "$source"
+}
+
+for source in src/*.cpp test/moq-dock-test.cpp test/moq-video-mac-test.cpp; do
+    check_source "$source"
 done
+# The macOS renderer's half of the source, which the build enables only on Apple.
+check_source src/moq-source.cpp -DMOQ_OBS_GRAPHICS
 while ((${#running[@]})); do wait_job; done
 exit "$status"

@@ -42,29 +42,35 @@ public:
 		};
 	}
 
-	// A single replaceable alarm on the continuation thread. A task already
-	// running may outlive cancellation, just like a completed continuation.
+	// A single replaceable alarm on the continuation thread, dropped once stopped. A
+	// task already running may outlive cancellation, just like a completed continuation.
 	void WakeAt(std::chrono::steady_clock::time_point when, moq::Task task)
 	{
+		// The replaced (or refused) task is `task`, so it is released after the lock.
 		std::lock_guard<std::mutex> lock(state->mutex);
+		if (!state->accepting)
+			return;
 		state->when = when;
-		state->alarm = std::move(task);
+		std::swap(state->alarm, task);
 		state->ready.notify_one();
 	}
 
-	// Drops the queued tasks and waits out a running one. Called from a continuation it
+	// Drops the queued tasks and the alarm, and waits out a running one. Called from a continuation it
 	// cannot wait for itself, so it only stops accepting and lets the thread finish.
 	void Stop()
 	{
 		std::deque<moq::Task> dropped;
+		moq::Task alarm;
 		{
 			std::lock_guard<std::mutex> lock(state->mutex);
 			state->accepting = false;
 			dropped.swap(state->tasks);
+			std::swap(alarm, state->alarm);
 		}
 		state->ready.notify_all();
 		// Released outside the lock: a task's captures may own moq objects.
 		dropped.clear();
+		alarm = {};
 
 		if (!thread.joinable())
 			return;

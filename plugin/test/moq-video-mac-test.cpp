@@ -4,6 +4,7 @@
 #include "moq-video-mac.h"
 #include <array>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -135,23 +136,6 @@ void gs_draw_sprite(gs_texture_t *, uint32_t, uint32_t, uint32_t)
 
 int main()
 {
-	// A video-first join must place a later audio packet on the same monotonic
-	// clock instead of letting libobs anchor audio at its arrival time.
-	{
-		MoQPlayout playout;
-		const auto video_when = MoQPlayout::Clock::now();
-		playout.anchor_at(1'000'000'000, video_when);
-		const auto mapped = playout.wall_pts(1'500'000'000);
-		const auto expected = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-								    video_when.time_since_epoch())
-								    .count()) +
-				      500'000'000;
-		assert(mapped == expected);
-		playout.blank_video(true);
-		assert(playout.wall_pts(1'500'000'000) == expected);
-		playout.blank_video(false);
-		assert(!playout.anchor);
-	}
 	// BT.601 and BT.709 equations for Y=128, Cb=90, Cr=240.
 	// Allow one code value for the GPU's rounding of 8-bit components.
 	auto check = [](std::array<uint8_t, 4> actual, std::array<uint8_t, 4> reference) {

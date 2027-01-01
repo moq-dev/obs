@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "moq-implementation.h"
+#include "moq-playout.h"
 #include "moq-source.h"
 #include "moq-url.h"
 #include "moq-worker.h"
@@ -38,9 +39,6 @@
 static constexpr uint64_t kDelayMax = 10'000'000'000;
 // The furthest any Latest join reaches back: the longest playout delay plus the longest warmup.
 static constexpr uint64_t kResumeReach = 2 * kDelayMax;
-// Match libobs's strict MAX_TS_VAR check for out-of-bounds timestamps (nanoseconds).
-// https://github.com/obsproject/obs-studio/blob/33.0.3/libobs/obs-source.c#L1621-L1635
-static constexpr uint64_t kObsTimestampVariance = 2'000'000'000;
 
 namespace {
 
@@ -307,6 +305,14 @@ static bool moq_source_should_pull(const moq_source &ctx)
 {
 	return !ctx.pause_when_hidden || ctx.visible;
 }
+
+#ifdef MOQ_OBS_GRAPHICS
+// Whether an audio track is still delivering. One that ended keeps its slot without a call.
+static bool moq_source_audible(const Connection *conn)
+{
+	return conn && conn->audio && conn->audio->call;
+}
+#endif
 
 static void moq_source_pause_locked(moq_source *ctx);
 static void moq_source_resume_locked(moq_source *ctx);
@@ -1280,7 +1286,8 @@ static uint64_t moq_source_pts(moq_source *ctx, Timeline &clock, uint64_t pts, u
 #ifdef MOQ_OBS_GRAPHICS
 	// Anchor both media kinds together. The macOS renderer schedules pictures
 	// itself because the async OBS API only accepts raw CPU frames.
-	if (discontinuity || !ctx->playout.anchor)
+	// Audio that drifts out of bounds takes both kinds along; a picture never does.
+	if (discontinuity || !ctx->playout.anchor || (duration && ctx->playout.audio_adrift(output, now)))
 		ctx->playout.anchor_at(output, now, os_gettime_ns());
 #endif
 	ctx->last_output = now;
@@ -1368,21 +1375,14 @@ static bool moq_source_output_video(struct moq_source *ctx, const std::shared_pt
 	}
 	track->refused = false;
 #ifdef MOQ_OBS_GRAPHICS
-	// Backpressure at one future picture. Like libobs, treat an out-of-bounds
-	// time as a discontinuity rather than waiting indefinitely on a peer PTS.
+	// Backpressure at one future picture.
 	const auto now = Clock::now();
-	const auto anchor = ctx->playout.anchor->pts;
-	const auto when = ctx->playout.anchor->when;
-	const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - when).count();
-	const auto ahead = pts > anchor ? pts - anchor : 0;
-	const auto passed = static_cast<uint64_t>(elapsed);
-	if (ahead > passed && ahead - passed <= kObsTimestampVariance) {
+	const auto hold = ctx->playout.schedule_video(pts, now, os_gettime_ns(), moq_source_audible(conn.get()));
+	if (hold.count() > 0) {
 		track->waiting = std::move(picture);
-		track->due = now + std::chrono::nanoseconds(ahead - passed);
+		track->due = now + hold;
 		moq_source_arm(ctx);
 	} else {
-		if ((ahead > passed ? ahead - passed : passed - ahead) > kObsTimestampVariance)
-			ctx->playout.anchor_at(pts, now, os_gettime_ns());
 		ctx->picture = std::move(picture);
 		ctx->picture_track = track;
 	}
@@ -1862,7 +1862,7 @@ static void moq_source_blank_video(struct moq_source *ctx)
 	ctx->picture_generation++;
 	ctx->picture.reset();
 	ctx->picture_track.reset();
-	ctx->playout.blank_video(ctx->connection && ctx->connection->audio);
+	ctx->playout.blank_video(moq_source_audible(ctx->connection.get()));
 #else
 	moq_source_present_locked(ctx, nullptr);
 #endif

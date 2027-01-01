@@ -553,6 +553,7 @@ target_sources(
     src/moq-audio-encoder.cpp
     src/moq-audio-encoder.h
     src/moq-implementation.h
+    src/moq-playout.h
     src/moq-worker.h
     src/moq-output.h
     src/moq-service.h

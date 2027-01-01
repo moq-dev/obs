@@ -70,11 +70,11 @@ run_test() {
     local name=$1
     shift
     "$cxx" "${flags[@]}" "${includes[@]}" -o "$out/$name-test" "test/$name-test.cpp" "$@"
-    if [[ $name != moq-output && $name != moq-source ]]; then run_binary "$name"; fi
+    if [[ $name != moq-output && $name != moq-source* ]]; then run_binary "$name"; fi
 }
 
 standalone=(moq-unit)
-linked=(moq-output moq-source moq-audio-encoder moq-ffi-bytes obs-moq)
+linked=(moq-output moq-source moq-source-graphics moq-audio-encoder moq-ffi-bytes obs-moq)
 if [[ $mode == dock-only ]]; then
     standalone=()
     linked=()
@@ -106,7 +106,7 @@ while true; do
         if $ready && ((i < ${#linked[@]})); then
             name=${linked[i++]}
             sources=()
-            if [[ $name != moq-source && $name != moq-ffi-bytes ]]; then sources+=("src/$name.cpp"); fi
+            if [[ $name != moq-source* && $name != moq-ffi-bytes ]]; then sources+=("src/$name.cpp"); fi
             start_job "$name" run_test "$name" "${sources[@]}" "$obj" "${moq_libs[@]}"
         elif ((j < ${#standalone[@]})); then
             name=${standalone[j++]}
@@ -122,7 +122,7 @@ while true; do
     wait_job
     case "$finished" in
         moq.o) ready=true ;;
-        moq-source | moq-output)
+        moq-source | moq-source-graphics | moq-output)
             # A process per group isolates OBS globals. Use the same slots as
             # compiles, only after the binary was successfully linked.
             tests=$(run_binary "$finished" --list)
