@@ -4,12 +4,12 @@
 
 Delete the hand-rolled C++ URL, JWT query, TLS origin, and URL redaction parser in `plugin/src/moq-url.h` (~416 lines) once `moq-ffi` / `moq-cpp` exposes canonical Rust implementations ([moq-dev/moq#14950](https://github.com/moq-dev/moq/issues/14950)), eliminating C++/Rust URL parsing drift (IPv6 canonicalization, default port handling, WHATWG whitespace/userinfo rules, `unix:` path-query JWT peeling) and keeping `obs-moq` thin glue over Rust.
 
-Non-goals: expanding `moq-url.h` before `moq-dev/moq#14950` ships (tracked locally in Close @moq/obs and obs-moq URL/scene edge cases and bound release/cache temp artifacts), or changing the plugin's user-facing settings keys (`insecure_tls`, `insecure_tls_origin`, `bearer_token`).
+Non-goals: expanding `moq-url.h` before `moq-dev/moq#14950` ships, or changing the plugin's user-facing settings keys (`insecure_tls`, `insecure_tls_origin`, `bearer_token`).
 
 ## Plan
 
 Decided 2026-12-29 (autonomous long-term direction follow-up to `#212`):
-- ✅ Track deleting `plugin/src/moq-url.h`'s hand-rolled C++ URL/origin/JWT parser in a dedicated simplification quest waiting on [moq-dev/moq#14950](https://github.com/moq-dev/moq/issues/14950), mirroring `quest/m1/simplify/source-selection-upstream.md` (rejected: filing `#14950` without a follow-up quest in `moq-dev/obs`, which leaves the ~400-line C++ parser in place indefinitely after upstream lands).
+- ✅ Track deleting `plugin/src/moq-url.h`'s hand-rolled C++ URL/origin/JWT parser in a dedicated simplification quest waiting on [moq-dev/moq#14950](https://github.com/moq-dev/moq/issues/14950), mirroring `quest/m2/simplify/source-selection-upstream.md` (rejected: filing `#14950` without a follow-up quest in `moq-dev/obs`, which leaves the ~400-line C++ parser in place indefinitely after upstream lands).
 
 Steps:
 

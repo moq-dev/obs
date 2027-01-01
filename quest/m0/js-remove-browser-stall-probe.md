@@ -4,7 +4,7 @@
 
 Revert PR `#253`'s runtime macOS off-canvas magenta Browser Source probe in `@moq/obs` (`js/src/obs.ts`, `js/src/session.ts`) so `addSource({ kind: "browser", ... })` stops mutating user OBS scene collections with a temporary source, flashing in the Sources dock, polling `GetSourceScreenshot` in raw PPM for up to 5 seconds, or orphaning `"MoQ browser check (temporary)"` on scene-collection switches or dropped connections. Keep `BrowserStallError` exported from `js/src/error.ts` and `js/src/index.ts` as a `@deprecated` stub so `0.22.x` remains non-breaking until upstream `moq` cuts its next minor.
 
-Non-goals: removing `BrowserStallError` from the public package export on `0.22.x` (tracked in `/quest/m1/simplify/js-drop-browser-stall-error.md`), or filing/commenting upstream on `obsproject/obs-browser` (maintainer owns upstream outreach per `VISION.md`).
+Non-goals: removing `BrowserStallError` from the public package export on `0.22.x` (tracked in `/quest/m2/simplify/js-drop-browser-stall-error.md`), or filing/commenting upstream on `obsproject/obs-browser` (maintainer owns upstream outreach per `VISION.md`).
 
 ## Plan
 
@@ -34,5 +34,6 @@ Public API: non-breaking on `0.22.x` (`BrowserStallError` stays exported as a `@
 
 ## Related
 
-- [Drop deprecated BrowserStallError stub on next @moq/* minor](/quest/m1/simplify/js-drop-browser-stall-error.md) - removes the deprecated export once `@moq/*` cuts a new minor
+- [Drop deprecated BrowserStallError stub on next @moq/* minor](/quest/m2/simplify/js-drop-browser-stall-error.md) - removes the deprecated export once `@moq/*` cuts a new minor
+- [Release @moq/obs v0.22.2](/quest/m1/release-js-v0.22.2.md) - ships the probe removal to npm users
 - [Slim sh/check-contracts.sh by removing troubleshooting message scraping](/quest/m0/slim-contract-checks.md) - also deletes the `PROBE` regex in `sh/check-contracts.sh`

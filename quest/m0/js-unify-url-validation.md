@@ -4,7 +4,7 @@
 
 Consolidate the four separate URL parsers in `js/src/obs.ts` (`parseEndpoint`, `browserEndpoint`, `validateWhipUrl`, and inline `new URL` inside `validateMultitrack`) onto one shared strict endpoint parser (`parseEndpoint`), closing verified validation bypasses in WHIP (`https:/@example.com/whip`, `\u0085`) and Enhanced Broadcasting `ingest_endpoints` (missing `rtmp:`/`rtmps:` scheme check, missing whitespace/backslash rejection, single-slash empty userinfo), and remove the `""` → `null` `MultitrackVideoConfigOverride` sentinel hack in `#configure`.
 
-Non-goals: touching `plugin/src/moq-url.h` (tracked in `/quest/m1/simplify/url-validation-upstream.md`), changing `@moq/obs` public TypeScript types, or rejecting valid GoLiveAPI `url_template` placeholders such as `rtmps://live.example/app/{stream_key}`.
+Non-goals: touching `plugin/src/moq-url.h` (tracked in `/quest/m2/simplify/url-validation-upstream.md`), changing `@moq/obs` public TypeScript types, or rejecting valid GoLiveAPI `url_template` placeholders such as `rtmps://live.example/app/{stream_key}`.
 
 ## Plan
 

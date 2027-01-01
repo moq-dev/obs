@@ -9,7 +9,7 @@ Non-goals: delaying `m0` multitrack priming fixes for upstream, or changing `moq
 ## Plan
 
 Decided 2026-12-29 (`/quest-plan`, closing the upstream deletion-trigger gap flagged in `VISION.md` review):
-- ✅ Track deleting `ingest/src/sink.rs`'s local FLV/E-RTMP track-ID framing helper in a dedicated `m1/simplify` quest waiting on [moq-dev/moq#14955](https://github.com/moq-dev/moq/issues/14955), mirroring `quest/m1/simplify/source-selection-upstream.md` (rejected: leaving `#14955` with no tracked cleanup quest in `moq-dev/obs`).
+- ✅ Track deleting `ingest/src/sink.rs`'s local FLV/E-RTMP track-ID framing helper in a dedicated `m2/simplify` quest waiting on [moq-dev/moq#14955](https://github.com/moq-dev/moq/issues/14955), mirroring `quest/m2/simplify/source-selection-upstream.md` (rejected: leaving `#14955` with no tracked cleanup quest in `moq-dev/obs`).
 
 Steps:
 
