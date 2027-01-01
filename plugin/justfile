@@ -9,6 +9,8 @@
 #          toolchain breaks the Xcode build). `just plugin setup` downloads
 #          libobs/Qt6 via buildspec.json (obs-deps).
 # Windows: needs Visual Studio 2022; same buildspec download (run from Git Bash).
+#
+# For a `MOQ_LOCAL` override, `nix develop .#plugin-local` adds uniffi-bindgen-cpp.
 
 set quiet
 
