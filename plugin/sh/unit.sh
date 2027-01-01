@@ -33,10 +33,10 @@ source "$here/jobs.sh"
 init_jobs UNIT_JOBS
 cxx="${CXX:-c++}"
 if [[ $mode == tsan || $mode == asan ]]; then
-    cxx=${MOQ_SANITIZER_CXX:-$cxx}
-    if [[ -n ${MOQ_SANITIZER_SYMBOLIZER:-} ]]; then
-        export ASAN_SYMBOLIZER_PATH="$MOQ_SANITIZER_SYMBOLIZER"
-        export TSAN_SYMBOLIZER_PATH="$MOQ_SANITIZER_SYMBOLIZER"
+    cxx=${OBS_MOQ_SANITIZER_CXX:-$cxx}
+    if [[ -n ${OBS_MOQ_SANITIZER_SYMBOLIZER:-} ]]; then
+        export ASAN_SYMBOLIZER_PATH="$OBS_MOQ_SANITIZER_SYMBOLIZER"
+        export TSAN_SYMBOLIZER_PATH="$OBS_MOQ_SANITIZER_SYMBOLIZER"
     fi
 fi
 if ! command -v "$cxx" >/dev/null; then
@@ -44,7 +44,7 @@ if ! command -v "$cxx" >/dev/null; then
     exit 1
 fi
 moq_prefix=$("$here/moq.sh")
-includes_raw=$(MOQ_PREFIX="$moq_prefix" "$here/includes.sh")
+includes_raw=$(OBS_MOQ_PREFIX="$moq_prefix" "$here/includes.sh")
 includes=()
 while IFS= read -r flag; do includes+=("$flag"); done <<<"$includes_raw"
 moq_pc="$moq_prefix/lib/pkgconfig/moq-cpp.pc"
@@ -53,11 +53,11 @@ read -ra moq_libs <<<"$libs"
 # Only moq.sh's pinned fast path returns the store prefix. Keep local builds
 # static, as well as sanitizer runs and macOS (dylib install name).
 pinned=false
-if [[ ($mode == plain || $mode == dock-only) && $moq_prefix == "${MOQ_CPP_PREFIX:-}" ]]; then
+if [[ ($mode == plain || $mode == dock-only) && $moq_prefix == "${OBS_MOQ_CPP_PREFIX:-}" ]]; then
     pinned=true
 fi
-if $pinned && [[ $platform == Linux && -f "${MOQ_FFI_DIR:-}/lib/libmoq_ffi.so" ]]; then
-    moq_libs=("${moq_libs[@]/#-lmoq_ffi/$MOQ_FFI_DIR/lib/libmoq_ffi.so}" "-Wl,-rpath,$MOQ_FFI_DIR/lib")
+if $pinned && [[ $platform == Linux && -f "${OBS_MOQ_FFI_DIR_PINNED:-}/lib/libmoq_ffi.so" ]]; then
+    moq_libs=("${moq_libs[@]/#-lmoq_ffi/$OBS_MOQ_FFI_DIR_PINNED/lib/libmoq_ffi.so}" "-Wl,-rpath,$OBS_MOQ_FFI_DIR_PINNED/lib")
 fi
 
 run_binary() {
@@ -84,9 +84,9 @@ elif [[ $platform == Darwin ]]; then
 fi
 
 # Check compiler identity too: the shell sets CXX to g++ or clang++, aliases of c++.
-if $pinned && [[ -f "${MOQ_CPP_UNIT_OBJ:-}" &&
-    -n "${MOQ_CPP_CXX:-}" && $(command -v "$cxx") -ef "$MOQ_CPP_CXX" ]]; then
-    obj=$MOQ_CPP_UNIT_OBJ
+if $pinned && [[ -f "${OBS_MOQ_CPP_UNIT_OBJ:-}" &&
+    -n "${OBS_MOQ_CPP_CXX:-}" && $(command -v "$cxx") -ef "$OBS_MOQ_CPP_CXX" ]]; then
+    obj=$OBS_MOQ_CPP_UNIT_OBJ
     ready=true
 else
     obj="$out/moq.o"

@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Build the moq C++ package from MOQ_LOCAL/cpp/moq and print its prefix.
+# Print the pinned moq C++ prefix or build it from a local checkout.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/obs-moq/moq-cpp"
-if [[ -n ${MOQ_CPP_PREFIX:-} && -f $MOQ_CPP_PREFIX/lib/pkgconfig/moq-cpp.pc &&
-    ${MOQ_LOCAL:-} == "${MOQ_LOCAL_PINNED:-}" &&
-    ${MOQ_FFI_DIR:-} == "${MOQ_FFI_DIR_PINNED:-}" ]]; then
-    printf '%s\n' "$MOQ_CPP_PREFIX"
-    exit 0
-fi
-
-if [[ -z "${MOQ_LOCAL:-}" || ! -f "$MOQ_LOCAL/cpp/moq/CMakeLists.txt" ]]; then
+local_repo=${MOQ_LOCAL-${OBS_MOQ_LOCAL_PINNED:-}}
+if [[ -z "$local_repo" || ! -f "$local_repo/cpp/moq/CMakeLists.txt" ]]; then
     echo "MOQ_LOCAL must point to a moq checkout containing cpp/moq (run inside 'nix develop')" >&2
     exit 1
+fi
+ffi_dir=${MOQ_FFI_DIR:-}
+if [[ $local_repo == "${OBS_MOQ_LOCAL_PINNED:-}" ]]; then
+    ffi_dir=${MOQ_FFI_DIR-${OBS_MOQ_FFI_DIR_PINNED:-}}
+    if [[ $ffi_dir == "${OBS_MOQ_FFI_DIR_PINNED:-}" &&
+        -n ${OBS_MOQ_CPP_PREFIX:-} && -f $OBS_MOQ_CPP_PREFIX/lib/pkgconfig/moq-cpp.pc ]]; then
+        printf '%s\n' "$OBS_MOQ_CPP_PREFIX"
+        exit 0
+    fi
 fi
 if ! command -v flock >/dev/null 2>&1; then
     echo "flock not on PATH; run inside 'nix develop .#plugin-local', which supplies it on every platform" >&2
@@ -59,17 +62,7 @@ fingerprint() {
     fi
 }
 
-resolve_ffi_dir() {
-    local ffi_dir=${MOQ_FFI_DIR:-}
-    if [[ ${MOQ_LOCAL:-} != "${MOQ_LOCAL_PINNED:-}" &&
-        $ffi_dir == "${MOQ_FFI_DIR_PINNED:-}" ]]; then
-        ffi_dir=
-    fi
-    printf '%s\n' "$ffi_dir"
-}
-
-ffi_dir=$(resolve_ffi_dir)
-digest=$(fingerprint "$MOQ_LOCAL" "$ffi_dir" | sha256sum)
+digest=$(fingerprint "$local_repo" "$ffi_dir" | sha256sum)
 key=${digest%% *}
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/obs-moq/moq-cpp/$key"
 mkdir -p "$cache"
@@ -84,7 +77,7 @@ stamp="$cache/stamp"
     fi
     rm -rf "$stamp" "$prefix" "$build"
 
-    cmake --fresh -S "$MOQ_LOCAL/cpp/moq" -B "$build" \
+    cmake --fresh -S "$local_repo/cpp/moq" -B "$build" \
         -C "$repo_root/plugin/cmake/moq-inputs.cmake" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_LIBDIR=lib
@@ -93,7 +86,7 @@ stamp="$cache/stamp"
     cmake --install "$build" --config Release --prefix "$prefix"
     rm -rf "$build"
     # The lock protects this cache entry, not the developer's checkout.
-    built=$(fingerprint "$MOQ_LOCAL" "$ffi_dir" | sha256sum)
+    built=$(fingerprint "$local_repo" "$ffi_dir" | sha256sum)
     if [[ $built != "$digest" ]]; then
         echo "moq-cpp inputs changed during the build, discarding the result" >&2
         rm -rf "$prefix"

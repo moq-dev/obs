@@ -28,7 +28,7 @@ Facts to get right:
 
 ## Quickstart commands
 
-Install the `moq` CLI with `curl -fsSL https://moq.sh | sh` (macOS on Apple silicon, Linux) or `winget install moq-dev.moq` (Windows). Run it outside this repository's `nix develop` shell, whose `MOQ_*` variables it rejects.
+Install the `moq` CLI with `curl -fsSL https://moq.sh | sh` (macOS on Apple silicon, Linux) or `winget install moq-dev.moq` (Windows).
 
 ```sh
 # Bridge: point OBS (Service: Custom) at rtmp://127.0.0.1:1935/live with any stream key

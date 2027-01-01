@@ -47,7 +47,7 @@ if [ -z "$simde_include" ]; then
     exit 1
 fi
 
-moq_prefix=${MOQ_PREFIX:-$("$here/moq.sh")}
+moq_prefix=${OBS_MOQ_PREFIX:-$("$here/moq.sh")}
 moq_include="$moq_prefix/include"
 
 printf -- '-I%s\n' src "$obs_include" "$simde_include" "$moq_include"

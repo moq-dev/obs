@@ -4,6 +4,25 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# Reserve bare MOQ_* names for the CLI. CMake flags such as -DMOQ_FFI_DIR are fine.
+awk '
+    /^[[:space:]]*#/ { next }
+    /(^|[^[:alnum:]_])MOQ_[[:alnum:]_]+/ {
+        print "flake.nix:" NR ": use OBS_MOQ_* for dev shell variables: " $0
+        exit 1
+    }
+' ../flake.nix >&2
+
+check_xcode_guard() {
+    local output
+    if output=$(IN_NIX_SHELL=impure "$@" 2>&1) || [[ $output != "Build the macOS plugin outside 'nix develop' with Xcode." ]]; then
+        echo "Expected the Xcode guard to reject $* inside nix develop, got: $output" >&2
+        exit 1
+    fi
+}
+check_xcode_guard sh/preset.sh macos
+check_xcode_guard ./build.sh --target aarch64-apple-darwin
+
 if grep -Fq '"MOQ_VERSION"' CMakePresets.json; then
     echo "CMakePresets.json must not pin MOQ_VERSION" >&2
     exit 1
@@ -86,12 +105,14 @@ if command -v cmake >/dev/null; then
     checkout="$build_dir/checkout"
     ffi="$build_dir/prebuilt"
     cache="$build_dir/inputs/CMakeCache.txt"
+    unset MOQ_LOCAL MOQ_FFI_DIR
     check_inputs() {
-        local source=$1 package=$2
+        local source=$1 package=$2 expected="MOQ_ARCHIVE_FILE requires an empty MOQ_LOCAL"
         shift 2
-        if MOQ_LOCAL_PINNED="$pinned" MOQ_FFI_DIR_PINNED="$ffi" \
-            cmake -S . -B "$build_dir/inputs" -DMOQ_ARCHIVE_FILE="$archive" "$@" >"$build_dir/configure.log" 2>&1 ||
-            ! grep -Fq "MOQ_ARCHIVE_FILE requires an empty MOQ_LOCAL" "$build_dir/configure.log" ||
+        if [[ -z $source ]]; then expected="moq-cpp archive not found"; fi
+        if OBS_MOQ_LOCAL_PINNED="$pinned" OBS_MOQ_FFI_DIR_PINNED="$ffi" \
+            cmake -S . -B "$build_dir/inputs" -DMOQ_ARCHIVE_FILE="$build_dir/missing.tar.gz" "$@" >"$build_dir/configure.log" 2>&1 ||
+            ! grep -Fq "$expected" "$build_dir/configure.log" ||
             ! grep -Fxq "MOQ_LOCAL:PATH=$source" "$cache" ||
             ! grep -Fxq "MOQ_FFI_DIR:PATH=$package" "$cache"; then
             cat "$build_dir/configure.log" >&2
@@ -99,12 +120,17 @@ if command -v cmake >/dev/null; then
             exit 1
         fi
     }
-    MOQ_LOCAL="$pinned" MOQ_FFI_DIR="$ffi" check_inputs "$pinned" "$ffi"
-    MOQ_LOCAL="$checkout" MOQ_FFI_DIR="$ffi" check_inputs "$checkout" ""
+    check_inputs "$pinned" "$ffi"
+    MOQ_LOCAL="$checkout" check_inputs "$checkout" ""
+    MOQ_LOCAL="$checkout" MOQ_FFI_DIR="$ffi" check_inputs "$checkout" "$ffi"
     MOQ_LOCAL="$checkout" MOQ_FFI_DIR="$build_dir/custom" check_inputs "$checkout" "$build_dir/custom"
-    MOQ_LOCAL="$pinned" MOQ_FFI_DIR="$ffi" check_inputs "$pinned" "$ffi"
-    MOQ_LOCAL="$pinned" MOQ_FFI_DIR="$ffi" check_inputs "$checkout" "" -DMOQ_LOCAL="$checkout" -DMOQ_FFI_DIR=
-    MOQ_LOCAL="$pinned" MOQ_FFI_DIR="$ffi" check_inputs "$pinned" "$ffi" -DMOQ_LOCAL="$pinned"
+    MOQ_LOCAL= check_inputs "" ""
+    MOQ_FFI_DIR= check_inputs "$pinned" ""
+    check_inputs "$pinned" "$ffi"
+    check_inputs "$checkout" "" -DMOQ_LOCAL="$checkout"
+    check_inputs "$pinned" "$ffi" -DMOQ_LOCAL="$pinned"
+    check_inputs "" "" -DMOQ_LOCAL=
+    check_inputs "$pinned" "$ffi" -UMOQ_LOCAL
 fi
 if command -v clang-format >/dev/null; then
     git ls-files 'src/*.cpp' 'src/*.mm' 'src/*.h' 'test/*.cpp' 'test/*.h' | xargs -r clang-format --dry-run --Werror

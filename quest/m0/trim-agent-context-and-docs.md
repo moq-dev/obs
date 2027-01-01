@@ -6,10 +6,6 @@ Once mechanical guards replace the dev-shell, macOS-Xcode, doc-sync, and `RISK.m
 
 Non-goals: modifying Quest-managed `.agents/skills/` or `.claude/skills/` stubs, adding a `CLAUDE.md` shim, adding subdirectory `AGENTS.md` files, or duplicating rules already enforced by `quest context`, `quest hook`, or `just ci`.
 
-## Required
-
-- [Guard nix dev-shell MOQ_ env exports and macOS Xcode builds](/quest/m0/dev-shell-obs-moq-env-prefix.md) - replaces the `MOQ_*` dev-shell and macOS-Xcode prose mechanically before removing prose
-
 ## Plan
 
 Decided 2027-01-01 (maintainer, /quest-run):

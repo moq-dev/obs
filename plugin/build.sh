@@ -83,12 +83,6 @@ if [[ -z "$TARGET" ]]; then
     echo "Detected target: $TARGET"
 fi
 
-# Default to the plugin's own version.
-if [[ -z "$VERSION" ]]; then
-    VERSION=$(tr -d '[:space:]' <"$SCRIPT_DIR/VERSION")
-    echo "Detected version: $VERSION"
-fi
-
 # Map the target triple to a CMake preset and build tree.
 case "$TARGET" in
     *-linux-*)
@@ -96,8 +90,8 @@ case "$TARGET" in
         BUILD_DIR="$SCRIPT_DIR/build_x86_64"
         KIND="unix"
         ;;
-    *-apple-darwin)
-        PRESET="macos"
+    *-apple-darwin | *-apple-darwin[0-9]*)
+        PRESET=$("$SCRIPT_DIR/sh/preset.sh" macos)
         BUILD_DIR="$SCRIPT_DIR/build_macos"
         KIND="macos"
         ;;
@@ -112,6 +106,12 @@ case "$TARGET" in
         ;;
 esac
 
+# Default to the plugin's own version.
+if [[ -z "$VERSION" ]]; then
+    VERSION=$(tr -d '[:space:]' <"$SCRIPT_DIR/VERSION")
+    echo "Detected version: $VERSION"
+fi
+
 # Resolve the output dir to an absolute path before we cd into the plugin
 # directory (cmake --preset reads CMakePresets.json from the current dir).
 mkdir -p "$OUTPUT_DIR"
@@ -120,7 +120,7 @@ cd "$SCRIPT_DIR"
 
 echo "Building obs-moq $VERSION for $TARGET (preset: $PRESET)..."
 # Clear cached archive/source choices when changing package inputs.
-CONFIGURE_ARGS=("-DMOQ_LOCAL=${MOQ_LOCAL:-}" -UMOQ_FFI_DIR -DMOQ_VERSION= "-DMOQ_ARCHIVE_FILE=$MOQ_ARCHIVE_FILE")
+CONFIGURE_ARGS=("-DMOQ_LOCAL=${MOQ_LOCAL-${OBS_MOQ_LOCAL_PINNED:-}}" -UMOQ_FFI_DIR -DMOQ_VERSION= "-DMOQ_ARCHIVE_FILE=$MOQ_ARCHIVE_FILE")
 # Stamp the plugin's compiled-in version (project version, macOS Info.plist,
 # Windows resource) to match what we're building, not buildspec.json's 0.0.1.
 if [[ -n "$VERSION" ]]; then

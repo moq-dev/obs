@@ -1232,6 +1232,8 @@ void TestAudio()
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
 		CHECK(publisher.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		FreezeCatalog(ctx, publisher);
 		auto pcm = TestOk(publisher.broadcast->publish_track("pcm", std::nullopt), "pcm track");
 		auto snapshot = CatalogSnapshot(publisher);
 		auto rendition = snapshot.audio.begin()->second;
@@ -1243,7 +1245,6 @@ void TestAudio()
 		rendition.channel_count = channels;
 		snapshot.audio.clear();
 		snapshot.audio.emplace("pcm", rendition);
-		auto *ctx = static_cast<moq_source *>(source);
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			ctx->connection->retry_audio = {};
@@ -1293,6 +1294,8 @@ void TestAudio()
 		Publisher publisher(relay, "obs/test", false);
 		void *source = createSource();
 		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		FreezeCatalog(ctx, publisher);
 		moq::TrackInfo timed{};
 		timed.timescale = 1'000'000;
 		auto pcm = TestOk(publisher.broadcast->publish_track("pcm", timed), "pcm track");
@@ -1316,7 +1319,6 @@ void TestAudio()
 		};
 		while (int64_t(timestamp_us) < int64_t(g_audio_end / 1000) + lead_us)
 			write();
-		auto *ctx = static_cast<moq_source *>(source);
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			moq_source_subscribe_audio(ctx, ctx->connection, snapshot);
@@ -1340,6 +1342,8 @@ void TestAudio()
 		Publisher publisher(relay, "obs/test", false);
 		void *source = createSource();
 		CHECK(publisher.WriteUntil([] { return g_output_audio > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		FreezeCatalog(ctx, publisher);
 		moq::TrackInfo timed{};
 		timed.timescale = 1'000'000;
 		auto pcm = TestOk(publisher.broadcast->publish_track("pcm", timed), "pcm track");
@@ -1363,7 +1367,6 @@ void TestAudio()
 		};
 		while (timestamp_us < old_end_us - 200'000)
 			write();
-		auto *ctx = static_cast<moq_source *>(source);
 		std::shared_ptr<Track> old;
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
@@ -1762,6 +1765,8 @@ void TestRenditions()
 		Publisher publisher(relay, "obs/test");
 		void *source = createSource();
 		CHECK(publisher.WriteUntil([] { return g_output_frames > 0 && g_output_audio > 0; }));
+		auto *ctx = static_cast<moq_source *>(source);
+		FreezeCatalog(ctx, publisher);
 		auto snapshot = CatalogSnapshot(publisher);
 		const auto video_id = snapshot.video.begin()->first;
 		const auto audio_id = snapshot.audio.begin()->first;
@@ -1843,7 +1848,6 @@ void TestRenditions()
 		playable_audio.sample_rate += 1;
 		catalog.audio.emplace("c", playable_audio);
 
-		auto *ctx = static_cast<moq_source *>(source);
 		{
 			std::lock_guard<std::mutex> lock(ctx->mutex);
 			const auto &conn = ctx->connection;

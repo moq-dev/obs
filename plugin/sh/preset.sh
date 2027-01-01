@@ -2,18 +2,21 @@
 # Detect the CMake preset for the current platform (or use the override).
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
-override=${1:-}
+preset=${1:-}
 
-if [[ -n "$override" ]]; then
-    echo "$override"
-elif [[ "$OSTYPE" == "darwin"* ]]; then
-    echo "macos"
-elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    echo "ubuntu-x86_64"
-elif [[ "$OSTYPE" == "msys" || "$OSTYPE" == "cygwin" ]]; then
-    echo "windows-x64"
-else
-    echo "Unknown platform: $OSTYPE" >&2
+if [[ -z "$preset" ]]; then
+    case "$OSTYPE" in
+        darwin*) preset=macos ;;
+        linux-gnu*) preset=ubuntu-x86_64 ;;
+        msys | cygwin) preset=windows-x64 ;;
+        *)
+            echo "Unknown platform: $OSTYPE" >&2
+            exit 1
+            ;;
+    esac
+fi
+if [[ $preset == macos && (${IN_NIX_SHELL+x} || ${DEVELOPER_DIR:-} == /nix/store/* || ${CC:-} == /nix/store/*) ]]; then
+    echo "Build the macOS plugin outside 'nix develop' with Xcode." >&2
     exit 1
 fi
+echo "$preset"

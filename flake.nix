@@ -167,20 +167,19 @@
             env = {
               OBS_INCLUDE_DIR = "${obs-headers}/include/obs";
               OBS_LINKED_VERSION = obs-linked-version;
-              MOQ_LOCAL = "${moq}";
-              MOQ_LOCAL_PINNED = "${moq}";
-              MOQ_FFI_DIR = "${moq-ffi-prebuilt}";
-              MOQ_FFI_DIR_PINNED = "${moq-ffi-prebuilt}";
+              # The moq CLI reserves MOQ_* for its own configuration.
+              OBS_MOQ_LOCAL_PINNED = "${moq}";
+              OBS_MOQ_FFI_DIR_PINNED = "${moq-ffi-prebuilt}";
               # Keep the prefix off the global include and library paths for local overrides.
-              MOQ_CPP_PREFIX = "${moq-cpp-prefix}";
-              MOQ_CPP_UNIT_OBJ = "${moq-cpp-unit-obj}/moq.o";
-              MOQ_CPP_CXX = "${pkgs.stdenv.cc}/bin/c++";
+              OBS_MOQ_CPP_PREFIX = "${moq-cpp-prefix}";
+              OBS_MOQ_CPP_UNIT_OBJ = "${moq-cpp-unit-obj}/moq.o";
+              OBS_MOQ_CPP_CXX = "${pkgs.stdenv.cc}/bin/c++";
             }
             // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
               # On macOS 27, stdenv's compiler-rt 21 crashes in TSan and hangs in ASan before main.
-              MOQ_SANITIZER_CXX = "${pkgs.llvmPackages_23.clang}/bin/clang++";
+              OBS_MOQ_SANITIZER_CXX = "${pkgs.llvmPackages_23.clang}/bin/clang++";
               # The default atos can block on process inspection over SSH.
-              MOQ_SANITIZER_SYMBOLIZER = pkgs.lib.getExe' pkgs.llvmPackages_23.llvm "llvm-symbolizer";
+              OBS_MOQ_SANITIZER_SYMBOLIZER = pkgs.lib.getExe' pkgs.llvmPackages_23.llvm "llvm-symbolizer";
             };
 
             # plugin/sh/unit.sh compiles with -O0 -Werror, which conflicts with Nix's default _FORTIFY_SOURCE.
