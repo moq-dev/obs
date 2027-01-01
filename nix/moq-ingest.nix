@@ -19,6 +19,7 @@ rustPlatform.buildRustPackage {
       ../ingest/src
       ../ingest/tests
       ../ingest/config.example.toml
+      ../ingest/deploy/aws/cloudformation.yaml
       ../ingest/examples
     ];
   };

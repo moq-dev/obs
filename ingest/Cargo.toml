@@ -35,7 +35,10 @@ bytes = "1"
 hang.workspace = true
 klaw = "0.9"
 proptest = { version = "1", default-features = false, features = ["std"] }
+regex-lite = "0.1"
+tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+yaml-rust2 = { version = "0.11", default-features = false }
 
 [lints]
 workspace = true

@@ -501,7 +501,9 @@ aws cloudformation deploy \
     EnableGlobalAccelerator=false
 ```
 
-`BinaryUrl` installs a prebuilt [release](#install) in seconds. The instances are ARM64, so use the `aarch64-unknown-linux-gnu` tarball. Without it, each new instance compiles `SourceRef` from source on first boot.
+Every new instance needs a durable `BinaryUrl`, including during scale-out. Use the HTTPS URL of the `aarch64-unknown-linux-gnu` [release tarball](#install) above or a same-account `s3://bucket/key` for an ARM64 binary or `.tar.gz`. For private S3 objects, grant the stack’s `InstanceRoleArn` output `s3:GetObject` on that object in the bucket policy. The stack grants no S3 read access itself. To bootstrap a new stack, start with HTTPS, grant access, then update `BinaryUrl`. Expiring presigned URLs can strand replacement instances.
+
+With `BinaryUrl` empty, each new instance builds `SourceRef` from source on first boot. The default pins the `ingest-v0.2.0` commit. Set it explicitly when updating an existing stack that retained an older pin. Boot runs `moq-ingest --check-config` before enabling the service.
 
 These parameters build one static route for a single channel: only `IngestStreamKey` is accepted, and it publishes to the public `MoqTargetBroadcast` name. To route many broadcasters, set `RouteWebhookUrl` (or a full config with `ConfigTomlBase64`) instead.
 
