@@ -7,7 +7,9 @@ shopt -s nullglob globstar
 
 # Read production sources before the two documents. GNU awk comes with the Nix
 # lint shell. Keep the extractors next to the Markdown conventions they check.
-gawk -f - ingest/src/**/*.rs plugin/src/*.{cpp,h,mm} js/src/*.ts llms.txt docs/troubleshooting.md <<'AWK'
+# Paths are relative so the fixtures below can run it on a temporary tree.
+check_docs() {
+    gawk -f - ingest/src/**/*.rs plugin/src/*.{cpp,h,mm} js/src/*.ts llms.txt docs/troubleshooting.md <<'AWK'
 function error(message) {
     print FILENAME ":" FNR ": " message > "/dev/stderr"
     failed = 1
@@ -76,20 +78,25 @@ ENDFILE {
 
 /^## / { section = $0 }
 {
-    # The quickstart invokes moq, flatpak has its own --env, and --config-url
-    # belongs to OBS. Match complete names (including nested route segments).
-    line = $0
-    if (/^moq / || /^flatpak run /) line = ""
-    sub(/With `--config-url`/, "", line)
-    n = patsplit(line, names, /(^|[` /])--[[:alnum:]][[:alnum:]_-]*|MOQ_INGEST_\w+|\/v1\/[[:alnum:]_{}\/.-]+/)
-    for (i = 1; i <= n; i++) mention("ingest", gensub(/^[` /]--/, "--", 1, names[i]))
+    # Match complete names (including nested route segments).
+    n = patsplit($0, names, /MOQ_INGEST_\w+|\/v1\/[[:alnum:]_{}\/.-]+/)
+    for (i = 1; i <= n; i++) mention("ingest", names[i])
 
-    n = patsplit(line, ids, /\<moq_[a-z0-9_]+\>/)
+    # Other sections document flags of moq, OBS, and other programs. In this
+    # one, --config-url belongs to OBS.
+    if (section ~ /moq-ingest/) {
+        line = $0
+        sub(/With `--config-url`/, "", line)
+        n = patsplit(line, names, /(^|[` /])--[[:alnum:]][[:alnum:]_-]*/)
+        for (i = 1; i <= n; i++) mention("ingest", gensub(/^[` /]--/, "--", 1, names[i]))
+    }
+
+    n = patsplit($0, ids, /\<moq_[a-z0-9_]+\>/)
     for (i = 1; i <= n; i++) mention("OBS ID", ids[i])
 
     # Check each OBS settings object independently, including shared keys.
     kind = /`inputSettings`/ ? "source" : /`streamServiceSettings`|debug keys on the stream service/ ? "service" : ""
-    n = split(line, spans, "`")
+    n = split($0, spans, "`")
     for (i = 2; i <= n; i += 2) {
         if (match(spans[i], /^(GET|POST|PUT|PATCH|DELETE) (\/[^ ]+)$/, route) && route[2] !~ /^\/v1\//)
             mention("ingest", route[2])
@@ -99,8 +106,7 @@ ENDFILE {
         if (key ~ /^(insecure_tls|quic_keylog)$/ && /Legacy/ &&
             index(src["plugin"], "obs_data_erase(settings, \"" key "\"")) continue
         if (kind) mention(kind, key)
-        else if (section ~ /^## Plugin over/ || /MoQ service|MoQ Source|plugin setting/ ||
-                 (section !~ /moq-ingest/ && key ~ /_/ && key !~ /^(browser_source|reroute_audio)$/)) {
+        else if (section ~ /^## Plugin over/ || /MoQ service|MoQ Source|plugin setting/) {
             if (!(key in defined["service"] || key in defined["source"] || key in defined["OBS ID"]))
                 error("unknown plugin setting `" key "`")
         }
@@ -173,6 +179,75 @@ END {
     exit failed
 }
 AWK
+}
+
+# Prove what the checker accepts and rejects on a minimal tree, so a loosened
+# pattern fails here instead of silently passing stale documentation.
+fixtures=$(mktemp -d)
+trap 'rm -rf "$fixtures"' EXIT
+mkdir -p "$fixtures"/{ingest/src,plugin/src,js/src,docs}
+cat >"$fixtures/ingest/src/main.rs" <<'RUST'
+#[usage(long, env = "MOQ_INGEST_RTMP_BIND")]
+rtmp_bind: String,
+RUST
+echo '.route("/v1/streams", get(streams))' >"$fixtures/ingest/src/admin.rs"
+cat >"$fixtures/plugin/src/moq-service.cpp" <<'CPP'
+info.id = "moq_service";
+obs_data_get_string(settings, "server");
+CPP
+cat >"$fixtures/plugin/src/moq-source.cpp" <<'CPP'
+info.id = "moq_source";
+obs_data_get_bool(settings, "pause_when_hidden");
+CPP
+echo 'info.id = "moq_opus";' >"$fixtures/plugin/src/moq-audio-encoder.cpp"
+
+# expect <error, or empty to pass> <troubleshooting text> [<llms.txt name to omit>]
+expect() {
+    local want=$1 doc=$2 omit=${3:-} got status=0
+    sed "s|\`$omit\`||" >"$fixtures/llms.txt" <<'MD'
+## Plugin over obs-websocket
+`moq_service` `moq_source` `moq_opus`
+`streamServiceSettings` key `server`
+`inputSettings` key `pause_when_hidden`
+## `moq-ingest`
+`--rtmp-bind` `MOQ_INGEST_RTMP_BIND` `GET /v1/streams`
+MD
+    printf '%s\n' "$doc" >"$fixtures/docs/troubleshooting.md"
+    got=$(cd "$fixtures" && check_docs 2>&1) || status=$?
+    # Exactly one error, or none: an unrelated failure must not satisfy a case.
+    if [[ -z $want && $status == 0 && -z $got ]]; then return; fi
+    if [[ -n $want && $status == 1 && $got == *": $want"* && $got != *$'\n'* ]]; then return; fi
+    printf 'check-contracts fixture: expected %s for:\n%s\ngot (exit %s): %s\n' "${want:-no error}" "$doc" "$status" "$got" >&2
+    exit 1
+}
+
+# Names of other programs pass outside the sections that own ours.
+expect '' $'## OBS crashes on quit\nStart without `--minimize-to-tray`. The stack shows `copy_audio_data`.'
+expect '' $'## Logs\nmoq --connect URL\nflatpak run --env=RUST_LOG=debug com.obsproject.Studio'
+expect '' $'## `moq-ingest` problems\nmoq-ingest --rtmp-bind ADDR\nWith `--config-url`, OBS downloads it.'
+
+# Flags are ours in moq-ingest sections. Variables and routes are ours anywhere.
+expect 'unknown ingest `--bogus`' $'## `moq-ingest` problems\n### Rejected\nmoq-ingest --bogus'
+expect 'unknown ingest `--minimize-to-tray`' $'## `moq-ingest` problems\nPass `--minimize-to-tray`.'
+expect 'unknown ingest `MOQ_INGEST_BOGUS`' $'## Logs\nSet `MOQ_INGEST_BOGUS`.'
+expect 'unknown ingest `/v1/bogus`' $'## Logs\nCall `GET /v1/bogus`.'
+
+# Each plugin-setting context still rejects unknown names.
+expect 'unknown plugin setting `bogus_key`' $'## Plugin over obs-websocket\nSet `bogus_key`.'
+expect 'unknown source `server`' $'## Setup\n`inputSettings` key `server`.'
+expect 'unknown service `pause_when_hidden`' $'## Setup\n`streamServiceSettings` key `pause_when_hidden`.'
+for context in 'MoQ service' 'MoQ Source' 'plugin setting'; do
+    expect 'unknown plugin setting `bogus_key`' $'## Setup\n'"Set the $context \`bogus_key\`."
+done
+expect 'unknown OBS ID `moq_bogus`' $'## Setup\nAdd `moq_bogus`.'
+
+# llms.txt must document every public name.
+expect 'missing ingest `--rtmp-bind` from ingest/src/main.rs' '' --rtmp-bind
+expect 'missing ingest `MOQ_INGEST_RTMP_BIND` from ingest/src/main.rs' '' MOQ_INGEST_RTMP_BIND
+expect 'missing service `server` from plugin/src/moq-service.cpp' '' server
+expect 'missing source `pause_when_hidden` from plugin/src/moq-source.cpp' '' pause_when_hidden
+
+check_docs
 
 # Follow both ./ and owner/repo/...@ref calls to self-hosted workflows.
 # Only a path listed in its own High bullet counts, not a prose reference.
