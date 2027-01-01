@@ -160,7 +160,7 @@ Once connected:
 | `the MoQ plugin is not loaded` | [Install the plugin](../plugin/README.md#install), or update OBS if the message names a version. |
 | `stop OBS's running outputs first` | Stop the stream, recording, replay buffer, and virtual camera before `configure`. |
 | `connected streaming account` | The target profile has `Auth/Type` set. Disconnect the account in **Settings → Stream**, or configure a separate profile. |
-| `invalid relay URL`, `Unsupported relay URL scheme`, or `relay URL must include` | Use a complete MoQ URL with one of `http`, `https`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, or `unix`. Include a host for network schemes, a port for `tcp` and `tls`, and a path for `unix`. |
+| `invalid relay URL`, `unsupported relay URL scheme`, or `relay URL must include` | Use a complete MoQ URL with one of `http`, `https`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, or `unix`. Include a host for network schemes, a port for `tcp` and `tls`, and a path for `unix`. |
 | `WHIP URL` or `Bearer token requires a secure WHIP URL` | WHIP endpoints must use HTTPS. Loopback HTTP is allowed only without a token. Pass the final HTTPS endpoint because OBS can forward a bearer token across redirects. |
 | `remove the jwt parameter` | Remove `?jwt=` from the URL and pass the credential as `token`. The SDK rejects mixed-case and encoded JWT keys too, even when no token field is set. |
 | `token must not be blank or padded` | Pass a non-empty token without leading or trailing whitespace. Cleartext relay schemes cannot carry bearer tokens. |

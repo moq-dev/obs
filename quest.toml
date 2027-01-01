@@ -39,6 +39,13 @@ phase = "fast"
 dev_shell = "lint"
 run = "quest check"
 
+[tests.contracts]
+tier = "gate"
+phase = "fast"
+dev_shell = "lint"
+paths = ["llms.txt", "docs/troubleshooting.md", "RISK.md", ".github/workflows/", "sh/check-contracts.sh", "ingest/src/", "plugin/src/", "js/src/"]
+run = "sh/check-contracts.sh"
+
 [tests.actionlint]
 tier = "gate"
 phase = "fast"

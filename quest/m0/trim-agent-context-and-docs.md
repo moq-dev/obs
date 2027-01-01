@@ -9,7 +9,6 @@ Non-goals: modifying Quest-managed `.agents/skills/` or `.claude/skills/` stubs,
 ## Required
 
 - [Guard nix dev-shell MOQ_ env exports and macOS Xcode builds](/quest/m0/dev-shell-obs-moq-env-prefix.md) - replaces the `MOQ_*` dev-shell and macOS-Xcode prose mechanically before removing prose
-- [Gate llms.txt, troubleshooting.md, and RISK.md workflow coverage in just ci](/quest/m0/docs-and-risk-contract-guards.md) - replaces the `llms.txt` and `docs/troubleshooting.md` sync prose in `AGENTS.md` mechanically before removing it
 
 ## Plan
 
