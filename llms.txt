@@ -14,7 +14,7 @@ Facts to get right:
 ## Components
 
 - [Plugin `obs-moq`](plugin/README.md): MoQ output, MoQ Source, MoQ Opus encoder (`moq_opus`), and dock for OBS Studio 33.0 or newer. On Mac it requires Apple silicon and macOS 13 or newer.
-- On macOS and Windows, `OBS_DEPS_DIR` overrides the plugin's downloaded OBS dependency cache. The cache is keyed by the `plugin/buildspec.json` SHA-256 and locked per key for safe sharing across worktrees.
+- On macOS and Windows, `OBS_DEPS_DIR` overrides the plugin's downloaded OBS dependency cache. Worktrees can share it.
 - [Browser SDK `@moq/obs`](js/README.md): set up a user's OBS from a web page over obs-websocket 5
 - [Ingest server `moq-ingest`](ingest/README.md): route RTMP(S) to MoQ and RTMP(S), with failover. Has every flag, JSON format, and metric
 - [Example ingest config](ingest/config.example.toml): every config section, with comments
@@ -55,15 +55,15 @@ Behavior and examples: [SDK README](js/README.md).
 - `connect({ password, port = 4455, signal })` returns an `Obs`. Methods: `configure`, `start`, `stop`, `addSource`, `close`. State: `version`, `plugin`, `stream` (`stopped`, `starting`, `live`, `reconnecting`, `stopping`), `stats`, `closed`.
 - `configure({ profile, destination, video, audio })` writes a dedicated OBS profile (`MoQ` by default). It refuses while any output runs or when the target profile has `Auth/Type` set. Bitrates are in bits per second. `start()` and `stop()` reject while it is in flight.
 - `destination: { kind: "moq", url, broadcast, token, renditions }`: `http`, `https`, `ws`, `wss`, `moqt`, `moql`, `tcp`, `tls`, or `unix` URLs. `?jwt=` is rejected in any case or encoding; pass `token`, which cannot be blank or padded. Broadcasts reject whitespace and empty segments.
-- `destination: { kind: "rtmp", server, key, multitrack }`: `rtmp:` or `rtmps:` with a hostname and no `//` in the path. Optional `multitrack` is a key-free GoLiveConfig, saved and logged by OBS as its Custom Config Override. Fetch it server-side (no CORS) with the creator's OS, `capabilities.gpu` (empty selects x264 software encoding), and canvas size/FPS. If an encoder fails, accepting OBS's prompt continues single-track.
+- `destination: { kind: "rtmp", server, key, multitrack }`: `rtmp:` or `rtmps:` with a hostname and no `//` in the path. Optional `multitrack` is a key-free GoLiveConfig, saved and logged by OBS as its Custom Config Override. Fetch it server-side (no CORS) with the creator's OS, `capabilities.gpu` (empty selects x264 software encoding), and canvas size/FPS.
 - MoQ and RTMP URLs reject whitespace, backslashes, fragments, empty userinfo and cleartext userinfo.
 - `destination: { kind: "whip", url, token }`: HTTPS, except loopback HTTP without a token. Pass the final endpoint: OBS follows redirects with `CURLOPT_UNRESTRICTED_AUTH` and can forward the token. Stock `moq import webrtc` does not verify tokens, so put an authenticating TLS proxy in front.
-- `addSource({ url, broadcast, token, name, scene, enabled, upsert })` adds a native source (needs the plugin). All new sources start hidden. `scene` is `"program" | "preview" | { name: string }` (a literal name). `upsert: true` replaces only the same input kind.
+- `addSource({ url, broadcast, token, name, scene, enabled, upsert })` adds a native source (needs the plugin). New sources start hidden unless `enabled: true`. `scene` is `"program" | "preview" | { name: string }` (a literal name). `upsert: true` replaces only the same input kind.
 - `addSource({ kind: "browser", page: "https://moq.watch", url: "https://cdn.moq.dev/anon", broadcast: "live/guest.hang" })` adds a stock `browser_source` at `<page>/<project>/<broadcast>?obs=1&relay=<encoded-base>#jwt=<encoded-token>`, where the last relay path segment is the project. Choose a trusted page: its JavaScript sees the relay and token. Use HTTPS without userinfo, query or fragment. Loopback HTTP is allowed, but a token requires an HTTPS relay. Defaults: 1920×1080, `rerouteAudio: true` (`reroute_audio`), `shutdown: true`.
 - On macOS, `BrowserStallError` means the source was kept but needs an OBS restart to play. Guests added while any output is active are not checked and [can stay blank](docs/troubleshooting.md#a-browser-source-guest-is-blank).
-- On macOS, stock OBS 33.1.0 can [crash on quit](docs/troubleshooting.md#obs-crashes-on-quit-with-browser-source-audio) with Browser Source mixer audio if started minimized to the system tray. Show the main window at launch, or use `rerouteAudio: false` and check audio separately.
+- On macOS, stock OBS 33.1.0 can [crash on quit](docs/troubleshooting.md#obs-crashes-on-quit-with-browser-source-audio) with Browser Source mixer audio if started minimized to the system tray.
 - `ConnectError.reason`: `denied`, `unreachable`, `refused`, `blocked`, `unsupported`. `RequestError` has `request` and `code` (601: the name is taken). `BrowserStallError` has `source`.
-- For MoQ, `start()` waits up to 30 seconds for relay acceptance and rejects on failure. A slow dial can still connect later. OBS 33 rejects `StopStream` with code 501 during the initial dial; force-stopping cancels it. Watch `stream` and verify playback.
+- For MoQ, `start()` waits up to 30 seconds for relay acceptance and rejects on failure, though a slow dial can still connect later. OBS 33 rejects `StopStream` with code 501 during the initial dial; force-stopping cancels it. Watch `stream` and verify playback.
 
 ## `moq-ingest`
 
