@@ -33,7 +33,7 @@ impl Metrics {
 				"# HELP moq_ingest_streams_accepted_total Total RTMP publishes accepted.\n",
 				"# TYPE moq_ingest_streams_accepted_total counter\n",
 				"moq_ingest_streams_accepted_total {}\n",
-				"# HELP moq_ingest_streams_rejected_total Total RTMP publishes rejected.\n",
+				"# HELP moq_ingest_streams_rejected_total Rejected publishes and RTMP play requests dropped at capacity.\n",
 				"# TYPE moq_ingest_streams_rejected_total counter\n",
 				"moq_ingest_streams_rejected_total {}\n",
 				"# HELP moq_ingest_messages_ingested_total Total RTMP messages ingested.\n",

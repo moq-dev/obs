@@ -8,31 +8,449 @@ use std::time::Duration;
 
 use axum::Router as AxumRouter;
 
+async fn pending_request(
+	play: bool,
+) -> (
+	moq_rtmp::Request<impl RtmpStream + 'static>,
+	std::pin::Pin<Box<impl Future<Output = moq_rtmp::Forward<impl RtmpStream>> + 'static>>,
+) {
+	// Let the client pipeline its handshake. A one-byte receive window
+	// blocks either reply as soon as the client stops reading.
+	let (send, input) = tokio::io::duplex(4096);
+	let (output, receive) = tokio::io::duplex(1);
+	let client = tokio::io::join(receive, send);
+	let server = tokio::io::join(input, output);
+	let url = "rtmp://localhost/live".parse().unwrap();
+	let client = moq_rtmp::Client::with_stream(client, &url).await.unwrap();
+	let mut request = Box::pin(async move {
+		if play {
+			let origin = moq_tokio::origin::spawn();
+			let path = moq_net::Path::try_from("cam").unwrap();
+			client.pull(moq_rtmp::Pull::new("key", &origin, path)).await.unwrap();
+			panic!("unexpected playback");
+		}
+		client.forward("key").await.unwrap()
+	});
+	let peer = "127.0.0.1:1935".parse().unwrap();
+	let pending = tokio::select! {
+		req = moq_rtmp::Request::handshake(server, peer) => req.unwrap().unwrap(),
+		_ = &mut request => panic!("client finished before reply"),
+	};
+	(pending, request)
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_bounds_publish_and_play_before_spawning() {
+	moq_tokio::crypto::install_default();
+	let (_stop, shutdown_rx) = watch::channel(false);
+	let runtime = Runtime {
+		router: Router::new(vec![], Default::default(), reqwest::Client::new()),
+		registry: StreamRegistry::new(2),
+		moq_client: moq_tokio::connect::Config::default().init(Default::default()).unwrap(),
+		rtmp_tls: Arc::new(moq_tokio::connect::Config::default().tls.build().unwrap()),
+		failover: FailoverConfig::default(),
+		metrics: Arc::default(),
+		shutdown_rx,
+		origin_pool: moq_net::cache::Pool::new(Default::default()),
+	};
+	let mut sessions = tokio::task::JoinSet::new();
+	let mut clients = Vec::new();
+	for play in [false, true, true, false] {
+		let (request, client) = pending_request(play).await;
+		clients.push(client);
+		crate::spawn_request(&mut sessions, request, &runtime);
+	}
+	assert_eq!(sessions.len(), 2);
+	sessions.join_all().await;
+	// One denied publish and both over-capacity requests.
+	assert_eq!(runtime.metrics.streams_rejected_total.load(Ordering::Relaxed), 3);
+	let (request, _client) = pending_request(false).await;
+	let mut sessions = tokio::task::JoinSet::new();
+	crate::spawn_request(&mut sessions, request, &runtime);
+	assert_eq!(sessions.len(), 1);
+	sessions.join_all().await;
+	runtime.moq_client.close().await;
+}
+
+fn lifecycle_session() -> (
+	Session<MemorySessionDialer>,
+	watch::Sender<bool>,
+	mpsc::UnboundedReceiver<String>,
+) {
+	moq_tokio::crypto::install_default();
+	let (stop, shutdown_rx) = watch::channel(false);
+	let (dial, dials) = mpsc::unbounded_channel();
+	let metrics = Arc::new(Metrics::default());
+	// An unsupported URL scheme makes every queued event fail locally and
+	// increments webhook_errors_total, without any DNS or network activity.
+	let router = Router::configured(
+		vec![],
+		WebhookConfig {
+			event_url: Some("test://events".parse().unwrap()),
+			..Default::default()
+		},
+		reqwest::Client::new(),
+		1,
+		metrics.clone(),
+	);
+	(
+		Session {
+			router,
+			registry: StreamRegistry::new(1),
+			failover: FailoverConfig::default(),
+			metrics,
+			shutdown_rx,
+			dial: Box::new(move |spec| {
+				dial.send(spec.id.clone()).unwrap();
+				Dialer::Memory(mpsc::unbounded_channel().0)
+			}),
+		},
+		stop,
+		dials,
+	)
+}
+
+async fn poll_pending(future: impl Future) {
+	tokio::select! {
+		biased;
+		_ = future => panic!("session finished unexpectedly"),
+		_ = std::future::ready(()) => {}
+	}
+}
+
+async fn publish_cam<S: RtmpStream>(
+	publish: Publish<S>,
+	session: Session<MemorySessionDialer>,
+	targets: Vec<TargetSpec>,
+) {
+	let permit = session.registry.admit(&session.metrics).unwrap();
+	run_authorized(publish, session, "cam".into(), targets, permit).await;
+}
+
+async fn cancel_open(shutdown: bool) {
+	let (session, stop, dials) = lifecycle_session();
+	let (registry, metrics, router) = (
+		session.registry.clone(),
+		session.metrics.clone(),
+		session.router.clone(),
+	);
+	let (moq_rtmp::Request::Publish(publish), _client) = pending_request(false).await else {
+		panic!()
+	};
+	let mut opening = std::pin::pin!(publish_cam(
+		publish,
+		session,
+		vec![target("old", "key", TargetRole::Active)]
+	));
+	poll_pending(&mut opening).await;
+	assert_eq!(registry.active_count().await, 1);
+	let start = tokio::time::Instant::now();
+	if shutdown {
+		stop.send(true).unwrap();
+		opening.await;
+	} else {
+		let (moq_rtmp::Request::Publish(next), _client) = pending_request(false).await else {
+			panic!()
+		};
+		let (mut replacement, _stop, _dials) = lifecycle_session();
+		replacement.registry = registry.clone();
+		let mut takeover = std::pin::pin!(publish_cam(next, replacement, vec![]));
+		poll_pending(&mut takeover).await;
+		opening.await;
+		assert_eq!(registry.active_count().await, 1);
+		assert!(registry.terminate("cam").await);
+		takeover.await;
+	}
+	assert_eq!(start.elapsed(), Duration::ZERO);
+	assert_eq!(registry.active_count().await, 0);
+	assert!(dials.is_empty());
+	assert_eq!(metrics.streams_accepted_total.load(Ordering::Relaxed), 0);
+	assert_eq!(metrics.streams_active.load(Ordering::Relaxed), 0);
+	router.flush().await;
+	assert_eq!(metrics.webhook_errors_total.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_cancels_blocked_open_before_start() {
+	cancel_open(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_cancels_blocked_open_before_start() {
+	cancel_open(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn opening_applies_updates_before_first_dial() {
+	let (session, _stop, mut dials) = lifecycle_session();
+	let registry = session.registry.clone();
+	let (moq_rtmp::Request::Publish(publish), client) = pending_request(false).await else {
+		panic!()
+	};
+	let mut opening = std::pin::pin!(publish_cam(
+		publish,
+		session,
+		vec![target("old", "old", TargetRole::Active)]
+	));
+	poll_pending(&mut opening).await;
+	assert!(
+		registry
+			.update_targets(
+				"cam",
+				vec![
+					target("disabled", "key", TargetRole::Active),
+					target("backup", "other", TargetRole::Standby)
+				]
+			)
+			.await
+	);
+	poll_pending(&mut opening).await;
+	assert_eq!(
+		registry
+			.apply_break_glass(BreakGlassState {
+				disabled_groups: ["disabled".into()].into(),
+				promoted_groups: ["backup".into()].into(),
+				..Default::default()
+			})
+			.await,
+		1
+	);
+	let control = async {
+		let _encoder = client.await;
+		assert_eq!(dials.recv().await.as_deref(), Some("backup"));
+		assert!(registry.terminate("cam").await);
+	};
+	tokio::join!(opening, control);
+	assert!(dials.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_deadline_rejects_without_bypassing_predecessor() {
+	let (session, _stop, _dials) = lifecycle_session();
+	let (mut replacement, _stop2, dials) = lifecycle_session();
+	let registry = session.registry.clone();
+	replacement.registry = registry.clone();
+	let metrics = replacement.metrics.clone();
+	let (moq_rtmp::Request::Publish(old), _client) = pending_request(false).await else {
+		panic!()
+	};
+	let (moq_rtmp::Request::Publish(new), _next) = pending_request(false).await else {
+		panic!()
+	};
+	let mut first = std::pin::pin!(publish_cam(old, session, vec![]));
+	let mut second = std::pin::pin!(publish_cam(
+		new,
+		replacement,
+		vec![target("out", "key", TargetRole::Active)]
+	));
+	poll_pending(&mut first).await;
+	poll_pending(&mut second).await;
+	// Withhold the predecessor's poll, even after its cancellation is queued.
+	tokio::time::advance(Duration::from_secs(2)).await;
+	poll_pending(&mut second).await;
+	assert_eq!(metrics.streams_rejected_total.load(Ordering::Relaxed), 1);
+	assert_eq!(registry.active_count().await, 1);
+	first.await;
+	second.await;
+	assert!(dials.is_empty());
+	assert_eq!(registry.active_count().await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn static_reconnect_joins_another_ids_rtmp_drain() {
+	static_reconnect(2, false).await;
+	static_reconnect(1, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn static_reconnect_restoring_a_disabled_key_joins_its_drain() {
+	static_reconnect(1, true).await;
+}
+
+async fn static_reconnect(capacity: usize, disabled: bool) {
+	moq_tokio::crypto::install_default();
+	let config: crate::config::Config = toml::from_str(
+		r#"
+		[[routes]]
+		stream_key = "*"
+		targets = [{ id = "out", kind = "rtmp", url = "rtmp://example.org/live/key" }]
+	"#,
+	)
+	.unwrap();
+	let router = Router::new(config.routes, config.webhook, reqwest::Client::new());
+	let registry = StreamRegistry::new(capacity);
+	let (_stop, shutdown) = watch::channel(false);
+	let (tx, mut rx) = mpsc::unbounded_channel();
+	let previous = Arc::new(Mutex::new(None));
+	let count = Arc::new(AtomicUsize::new(0));
+	let session = || {
+		memory_session(
+			router.clone(),
+			registry.clone(),
+			shutdown.clone(),
+			tx.clone(),
+			previous.clone(),
+			count.clone(),
+		)
+	};
+	let mut first = session();
+	first.failover.target_queue_capacity = 3;
+	let metrics = first.metrics.clone();
+	let (moq_rtmp::Request::Publish(publish), client) = pending_request(false).await else {
+		panic!()
+	};
+	let permit = registry.admit(&metrics).unwrap();
+	let mut first = std::pin::pin!(run_publish(publish, first, permit));
+	let mut encoder = tokio::select! {
+		_ = &mut first => panic!("first session ended"),
+		encoder = client => encoder,
+	};
+	*previous.lock().unwrap() = Some(rx.recv().await.unwrap());
+	let id = registry.list().await.pop().unwrap().id;
+	for ts in 0..4 {
+		encoder
+			.send(&Message::new(MessageKind::Audio, vec![0xaf, 1, 0].into(), ts))
+			.await
+			.unwrap();
+	}
+	encoder.finish().await.unwrap();
+	tokio::task::unconstrained(poll_pending(&mut first)).await;
+	assert_eq!(metrics.streams_active.load(Ordering::Relaxed), 0);
+	let start = tokio::time::Instant::now();
+	let (moq_rtmp::Request::Publish(next), client) = pending_request(false).await else {
+		panic!()
+	};
+	let permit = registry.admit(&metrics).unwrap();
+	if disabled {
+		router
+			.set_break_glass(BreakGlassState {
+				disabled_groups: ["rtmp".into()].into(),
+				..Default::default()
+			})
+			.await;
+	}
+	let reconnect = run_publish(next, session(), permit);
+	let control = async {
+		let _encoder = client.await;
+		if disabled {
+			assert_eq!(registry.apply_break_glass(router.clear_break_glass().await).await, 1);
+		}
+		let _upstream = rx.recv().await.unwrap();
+		let new = registry.list().await.pop().unwrap().id;
+		assert_ne!(new, id);
+		assert!(registry.terminate(&new).await);
+	};
+	tokio::join!(first, reconnect, control);
+	assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+async fn drain_full_queues(reconnect: bool) {
+	let (mut session, _stop, _dials) = lifecycle_session();
+	let registry = session.registry.clone();
+	let metrics = session.metrics.clone();
+	let (rtmp_tx, mut rtmp_rx) = mpsc::unbounded_channel();
+	let (moq_tx, mut moq_rx) = mpsc::unbounded_channel();
+	session.dial = Box::new(move |spec| {
+		Dialer::Memory(match spec.destination {
+			Destination::Rtmp { .. } => rtmp_tx.clone(),
+			Destination::Moq { .. } => moq_tx.clone(),
+		})
+	});
+	session.failover.target_queue_capacity = 3;
+	let rtmp = target("out", "key", TargetRole::Active);
+	let mut moq = target("moq", "unused", TargetRole::Active);
+	moq.destination = Destination::Moq {
+		url: "https://localhost".parse().unwrap(),
+		broadcast: "live/cam".into(),
+	};
+	let (moq_rtmp::Request::Publish(publish), client) = pending_request(false).await else {
+		panic!()
+	};
+	let mut first = std::pin::pin!(publish_cam(
+		publish,
+		session,
+		if reconnect {
+			vec![rtmp.clone(), moq]
+		} else {
+			vec![rtmp.clone()]
+		}
+	));
+	let mut encoder = tokio::select! {
+		_ = &mut first => panic!("first session ended"),
+		encoder = client => encoder,
+	};
+	let old = rtmp_rx.recv().await.unwrap();
+	let lingering = if reconnect { moq_rx.recv().await } else { None };
+	// Feed the entire queue in one supervisor poll, while neither worker can run.
+	// Each memory transport holds one message, leaving a blocked write and a tail.
+	for ts in 0..4 {
+		encoder
+			.send(&Message::new(MessageKind::Audio, vec![0xaf, 1, 0].into(), ts))
+			.await
+			.unwrap();
+	}
+	encoder.finish().await.unwrap();
+	tokio::task::unconstrained(poll_pending(&mut first)).await;
+	assert_eq!(
+		metrics.messages_dropped_total.load(Ordering::Relaxed),
+		if reconnect { 2 } else { 1 }
+	);
+	assert_eq!(metrics.streams_active.load(Ordering::Relaxed), 0);
+	assert!(!registry.update_targets("cam", vec![rtmp.clone()]).await);
+	assert_eq!(registry.apply_break_glass(BreakGlassState::default()).await, 0);
+	let start = tokio::time::Instant::now();
+	if reconnect {
+		let (moq_rtmp::Request::Publish(next), client) = pending_request(false).await else {
+			panic!()
+		};
+		let (mut replacement, _stop, _dials) = lifecycle_session();
+		replacement.registry = registry.clone();
+		let (tx, mut rx) = mpsc::unbounded_channel();
+		replacement.dial = Box::new(move |_| {
+			assert!(old.is_closed(), "concurrent publishers for key");
+			Dialer::Memory(tx.clone())
+		});
+		let takeover = publish_cam(next, replacement, vec![rtmp]);
+		let control = async {
+			let _encoder = client.await;
+			let _upstream = rx.recv().await.unwrap();
+			assert_eq!(start.elapsed(), Duration::ZERO);
+			assert!(registry.terminate("cam").await);
+		};
+		tokio::select! {
+			_ = &mut first => panic!("replacement waited for MoQ"),
+			_ = async { tokio::join!(takeover, control); } => {}
+		}
+	} else {
+		first.await;
+		assert_eq!(start.elapsed(), Duration::from_secs(1));
+		assert!(old.is_closed(), "RTMP drain exceeded one second");
+		assert_eq!(registry.active_count().await, 0);
+		return;
+	}
+	let mut lingering = lingering.unwrap();
+	tokio::time::advance(Duration::from_secs(2)).await;
+	// The independent MoQ drain still owns every queued message.
+	for ts in 0..3 {
+		assert_eq!(lingering.recv().await.unwrap().timestamp, ts);
+	}
+	first.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn clean_unpublish_bounds_rtmp_drain() {
+	drain_full_queues(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rapid_reconnect_joins_rtmp_before_dial_without_waiting_for_moq() {
+	drain_full_queues(true).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn stalled_publish_and_play_rejections_release_the_connection() {
 	for play in [false, true] {
-		// Let the client pipeline its handshake. A one-byte receive window
-		// blocks either reply as soon as the client stops reading.
-		let (send, input) = tokio::io::duplex(4096);
-		let (output, receive) = tokio::io::duplex(1);
-		let client = tokio::io::join(receive, send);
-		let server = tokio::io::join(input, output);
-		let url = "rtmp://localhost/live".parse().unwrap();
-		let client = moq_rtmp::Client::with_stream(client, &url).await.unwrap();
-		let mut request = std::pin::pin!(async {
-			if play {
-				let origin = moq_tokio::origin::spawn();
-				let path = moq_net::Path::try_from("cam").unwrap();
-				client.pull(moq_rtmp::Pull::new("key", &origin, path)).await.unwrap();
-			} else {
-				client.forward("key").await.unwrap();
-			}
-		});
-		let peer = "127.0.0.1:1935".parse().unwrap();
-		let pending = tokio::select! {
-			req = moq_rtmp::Request::handshake(server, peer) => req.unwrap().unwrap(),
-			_ = &mut request => panic!("client finished before rejection"),
-		};
+		let (pending, _client) = pending_request(play).await;
 		let start = tokio::time::Instant::now();
 		match pending {
 			moq_rtmp::Request::Publish(publish) if !play => crate::reject(publish.reject("publish denied")).await,
@@ -159,7 +577,8 @@ where
 		else {
 			panic!("expected publisher");
 		};
-		run_publish(publish, session).await;
+		let permit = session.registry.admit(&session.metrics).unwrap();
+		run_publish(publish, session, permit).await;
 	});
 	let client = moq_rtmp::Client::with_stream(client, &"rtmp://localhost/live".parse().unwrap())
 		.await
@@ -741,7 +1160,8 @@ async fn simulate(enhanced: bool, auto: bool, shutdown: bool) {
 		else {
 			panic!("expected publisher");
 		};
-		run_publish(publish, session).await;
+		let permit = session.registry.admit(&session.metrics).unwrap();
+		run_publish(publish, session, permit).await;
 	});
 	let client = moq_rtmp::Client::with_stream(client, &"rtmp://localhost/live".parse().unwrap())
 		.await
