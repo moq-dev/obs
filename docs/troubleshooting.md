@@ -273,7 +273,9 @@ If viewers hear audio but see no video after promotion, the destination probably
 
 ### The encoder is rejected
 
-The reason goes to the encoder and to the `moq-ingest` log:
+If the connection closes without a rejection message, check the [rejection counter](../ingest/README.md#metrics) and routing webhook latency. At `min(rtmp.max_streams, 128)` pending requests, the server closes new publish and play requests before routing. On reconnect, `previous publisher still draining at takeover deadline` means the old RTMP writers did not exit within two seconds. Reconnect after they exit.
+
+For explicit rejections, check the encoder and the `moq-ingest` log.
 
 | Reason | Fix |
 | --- | --- |

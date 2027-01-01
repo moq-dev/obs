@@ -310,6 +310,12 @@ Each target takes these fields, here and in `PUT /v1/streams/{id}/targets`:
 
 Webhook and admin target payloads reject unknown fields, blank IDs or groups, duplicate IDs, empty target lists, and fields belonging to the other protocol. A routing webhook `allow: true` response must contain only usable destinations. A malformed standby target fails the whole approval. The optional `stream_id` must be a nonblank single path segment without whitespace or control characters.
 
+Return a stable `stream_id` to let a reconnecting encoder take over a live slot. If the previous publisher has not exited within two seconds, the server closes the replacement connection.
+
+A clean unpublish frees the live slot and gives RTMP outputs up to one second to flush. A reconnect using the same ID or RTMP destination and key interrupts the flush and waits for the old writers to exit before dialing. This also covers static routes with generated IDs. MoQ can keep serving the finished broadcast to late subscribers without delaying the replacement.
+
+Routing and rejection writes share a separate limit of `min(rtmp.max_streams, 128)` pending requests. At that limit the server closes new publish and play requests before spawning work or contacting the webhook.
+
 ## Provider RTMP(S) Tee Examples
 
 Each example tees one channel to MoQ and a provider's RTMPS ingest, and is parsed and routed by `cargo test`:
@@ -456,7 +462,7 @@ It answers `202` with an empty body after synchronous validation. Invalid JSON s
 | --- | --- | --- |
 | `moq_ingest_streams_active` | gauge | RTMP streams now live |
 | `moq_ingest_streams_accepted_total` | counter | Publishes accepted |
-| `moq_ingest_streams_rejected_total` | counter | Publishes rejected |
+| `moq_ingest_streams_rejected_total` | counter | Rejected publishes plus play requests dropped at capacity |
 | `moq_ingest_messages_ingested_total` | counter | RTMP messages received |
 | `moq_ingest_bytes_ingested_total` | counter | RTMP payload bytes received |
 | `moq_ingest_messages_forwarded_total{kind="moq"\|"rtmp"}` | counter | Messages forwarded |

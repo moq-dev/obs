@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use moq_rtmp::{HeaderCache, Publish, Stream as RtmpStream};
 use serde::Serialize;
-use tokio::sync::{RwLock, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{OwnedSemaphorePermit, RwLock, RwLockReadGuard, Semaphore, mpsc, watch};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use crate::config::FailoverConfig;
@@ -18,13 +18,17 @@ use crate::router::{BreakGlassState, Router, WebhookEvent, unix_now};
 use crate::sink::{Dialer, Event, SinkInput, TargetStatus, Worker};
 use crate::target::{Destination, TargetRole, TargetSpec, TargetState};
 
+const TAKEOVER_WAIT: Duration = Duration::from_secs(2);
+// Leave half the takeover window for cancellation and joining stalled workers.
+const RTMP_DRAIN: Duration = Duration::from_secs(TAKEOVER_WAIT.as_secs() / 2);
+
 /// Commands sent from the Admin API to a live [`StreamSession`].
 pub enum StreamCommand {
 	/// Replace this stream's configured target specs live without dropping the encoder.
 	UpdateTargets(Vec<TargetSpec>),
 	/// Re-evaluate active/standby/disabled targets against the latest global break-glass state.
 	ApplyBreakGlass(BreakGlassState),
-	/// Disconnect this stream, optionally aborting target teardown for a replacement takeover.
+	/// Disconnect this stream. A replacement takeover sets `abort` to true.
 	Terminate { abort: bool },
 }
 
@@ -93,14 +97,37 @@ struct RegisteredStream {
 	statuses: TargetList,
 	failover_active: Arc<RwLock<bool>>,
 	cmd_tx: mpsc::UnboundedSender<StreamCommand>,
-	done: oneshot::Receiver<()>,
+	done: watch::Receiver<()>,
+}
+
+// Finished streams leave the admin view and release capacity immediately.
+// Retain only the RTMP slots until their writers have actually been joined.
+struct Drain {
+	writers: Vec<(Arc<TargetSpec>, AbortHandle)>,
+	done: watch::Receiver<()>,
+}
+
+impl Drain {
+	fn interrupt(&self) -> watch::Receiver<()> {
+		for (_, writer) in &self.writers {
+			writer.abort();
+		}
+		self.done.clone()
+	}
+}
+
+#[derive(Default)]
+struct Streams {
+	live: HashMap<String, RegisteredStream>,
+	draining: HashMap<String, Drain>,
 }
 
 /// Thread-safe registry of every active RTMP ingest stream on this node.
 pub struct StreamRegistry {
-	streams: RwLock<HashMap<String, RegisteredStream>>,
+	streams: RwLock<Streams>,
 	max_streams: usize,
 	next_token: AtomicU64,
+	admission: Arc<Semaphore>,
 }
 
 struct StreamSnapshotRef {
@@ -117,20 +144,33 @@ struct StreamSnapshotRef {
 impl StreamRegistry {
 	pub fn new(max_streams: usize) -> Arc<Self> {
 		Arc::new(Self {
-			streams: RwLock::new(HashMap::new()),
+			streams: RwLock::default(),
 			max_streams,
 			next_token: AtomicU64::new(1),
+			// Match moq-rtmp's MAX_PENDING_REQUESTS (server/pending.rs) at the
+			// handoff from handshake to routing, even on large nodes.
+			admission: Arc::new(Semaphore::new(max_streams.min(128))),
 		})
 	}
 
+	pub(crate) fn admit(&self, metrics: &Metrics) -> Option<OwnedSemaphorePermit> {
+		self.admission
+			.clone()
+			.try_acquire_owned()
+			.map_err(|_| {
+				metrics.streams_rejected_total.fetch_add(1, Ordering::Relaxed);
+			})
+			.ok()
+	}
+
 	pub async fn active_count(&self) -> usize {
-		self.streams.read().await.len()
+		self.streams.read().await.live.len()
 	}
 
 	/// Return snapshots of every active stream (secrets redacted).
 	pub async fn list(&self) -> Vec<StreamView> {
 		let entries: Vec<StreamSnapshotRef> = {
-			let map = self.streams.read().await;
+			let map = &self.streams.read().await.live;
 			map.iter()
 				.map(|(id, s)| StreamSnapshotRef {
 					id: id.clone(),
@@ -186,7 +226,7 @@ impl StreamRegistry {
 
 	/// Send a live target update to one active stream. Returns `false` if not found.
 	pub async fn update_targets(&self, stream_id: &str, targets: Vec<TargetSpec>) -> bool {
-		let map = self.streams.read().await;
+		let map = &self.streams.read().await.live;
 		let Some(entry) = map.get(stream_id) else {
 			return false;
 		};
@@ -195,7 +235,7 @@ impl StreamRegistry {
 
 	/// Broadcast a global break-glass update to every active stream.
 	pub async fn apply_break_glass(&self, state: BreakGlassState) -> usize {
-		let map = self.streams.read().await;
+		let map = &self.streams.read().await.live;
 		let mut notified = 0;
 		for entry in map.values() {
 			if entry.cmd_tx.send(StreamCommand::ApplyBreakGlass(state.clone())).is_ok() {
@@ -207,31 +247,64 @@ impl StreamRegistry {
 
 	/// Forcibly terminate one active stream. Returns `false` if not found.
 	pub async fn terminate(&self, stream_id: &str) -> bool {
-		let map = self.streams.read().await;
+		let map = &self.streams.read().await.live;
 		let Some(entry) = map.get(stream_id) else {
 			return false;
 		};
 		entry.cmd_tx.send(StreamCommand::Terminate { abort: false }).is_ok()
 	}
 
-	async fn register(&self, id: String, mut entry: RegisteredStream) -> Option<(u64, Option<oneshot::Receiver<()>>)> {
-		let mut map = self.streams.write().await;
-		if map.len() >= self.max_streams && !map.contains_key(&id) {
+	// Static routes and webhooks without a stream ID get a fresh UUID on
+	// each publish. Check the actual slots before every dial, including PUT
+	// and standby activation. Hold the read guard through worker launch only.
+	async fn before_dial<'a>(
+		&self,
+		active: impl Iterator<Item = &'a TargetSpec> + Clone,
+	) -> RwLockReadGuard<'_, Streams> {
+		loop {
+			let streams = self.streams.read().await;
+			let Some(drain) = streams.draining.values().find(|drain| {
+				drain.done.has_changed().is_ok()
+					&& drain.writers.iter().any(|(old, _)| {
+						active
+							.clone()
+							.any(|new| old.destination.same_publisher(&new.destination))
+					})
+			}) else {
+				return streams;
+			};
+			let mut done = drain.interrupt();
+			drop(streams);
+			let _ = done.changed().await;
+		}
+	}
+
+	async fn register(&self, id: String, mut entry: RegisteredStream) -> Option<(u64, Option<watch::Receiver<()>>)> {
+		let mut streams = self.streams.write().await;
+		if streams.live.len() >= self.max_streams && !streams.live.contains_key(&id) {
 			return None;
 		}
 		entry.token = self.next_token.fetch_add(1, Ordering::Relaxed);
 		let token = entry.token;
-		let old = map.insert(id, entry);
-		if let Some(old) = &old {
+		let predecessor = if let Some(old) = streams.live.insert(id.clone(), entry) {
 			let _ = old.cmd_tx.send(StreamCommand::Terminate { abort: true });
-		}
-		Some((token, old.map(|old| old.done)))
+			Some(old.done)
+		} else {
+			streams.draining.get(&id).map(Drain::interrupt)
+		};
+		Some((token, predecessor))
 	}
 
-	async fn unregister(&self, id: &str, token: u64) {
-		let mut map = self.streams.write().await;
-		if map.get(id).is_some_and(|entry| entry.token == token) {
-			map.remove(id);
+	async fn unregister(&self, id: &str, token: u64, drain: Option<Drain>) {
+		let mut streams = self.streams.write().await;
+		if streams.live.get(id).is_some_and(|entry| entry.token == token) {
+			streams.live.remove(id);
+		} else if let Some(drain) = &drain {
+			// A takeover won the race between reading unpublish and locking the registry.
+			drain.interrupt();
+		}
+		if let Some(drain) = drain {
+			streams.draining.insert(id.to_owned(), drain);
 		}
 	}
 }
@@ -293,7 +366,9 @@ impl RunningTarget {
 		}
 		// Wake dialing and backing-off workers. Connected workers drain through the last frame.
 		let _ = self.shutdown_tx.send(Some(true));
+		let rtmp = matches!(self.status.spec.destination, Destination::Rtmp { .. });
 		tokio::select! {
+			_ = tokio::time::sleep(RTMP_DRAIN), if rtmp => self.stop().await,
 			_ = shutdown.changed() => self.stop().await,
 			_ = async {
 				let _ = self.tx.send(SinkInput::Shutdown { unpublished: true }).await;
@@ -505,6 +580,13 @@ struct Session<D> {
 /// Handle one incoming RTMP [`Publish`] end-to-end: authorize/route, open, fan out,
 /// supervise failover and live break-glass commands, and clean up.
 pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
+	let Some(permit) = rt.registry.admit(&rt.metrics) else {
+		return;
+	};
+	publish_admitted(publish, rt, permit).await;
+}
+
+pub(crate) async fn publish_admitted<S: RtmpStream>(publish: Publish<S>, rt: Runtime, permit: OwnedSemaphorePermit) {
 	let session = Session {
 		router: rt.router,
 		registry: rt.registry,
@@ -516,10 +598,14 @@ pub async fn handle_publish<S: RtmpStream>(publish: Publish<S>, rt: Runtime) {
 			Destination::Moq { .. } => Dialer::Moq(Box::new(rt.moq_client.clone()), rt.origin_pool.clone()),
 		},
 	};
-	run_publish(publish, session).await;
+	run_publish(publish, session, permit).await;
 }
 
-async fn run_publish<S: RtmpStream>(publish: Publish<S>, rt: Session<impl Fn(&TargetSpec) -> Dialer>) {
+async fn run_publish<S: RtmpStream>(
+	publish: Publish<S>,
+	rt: Session<impl Fn(&TargetSpec) -> Dialer>,
+	permit: OwnedSemaphorePermit,
+) {
 	let peer = publish.peer();
 	let app = publish.app().to_string();
 	let stream_key = strip_client_config_id(publish.stream_key());
@@ -549,13 +635,27 @@ async fn run_publish<S: RtmpStream>(publish: Publish<S>, rt: Session<impl Fn(&Ta
 	}
 
 	let stream_id = decision.stream_id.unwrap_or_else(|| Uuid::now_v7().to_string());
+	run_authorized(publish, rt, stream_id, decision.targets, permit).await;
+}
+
+async fn run_authorized<S: RtmpStream>(
+	publish: Publish<S>,
+	rt: Session<impl Fn(&TargetSpec) -> Dialer>,
+	stream_id: String,
+	mut initial: Vec<TargetSpec>,
+	permit: OwnedSemaphorePermit,
+) {
+	let peer = publish.peer();
+	let app = publish.app().to_string();
+	let mut shutdown_rx = rt.shutdown_rx.clone();
 
 	let headers = Arc::new(RwLock::new(HeaderCache::default()));
 	let statuses = Arc::new(RwLock::new(Vec::new()));
 	let failover_active = Arc::new(RwLock::new(false));
 	let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
-	let (done_tx, done) = oneshot::channel();
+	// Closing this channel releases all waiters, including cross-ID reconnects.
+	let (done_tx, done) = watch::channel(());
 	let predecessor = rt
 		.registry
 		.register(
@@ -582,37 +682,20 @@ async fn run_publish<S: RtmpStream>(publish: Publish<S>, rt: Session<impl Fn(&Ta
 	};
 	// Keep the registration visible to admin commands, without holding the registry
 	// lock while the previous publisher releases its upstream key.
-	if let Some(done) = predecessor
-		&& tokio::time::timeout(std::time::Duration::from_secs(2), done)
-			.await
-			.is_err()
+	if let Some(mut done) = predecessor
+		&& tokio::time::timeout(TAKEOVER_WAIT, done.changed()).await.is_err()
 	{
+		// Reject the encoder, but keep the barrier in the registry. A third
+		// publisher must still wait for the first one to release its key.
 		tracing::warn!(%stream_id, "previous publisher still draining at takeover deadline");
-	}
-	if cmd_rx.is_closed() || *rt.shutdown_rx.borrow() {
-		rt.registry.unregister(&stream_id, token).await;
+		rt.metrics.streams_rejected_total.fetch_add(1, Ordering::Relaxed);
+		drop(publish);
+		let _ = done.changed().await;
+		rt.registry.unregister(&stream_id, token, None).await;
+		drop(done_tx);
 		return;
 	}
-
-	let mut published = match publish.open().await {
-		Ok(p) => p,
-		Err(err) => {
-			tracing::warn!(%stream_id, %peer, %app, %err, "failed to open RTMP publish");
-			rt.registry.unregister(&stream_id, token).await;
-			return;
-		}
-	};
-
-	rt.metrics.streams_accepted_total.fetch_add(1, Ordering::Relaxed);
-	rt.metrics.streams_active.fetch_add(1, Ordering::Relaxed);
-	rt.router.emit_event(WebhookEvent {
-		event: "stream.started".into(),
-		timestamp: unix_now(),
-		stream_id: Some(stream_id.clone()),
-		target_id: None,
-		group: None,
-		detail: Some(app.clone()),
-	});
+	drop(permit);
 
 	let (health_tx, mut health_rx) = mpsc::unbounded_channel();
 	let mut targets = Targets {
@@ -621,17 +704,77 @@ async fn run_publish<S: RtmpStream>(publish: Publish<S>, rt: Session<impl Fn(&Ta
 		headers,
 		events: health_tx,
 	};
-	let mut routing = Routing {
-		policy: rt.router.break_glass().await,
-		..Default::default()
+	let start = async {
+		// Both commands replace a whole snapshot. Coalesce each independently:
+		// reconciling intermediate plans would create phantom cutover workers.
+		let mut policy = rt.router.break_glass().await;
+		let update = |cmd, initial: &mut Vec<TargetSpec>, policy: &mut BreakGlassState| {
+			match cmd {
+				StreamCommand::UpdateTargets(next) => *initial = next,
+				StreamCommand::ApplyBreakGlass(next) => *policy = next,
+				StreamCommand::Terminate { .. } => return None,
+			}
+			Some(())
+		};
+		if *shutdown_rx.borrow() || cmd_rx.is_closed() {
+			return None;
+		}
+		let mut open = std::pin::pin!(publish.open());
+		let published = loop {
+			tokio::select! {
+				biased;
+				_ = shutdown_rx.changed() => return None,
+				cmd = cmd_rx.recv() => update(cmd?, &mut initial, &mut policy)?,
+				result = &mut open => break result.inspect_err(|err| {
+					tracing::warn!(%stream_id, %peer, %app, %err, "failed to open RTMP publish");
+				}).ok()?,
+			}
+		};
+
+		// Serialize the last command check and first worker launch with register().
+		// No transport I/O runs under this lock.
+		let _registration = loop {
+			while let Ok(cmd) = cmd_rx.try_recv() {
+				update(cmd, &mut initial, &mut policy)?;
+			}
+			let active = initial
+				.iter()
+				.filter(|spec| policy.effective_role(spec) == Some(TargetRole::Active));
+			let streams = rt.registry.before_dial(active).await;
+			if cmd_rx.is_closed() || *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
+				return None;
+			}
+			if cmd_rx.is_empty() {
+				break streams;
+			}
+		};
+		let mut routing = Routing {
+			policy,
+			..Default::default()
+		};
+		routing.replace(initial, tokio::time::Instant::now(), &rt.failover);
+		rt.metrics.streams_accepted_total.fetch_add(1, Ordering::Relaxed);
+		rt.metrics.streams_active.fetch_add(1, Ordering::Relaxed);
+		rt.router.emit_event(WebhookEvent {
+			event: "stream.started".into(),
+			timestamp: unix_now(),
+			stream_id: Some(stream_id.clone()),
+			target_id: None,
+			group: None,
+			detail: Some(app.clone()),
+		});
+		targets.sync(&routing, &stream_id, &rt, false).await;
+		Some((published, routing))
 	};
-	routing.replace(decision.targets, tokio::time::Instant::now(), &rt.failover);
-	targets.sync(&routing, &stream_id, &rt, false).await;
+	let Some((mut published, mut routing)) = start.await else {
+		rt.registry.unregister(&stream_id, token, None).await;
+		drop(done_tx);
+		return;
+	};
 
 	let mut cmd_closed = false;
 	let mut video_seen = false;
 	let mut unpublished = false;
-	let mut terminated = false;
 	let ended_reason;
 	loop {
 		tokio::select! {
@@ -698,7 +841,6 @@ async fn run_publish<S: RtmpStream>(publish: Publish<S>, rt: Session<impl Fn(&Ta
 					}
 					Some(StreamCommand::Terminate { abort }) => {
 						tracing::info!(%stream_id, abort, "stream terminated");
-						terminated = abort;
 						ended_reason = "terminated".into();
 						break;
 					}
@@ -739,11 +881,18 @@ async fn run_publish<S: RtmpStream>(publish: Publish<S>, rt: Session<impl Fn(&Ta
 		*failover_active.write().await = routing.auto_promoted;
 	}
 
-	// Free the slot as soon as the encoder leaves: a cleanly finished MoQ sink keeps its
-	// broadcast up for late subscribers (`moq_mux::Linger::DEFAULT`, 30 s), and a reconnecting
-	// encoder must not be refused (or have its registry entry removed) while that runs.
+	let writers = targets
+		.workers
+		.values()
+		.filter(|target| matches!(target.status.spec.destination, Destination::Rtmp { .. }))
+		.map(|target| (target.status.spec.clone(), target.handle.abort_handle()))
+		.collect::<Vec<_>>();
+	let drain = (!writers.is_empty()).then(|| Drain {
+		writers,
+		done: done_tx.subscribe(),
+	});
+	rt.registry.unregister(&stream_id, token, drain).await;
 	drop(published);
-	rt.registry.unregister(&stream_id, token).await;
 	rt.metrics.streams_active.fetch_sub(1, Ordering::Relaxed);
 	rt.router.emit_event(WebhookEvent {
 		event: "stream.ended".into(),
@@ -755,13 +904,22 @@ async fn run_publish<S: RtmpStream>(publish: Publish<S>, rt: Session<impl Fn(&Ta
 	});
 	tracing::info!(%stream_id, %peer, %app, unpublished, "RTMP ingest session finished");
 
-	// Drain every target concurrently so one slow sink never idles its siblings.
-	let mut drains = tokio::task::JoinSet::new();
+	let mut rtmp = JoinSet::new();
+	let mut moq = JoinSet::new();
 	for target in targets.workers.into_values() {
-		drains.spawn(target.finish(unpublished && !terminated, shutdown_rx.clone()));
+		let drains = match target.status.spec.destination {
+			Destination::Rtmp { .. } => &mut rtmp,
+			Destination::Moq { .. } => &mut moq,
+		};
+		drains.spawn(target.finish(unpublished, shutdown_rx.clone()));
 	}
-	drains.join_all().await;
-	let _ = done_tx.send(());
+	if !rtmp.is_empty() {
+		rtmp.join_all().await;
+		rt.registry.streams.write().await.draining.remove(&stream_id);
+	}
+	drop(done_tx);
+	// moq_mux::Linger::DEFAULT (30 s) never holds a stream slot.
+	moq.join_all().await;
 	tracing::debug!(%stream_id, "RTMP ingest targets drained");
 }
 
@@ -807,6 +965,17 @@ impl Targets {
 			worker.stop().await;
 		}
 
+		// The initial launch already holds this guard across stream.started.
+		let slots = if hot_attach {
+			let incoming = routing
+				.active
+				.iter()
+				.filter(|(generation, _)| !self.workers.contains_key(generation))
+				.map(|(_, (spec, _))| spec.as_ref());
+			Some(rt.registry.before_dial(incoming).await)
+		} else {
+			None
+		};
 		for (&generation, (spec, _)) in &routing.active {
 			self.workers.entry(generation).or_insert_with(|| {
 				let status = TargetStatus::new(spec.clone(), TargetState::Connecting);
@@ -834,6 +1003,7 @@ impl Targets {
 			});
 		}
 
+		drop(slots);
 		debug_assert_eq!(
 			self.workers.len(),
 			routing.active.len() + routing.cutover.draining.len()

@@ -22,7 +22,7 @@ use crate::admin::AdminState;
 use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::router::Router;
-use crate::stream::{Runtime, StreamRegistry, handle_publish};
+use crate::stream::{Runtime, StreamRegistry};
 use crate::target::TargetRole;
 
 /// A running `moq-ingest` server instance with its bound addresses and control handles.
@@ -210,16 +210,7 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 					}
 				}
 				request = rtmp_server.accept() => {
-					let rt = runtime.clone();
-					match request {
-						Request::Publish(publish) => {
-							sessions.spawn(handle_publish(publish, rt));
-						}
-						Request::Play(play) => {
-							sessions.spawn(reject(play.reject("moq-ingest accepts publishes only")));
-						}
-						_ => {}
-					}
+					spawn_request(&mut sessions, request, &runtime);
 				}
 			}
 		}
@@ -260,6 +251,25 @@ pub async fn start(config: Config) -> anyhow::Result<RunningServer> {
 		shutdown_tx,
 		join,
 	})
+}
+
+fn spawn_request<S: moq_rtmp::Stream + 'static>(sessions: &mut JoinSet<()>, request: Request<S>, runtime: &Runtime) {
+	// Never queue a waiter or a rejection write when admission itself is full.
+	let Some(permit) = runtime.registry.admit(&runtime.metrics) else {
+		return;
+	};
+	match request {
+		Request::Publish(publish) => {
+			sessions.spawn(stream::publish_admitted(publish, runtime.clone(), permit));
+		}
+		Request::Play(play) => {
+			sessions.spawn(async move {
+				let _permit = permit;
+				reject(play.reject("moq-ingest accepts publishes only")).await;
+			});
+		}
+		_ => {}
+	}
 }
 
 // Bound unauthenticated writes by the same five-second budget as session drain.
