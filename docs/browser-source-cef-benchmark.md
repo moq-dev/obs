@@ -47,6 +47,24 @@ OBS 32.2.2 on Windows only.
 - **Linux packages:** only the official Ubuntu package was tested. Builds without Browser Source, or with a CEF
   that lacks H.264, cannot use this path.
 
+### macOS quit test on OBS 33.1.0
+
+A separate test on stock OBS 33.1.0 (Apple M5 Pro, macOS 27.2.1, screen locked) found a
+[quit crash](troubleshooting.md#obs-crashes-on-quit-with-browser-source-audio) when OBS started minimized
+to the system tray. We sent the macOS Quit Apple Event while a saved Browser Source played audio.
+The table shows crashes per attempt in the same scene setup, without the MoQ plugin or SDK.
+
+| Startup | Control audio via OBS | Local Web Audio tone | `moq.watch?obs=1` guest |
+| --- | --- | --- | --- |
+| `--minimize-to-tray` | On | 3/3 | 3/3 |
+| `--minimize-to-tray` | Off | 0/6 | 0/6 |
+| Without `--minimize-to-tray` | On | 0/6 | 0/6 |
+
+The routed guest also crashed on the first `SIGINT` control with `--minimize-to-tray`. All seven crash reports
+showed `copy_audio_data` called from `obs_source_output_audio` on the `AudioInputDevice` thread.
+We verified playback through the OBS mixer with routing on and Core Audio with routing off.
+We did not test minimizing the window after launch. See [the measurements](https://github.com/moq-dev/obs/pull/265).
+
 ## Question
 
 Can a stock OBS Studio, with no plugin, play a MoQ broadcast well enough through a Browser Source

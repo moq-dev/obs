@@ -9,6 +9,7 @@ Find your symptom, then try its fixes in order.
 | `Unauthorized`, `Forbidden`, or a token is refused | [The relay refuses the token](#the-relay-refuses-the-token) |
 | OBS says it is live, but nobody can watch | [OBS is live but nothing plays](#obs-is-live-but-nothing-plays) |
 | MoQ Source is black or silent | [A MoQ Source is black or silent](#a-moq-source-is-black-or-silent) |
+| OBS crashes on quit while a Browser Source plays audio on macOS | [OBS crashes on quit with Browser Source audio](#obs-crashes-on-quit-with-browser-source-audio) |
 | A web page cannot set up OBS | [A web page cannot connect to OBS](#a-web-page-cannot-connect-to-obs) |
 | `moq-ingest` rejects an encoder or does not fail over | [`moq-ingest` problems](#moq-ingest-problems) |
 
@@ -138,6 +139,15 @@ A `moq.watch?obs=1` page is transparent until video arrives, so a wrong address 
 - **Added over obs-websocket on macOS, including with `@moq/obs`:** the first Browser Source since OBS started stays blank and silent, because OBS's browser engine never starts. `@moq/obs` reports it as a `BrowserStallError`, but only when OBS is not live: a guest added while OBS streams, records or runs any other output is not checked, so adding it succeeds and it can still be blank. Other clients always see the request succeed. Quit and reopen OBS; the saved source then plays. This does not happen if the scene collection already had a Browser Source when OBS started. See [moq-dev/obs#250](https://github.com/moq-dev/obs/issues/250).
 - **The relay is right:** compare the project and broadcast name with the publisher's, `.hang` included, then [check playback](../README.md#check-playback).
 - **Picture but no mixer meter:** tick **Control audio via OBS** in the source's properties.
+
+## OBS crashes on quit with Browser Source audio
+
+On macOS, stock OBS 33.1.0 can crash on a normal quit if it started minimized to the system tray and a Browser Source is playing through **Control audio via OBS**. This happened with both a `moq.watch` guest and a plain page playing a tone. The macOS crash report shows `EXC_BAD_ACCESS` on the `AudioInputDevice` thread.
+
+- **To keep mixer audio**, start OBS with its main window shown. Clear **Settings → General → System Tray → Minimize to system tray when started** and remove the [tray startup flag](browser-source-cef-benchmark.md#macos-quit-test-on-obs-3310) from any launch command.
+- **If you need to start minimized**, untick **Control audio via OBS** in the Browser Source properties (`rerouteAudio: false` in `@moq/obs`). The page plays through the system audio output. Check your stream or recording separately because the guest no longer feeds its OBS mixer channel.
+
+A last-second scene item lock change survived all six normal quit crashes. Other edits were not tested.
 
 ## A web page cannot connect to OBS
 

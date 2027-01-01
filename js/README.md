@@ -159,6 +159,10 @@ Browser Sources default to `width: 1920`, `height: 1080` (each an integer from 8
 OBS must include Browser Source support. Omitting `kind` or passing `kind: "moq"` always
 selects the native plugin, even when it is missing.
 
+On macOS with OBS 33.1.0, start with the main window shown to keep mixer audio and avoid a
+[crash on quit](../docs/troubleshooting.md#obs-crashes-on-quit-with-browser-source-audio).
+If you need to start minimized to the system tray, `rerouteAudio: false` sends guest audio to the system output instead.
+
 `Source.scene` accepts the `"program"` and `"preview"` targets, or `{ name: string }` for a literal
 scene name. The object form lets a scene literally named `program` or `preview` be addressed and
 rejects blank names. `scene: "preview"` fails unless Studio Mode is on.
