@@ -16,7 +16,9 @@ On Linux, linking the full OBS Studio plugin (`just plugin ci` / `just plugin bu
 nix develop .#obs
 ```
 
-To run the local MoQ vs. RTMP → HLS comparison demo (`just demo`), use `nix develop .#demo`.
+To check and unit-test the plugin against a local moq checkout (`MOQ_LOCAL`) on any platform, use `nix develop .#plugin-local`, which adds `uniffi-bindgen-cpp` to the default shell. `.#obs` already includes it.
+
+To run the local MoQ vs. RTMP → HLS comparison demo (`just demo`) and its break-glass smoke test, use `nix develop .#demo` and follow [`ingest/demo/README.md`](ingest/demo/README.md).
 
 ## Checks
 

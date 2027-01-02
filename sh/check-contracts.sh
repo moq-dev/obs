@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
-# Check the documented public names without compiling the plugin or ingest.
+# Check the documented public names and the llms.txt size without compiling the plugin or ingest.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
 shopt -s nullglob globstar
+
+# Agents load llms.txt whole, so it stays an index: link to the READMEs for detail.
+budget=12288
+size=$(wc -c <llms.txt)
+if ((size > budget)); then
+    echo "llms.txt: $size bytes is over the $budget byte budget; move detail to the READMEs and link to it" >&2
+    exit 1
+fi
 
 # Read production sources before the two documents. GNU awk comes with the Nix
 # lint shell. Keep the extractors next to the Markdown conventions they check.
